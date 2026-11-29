@@ -543,8 +543,7 @@ impl From<EngineError> for String {
 pub struct Health {
     /// `starting`, `ready`, `signingIn` or `failed`.
     pub status: HealthStatus,
-    /// Why, when `status` is `failed` (or when a start failed and is being
-    /// retried); null otherwise.
+    /// Session or playback error, when one needs to be shown.
     pub error: Option<EngineError>,
     /// The QR code image data URI (SVG data URL or empty), when signing in.
     pub qr_image: String,

@@ -3,7 +3,7 @@
 use std::{
     collections::{HashMap, HashSet},
     fs,
-    io::{self, BufWriter, Read, Seek, SeekFrom, Write},
+    io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     sync::{
         Arc, Condvar, Mutex,
@@ -15,7 +15,11 @@ use std::{
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 
-use super::crypto::eapi_encrypt;
+use super::{
+    crypto::eapi_encrypt,
+    http::{API_TIMEOUT, PLAY_START_TIMEOUT, AudioHttpError, RequestLimits, RequestSlots, allowed_audio_url,
+        http_error, open_audio_response, timeout_error, transport_error},
+};
 use crate::music::{
     cache::{
         CacheStore, CommitAudioRequest, DAILY_PLAYLIST_URI, GLOBAL_SCOPE, LIKED_COLLECTION_URI,
@@ -69,9 +73,18 @@ struct StoredSession {
     profile: Option<NetEaseProfile>,
 }
 
+#[derive(Default)]
+pub(super) struct QrAttempt {
+    cookies: Mutex<HashMap<String, String>>,
+}
+
+pub(super) struct QrCredentials {
+    cookies: HashMap<String, String>,
+    profile: NetEaseProfile,
+}
+
 /// Status returned when polling QR code login.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum QrPollResult {
+pub(super) enum QrPollResult {
     /// QR code expired (800).
     Expired,
     /// Waiting for user to scan (801).
@@ -79,7 +92,7 @@ pub enum QrPollResult {
     /// Scanned by phone, waiting for user confirmation (802).
     ScannedWaitingConfirm,
     /// Login succeeded (803).
-    Success,
+    Success(QrCredentials),
 }
 
 struct LikedCache {
@@ -108,11 +121,17 @@ type StreamKey = (u64, u64, AudioQuality);
 type MetadataKey = (String, MetaKind, String, u64, u64, u64);
 pub(super) type CancelLoad = Arc<dyn Fn() -> bool + Send + Sync>;
 
+pub(super) enum DownloadOutcome {
+    Complete,
+    Failed(EngineError),
+    Cancelled,
+}
+
 #[derive(Default)]
 struct StreamBufferInner {
     data: Vec<u8>,
     eof: bool,
-    error: Option<String>,
+    error: Option<EngineError>,
     cancelled: bool,
     total_len: Option<u64>,
 }
@@ -182,26 +201,27 @@ impl StreamBuffer {
         self.cvar.notify_all();
     }
 
-    fn finish_error(&self, message: String) {
+    fn finish_error(&self, error: EngineError) {
         let mut inner = self.inner.lock().unwrap();
-        inner.error = Some(message);
+        inner.error = Some(error);
         self.cvar.notify_all();
     }
 
-    fn wait_prebuffer(&self, min_bytes: usize) -> Result<(), EngineError> {
+    fn wait_prebuffer(&self, min_bytes: usize, limits: RequestLimits<'_>) -> Result<(), EngineError> {
         let mut inner = self.inner.lock().unwrap();
-        while inner.data.len() < min_bytes && !inner.eof && inner.error.is_none() && !inner.cancelled {
-            inner = self.cvar.wait(inner).unwrap();
-        }
-        if inner.cancelled {
-            return Err(EngineError::new(ErrorCode::Internal, "音频加载已取消"));
-        }
-        if inner.data.is_empty() {
-            if let Some(ref err) = inner.error {
-                return Err(EngineError::new(ErrorCode::Shape, err.clone()));
+        loop {
+            let wait = limits.remaining(Duration::from_millis(50))?;
+            if inner.cancelled {
+                return Err(EngineError::new(ErrorCode::Internal, "音频加载已取消"));
             }
+            if let Some(error) = &inner.error {
+                return Err(error.clone());
+            }
+            if inner.data.len() >= min_bytes || inner.eof {
+                return Ok(());
+            }
+            inner = self.cvar.wait_timeout(inner, wait).unwrap().0;
         }
-        Ok(())
     }
 }
 
@@ -220,6 +240,11 @@ impl StreamCancelHandle {
     /// Returns whether the audio decoder is currently stalled waiting for HTTP download bytes.
     pub fn is_buffering(&self) -> bool {
         self.buffer.is_stalled()
+    }
+
+    pub(super) fn download_error(&self) -> Option<EngineError> {
+        let state = self.buffer.inner.lock().unwrap();
+        if state.cancelled { None } else { state.error.clone() }
     }
 }
 
@@ -247,7 +272,7 @@ impl Read for ProgressiveStreamReader {
                 return Ok(n);
             }
             if let Some(ref err) = inner.error {
-                return Err(io::Error::other(err.clone()));
+                return Err(io::Error::other(err.message.clone()));
             }
             if inner.eof {
                 return Ok(0);
@@ -281,7 +306,7 @@ impl Seek for ProgressiveStreamReader {
                         return Err(io::Error::new(io::ErrorKind::BrokenPipe, "stream cancelled"));
                     }
                     if let Some(ref err) = inner.error {
-                        return Err(io::Error::other(err.clone()));
+                        return Err(io::Error::other(err.message.clone()));
                     }
                     inner.data.len() as u64
                 };
@@ -321,11 +346,12 @@ pub struct NetEaseClient {
     // Serializes session transitions with response commits and session-file writes.
     auth_generation: Mutex<u64>,
     cookies: Mutex<HashMap<String, String>>,
-    pending_qr_cookies: Mutex<HashMap<String, String>>,
     profile: Mutex<Option<NetEaseProfile>>,
     profile_checked_at: Mutex<Option<Instant>>,
     agent: ureq::Agent,
     download_agent: ureq::Agent,
+    api_slots: Arc<RequestSlots>,
+    download_slots: Arc<RequestSlots>,
     stream_cache: Mutex<HashMap<StreamKey, (StreamResolution, Instant)>>,
     stream_inflight: Singleflight<StreamKey, StreamResolution>,
     quality: AtomicU8,
@@ -405,11 +431,6 @@ fn is_music_126_image_cdn_host(host: &str) -> bool {
     let Some(rest) = host.strip_prefix('p') else { return false };
     let Some(digits) = rest.strip_suffix(".music.126.net") else { return false };
     !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
-}
-
-fn is_music_126_audio_host(host: &str) -> bool {
-    let host = host.to_ascii_lowercase();
-    host == "music.126.net" || host.ends_with(".music.126.net")
 }
 
 fn url_host(url: &str) -> Option<&str> {
@@ -643,7 +664,7 @@ impl NetEaseClient {
         cache.set_scope(initial_scope);
 
         let agent: ureq::Agent = ureq::Agent::config_builder()
-            .timeout_global(Some(Duration::from_secs(12)))
+            .timeout_global(Some(API_TIMEOUT))
             .max_redirects(0)
             .http_status_as_error(false)
             .build()
@@ -664,11 +685,12 @@ impl NetEaseClient {
             singleflight: Singleflight::new(),
             auth_generation: Mutex::new(0),
             cookies: Mutex::new(cookies),
-            pending_qr_cookies: Mutex::new(HashMap::new()),
             profile: Mutex::new(profile),
             profile_checked_at: Mutex::new(None),
             agent,
             download_agent,
+            api_slots: RequestSlots::new(8),
+            download_slots: RequestSlots::new(3),
             stream_cache: Mutex::new(HashMap::new()),
             stream_inflight: Singleflight::new(),
             quality: AtomicU8::new(AudioQuality::default().to_u8()),
@@ -897,7 +919,13 @@ impl NetEaseClient {
         is_eapi: bool,
         generation: u64,
     ) -> Result<Value, EngineError> {
-        self.request_with_codes(path, params, is_eapi, &[200], &self.cookies, Some(generation))
+        self.request_for_session_with_limits(path, params, is_eapi, generation, RequestLimits::default())
+    }
+
+    fn request_for_session_with_limits(
+        &self, path: &str, params: &HashMap<&str, Value>, is_eapi: bool, generation: u64, limits: RequestLimits<'_>,
+    ) -> Result<Value, EngineError> {
+        self.request_with_codes(path, params, is_eapi, &[200], &self.cookies, Some(generation), limits)
     }
 
     fn request_with_codes(
@@ -908,16 +936,17 @@ impl NetEaseClient {
         allowed_codes: &[i64],
         cookie_jar: &Mutex<HashMap<String, String>>,
         expected_generation: Option<u64>,
+        limits: RequestLimits<'_>,
     ) -> Result<Value, EngineError> {
-        let response = self.request_raw_into(path, params, is_eapi, cookie_jar, expected_generation)?;
-        let code = response.get("code").and_then(Value::as_i64).unwrap_or(200);
+        let response = self.request_raw_into(path, params, is_eapi, cookie_jar, expected_generation, limits)?;
+        let code = response_code(&response)?;
         if allowed_codes.contains(&code) {
             return Ok(response);
         }
         if matches!(code, 301 | 302 | 401) {
             if let Some(generation) = expected_generation && self.is_signed_in() {
                 // Content can be restricted even while the account is signed in.
-                match self.refresh_profile_for_session(generation) {
+                match self.refresh_profile_with_limits(generation, limits) {
                     Ok(Some(_)) => {
                         log::warn!("NetEase {path} returned code {code}; keeping the login session");
                         return Err(EngineError::new(ErrorCode::Internal, "当前账号无权访问该内容"));
@@ -935,11 +964,7 @@ impl NetEaseClient {
             }
             return Err(EngineError::new(ErrorCode::SignedOut, "网易云登录已失效，请重新登录"));
         }
-        if code == 460 || code == -460 {
-            log::warn!("NetEase {path} returned risk-control code {code}");
-            return Err(EngineError::new(ErrorCode::Internal, format!("460:{code}")));
-        }
-        if code == 405 {
+        if matches!(code, 405 | 429 | 460 | -460) {
             return Err(EngineError::new(ErrorCode::Internal, "网易云暂时限制了请求，请稍后再试"));
         }
         let msg = response
@@ -962,7 +987,14 @@ impl NetEaseClient {
         is_eapi: bool,
         cookie_jar: &Mutex<HashMap<String, String>>,
         expected_generation: Option<u64>,
+        limits: RequestLimits<'_>,
     ) -> Result<Value, EngineError> {
+        let limits = RequestLimits {
+            deadline: limits.deadline.or_else(|| Some(Instant::now() + API_TIMEOUT)),
+            ..limits
+        };
+        let _slot = self.api_slots.acquire(limits)?;
+        let timeout = limits.remaining(API_TIMEOUT)?;
         let cookies_snapshot = {
             let _session = expected_generation.map(|generation| self.lock_session(generation)).transpose()?;
             cookie_jar.lock().unwrap().clone()
@@ -1031,7 +1063,7 @@ impl NetEaseClient {
                 req = req.header("Cookie", cookie_header);
             }
 
-            req.send(body_str.as_bytes()).map_err(map_ureq_error)?
+            req.config().timeout_global(Some(timeout)).build().send(body_str.as_bytes()).map_err(transport_error)?
         } else {
             let mut url = format!("{SITE}{path}");
             let mut query = String::new();
@@ -1073,15 +1105,12 @@ impl NetEaseClient {
                 req = req.header("Cookie", cookie_header);
             }
 
-            req.call().map_err(map_ureq_error)?
+            req.config().timeout_global(Some(timeout)).build().call().map_err(transport_error)?
         };
 
         let status = resp.status();
         if !status.is_success() {
-            return Err(EngineError::new(
-                ErrorCode::Internal,
-                format!("网易云请求失败（HTTP {}）", status.as_u16()),
-            ));
+            return Err(http_error(status, resp.headers()));
         }
 
         let headers = resp.headers().clone();
@@ -1090,7 +1119,7 @@ impl NetEaseClient {
             .into_with_config()
             .limit(64 * 1024 * 1024)
             .read_to_vec()
-            .map_err(|e| EngineError::new(ErrorCode::Shape, format!("读取网易云响应失败: {e}")))?;
+            .map_err(transport_error)?;
 
         let parsed: Value = serde_json::from_slice(&body_bytes)
             .map_err(|e| EngineError::new(ErrorCode::Shape, format!("网易云返回了无效数据: {e}")))?;
@@ -1099,14 +1128,15 @@ impl NetEaseClient {
             return Err(EngineError::new(ErrorCode::Shape, "网易云返回了无效数据"));
         }
 
+        limits.remaining(API_TIMEOUT)?;
+        response_code(&parsed)?;
         self.accept_response_cookies_into(&headers, cookie_jar, expected_generation)?;
 
         Ok(parsed)
     }
 
     /// Starts a QR code login flow: returns `(unikey, qr_image_data_uri)`.
-    pub fn start_qr_login(&self) -> Result<(String, String), EngineError> {
-        self.pending_qr_cookies.lock().unwrap().clear();
+    pub(super) fn start_qr_login(&self, attempt: &QrAttempt, limits: RequestLimits<'_>) -> Result<(String, String), EngineError> {
         let mut params = HashMap::new();
         params.insert("type", json!(3));
         let res = self.request_with_codes(
@@ -1114,8 +1144,9 @@ impl NetEaseClient {
             &params,
             true,
             &[200],
-            &self.pending_qr_cookies,
+            &attempt.cookies,
             None,
+            limits,
         )?;
         let unikey = res
             .get("unikey")
@@ -1137,7 +1168,7 @@ impl NetEaseClient {
     }
 
     /// Polls the status of an ongoing QR code login.
-    pub fn poll_qr_login(&self, unikey: &str) -> Result<QrPollResult, EngineError> {
+    pub(super) fn poll_qr_login(&self, unikey: &str, attempt: &QrAttempt, limits: RequestLimits<'_>) -> Result<QrPollResult, EngineError> {
         let mut params = HashMap::new();
         params.insert("key", json!(unikey));
         params.insert("type", json!(3));
@@ -1146,33 +1177,33 @@ impl NetEaseClient {
             &params,
             true,
             &[800, 801, 802, 803],
-            &self.pending_qr_cookies,
+            &attempt.cookies,
             None,
+            limits,
         )?;
         let code = res.get("code").and_then(|v| v.as_i64()).unwrap_or(801);
 
         match code {
-            800 => {
-                self.pending_qr_cookies.lock().unwrap().clear();
-                Ok(QrPollResult::Expired)
-            }
+            800 => Ok(QrPollResult::Expired),
             801 => Ok(QrPollResult::WaitingScan),
             802 => Ok(QrPollResult::ScannedWaitingConfirm),
-            803 => self.finish_qr_login_from(&self.pending_qr_cookies, &res),
+            803 => self.qr_credentials(&attempt.cookies, &res, limits).map(QrPollResult::Success),
             _ => Ok(QrPollResult::WaitingScan),
         }
     }
 
     #[cfg(test)]
-    fn finish_qr_login(&self, response: &Value) -> Result<QrPollResult, EngineError> {
-        self.finish_qr_login_from(&self.cookies, response)
+    fn finish_qr_login(&self, response: &Value) -> Result<(), EngineError> {
+        let candidate = self.qr_credentials(&self.cookies, response, RequestLimits::default())?;
+        self.commit_qr_login(self.auth_state().0, candidate)
     }
 
-    fn finish_qr_login_from(
+    fn qr_credentials(
         &self,
         source_jar: &Mutex<HashMap<String, String>>,
         response: &Value,
-    ) -> Result<QrPollResult, EngineError> {
+        limits: RequestLimits<'_>,
+    ) -> Result<QrCredentials, EngineError> {
         let mut candidate_cookies = {
             let mut lock = source_jar.lock().unwrap();
             for field in ["cookie", "cookies"] {
@@ -1194,9 +1225,9 @@ impl NetEaseClient {
         let profile = if let Some(profile) = profile_from_response(response) {
             profile
         } else {
-            match self.fetch_profile_from_jar(&candidate_jar, false, None) {
+            match self.fetch_profile_from_jar(&candidate_jar, false, None, limits) {
                 Ok(Some(profile)) => profile,
-                Ok(None) | Err(_) => match self.fetch_profile_from_jar(&candidate_jar, true, None) {
+                Ok(None) | Err(_) => match self.fetch_profile_from_jar(&candidate_jar, true, None, limits) {
                     Ok(Some(profile)) => profile,
                     _ => {
                         return Err(EngineError::new(
@@ -1208,12 +1239,18 @@ impl NetEaseClient {
             }
         };
 
-        let committed_cookies = candidate_jar.into_inner().unwrap();
-        self.pending_qr_cookies.lock().unwrap().clear();
-        let mut generation = self.auth_generation.lock().unwrap();
-        self.replace_session_locked(&mut generation, committed_cookies, Some(profile));
+        let cookies = candidate_jar.into_inner().unwrap();
+        if !cookies.contains_key("MUSIC_U") {
+            return Err(EngineError::new(ErrorCode::SignedOut, "网易云未返回登录凭据，请重新扫码。"));
+        }
+        Ok(QrCredentials { cookies, profile })
+    }
+
+    pub(super) fn commit_qr_login(&self, expected: u64, credentials: QrCredentials) -> Result<(), EngineError> {
+        let mut generation = self.lock_session(expected)?;
+        self.replace_session_locked(&mut generation, credentials.cookies, Some(credentials.profile));
         self.persist_session();
-        Ok(QrPollResult::Success)
+        Ok(())
     }
 
     /// Refreshes the user profile from `/api/nuser/account/get`.
@@ -1222,23 +1259,26 @@ impl NetEaseClient {
     }
 
     fn refresh_profile_for_session(&self, generation: u64) -> Result<Option<NetEaseProfile>, EngineError> {
+        self.refresh_profile_with_limits(generation, RequestLimits::default())
+    }
+
+    fn refresh_profile_with_limits(
+        &self, generation: u64, limits: RequestLimits<'_>,
+    ) -> Result<Option<NetEaseProfile>, EngineError> {
         {
             let _session = self.lock_session(generation)?;
             if !self.is_signed_in() {
                 return Ok(None);
             }
         }
-        let request = |is_eapi| self.fetch_profile_from_jar(&self.cookies, is_eapi, Some(generation));
+        let request = |is_eapi| self.fetch_profile_from_jar(&self.cookies, is_eapi, Some(generation), limits);
         let profile = match request(false) {
             Ok(Some(profile)) => Some(profile),
-            Ok(None) => match request(true) {
-                Ok(profile) => profile,
-                Err(err) if err.code == ErrorCode::SignedOut => return Err(err),
-                Err(_) => None,
-            },
+            Ok(None) => request(true)?,
             Err(web_err) if web_err.code == ErrorCode::SignedOut => return Err(web_err),
             Err(web_err) => match request(true) {
-                Ok(p) => p,
+                Ok(Some(profile)) => Some(profile),
+                Ok(None) => return Err(web_err),
                 Err(err) if err.code == ErrorCode::SignedOut => return Err(err),
                 Err(_) => return Err(web_err),
             },
@@ -1274,6 +1314,7 @@ impl NetEaseClient {
         cookie_jar: &Mutex<HashMap<String, String>>,
         is_eapi: bool,
         expected_generation: Option<u64>,
+        limits: RequestLimits<'_>,
     ) -> Result<Option<NetEaseProfile>, EngineError> {
         let response = self.request_raw_into(
             "/api/nuser/account/get",
@@ -1281,6 +1322,7 @@ impl NetEaseClient {
             is_eapi,
             cookie_jar,
             expected_generation,
+            limits,
         )?;
         match response.get("code").and_then(Value::as_i64) {
             Some(301 | 302 | 401) => Ok(None),
@@ -1297,15 +1339,15 @@ impl NetEaseClient {
 
     /// Fetches song details by batch from `/api/v3/song/detail`.
     pub(super) fn song_details(&self, ids: &[String], generation: u64) -> Result<Vec<Track>, EngineError> {
-        self.song_details_with_fallback(ids, &[], generation)
+        self.song_details_with_fallback(ids, &[], generation, RequestLimits::default())
     }
 
-    fn fetch_song_detail_batch(&self, chunk: &[u64], generation: u64) -> Result<Value, EngineError> {
+    fn fetch_song_detail_batch(&self, chunk: &[u64], generation: u64, limits: RequestLimits<'_>) -> Result<Value, EngineError> {
         let c_arr: Vec<Value> = chunk.iter().map(|num| json!({ "id": num })).collect();
         let mut params = HashMap::new();
         let c_str = serde_json::to_string(&c_arr).unwrap_or_default();
         params.insert("c", json!(c_str));
-        self.request_for_session("/api/v3/song/detail", &params, true, generation)
+        self.request_for_session_with_limits("/api/v3/song/detail", &params, true, generation, limits)
     }
 
     fn song_details_with_fallback(
@@ -1313,6 +1355,7 @@ impl NetEaseClient {
         ids: &[String],
         originals: &[Value],
         generation: u64,
+        limits: RequestLimits<'_>,
     ) -> Result<Vec<Track>, EngineError> {
         let meta_gen = self.cache.meta_gen();
         if ids.is_empty() {
@@ -1329,7 +1372,7 @@ impl NetEaseClient {
 
         let chunks: Vec<&[u64]> = unique_nums.chunks(SONG_DETAIL_BATCH).collect();
         let batch_results: Vec<Result<Value, EngineError>> = if chunks.len() <= 1 {
-            chunks.into_iter().map(|c| self.fetch_song_detail_batch(c, generation)).collect()
+            chunks.into_iter().map(|c| self.fetch_song_detail_batch(c, generation, limits)).collect()
         } else {
             let next_idx = AtomicUsize::new(0);
             let slots: Vec<Mutex<Option<Result<Value, EngineError>>>> =
@@ -1343,7 +1386,7 @@ impl NetEaseClient {
                             if idx >= chunks.len() {
                                 break;
                             }
-                            let res = self.fetch_song_detail_batch(chunks[idx], generation);
+                            let res = self.fetch_song_detail_batch(chunks[idx], generation, limits);
                             *slots[idx].lock().unwrap() = Some(res);
                         }
                     });
@@ -1382,6 +1425,7 @@ impl NetEaseClient {
         }
 
         let tracks = build_tracks_from_details(ids, &songs_by_id, &privs_by_id, originals);
+        limits.remaining(API_TIMEOUT)?;
         let _session = self.lock_session(generation)?;
         if self.cache.meta_gen() == meta_gen {
             self.cache_tracks(&tracks);
@@ -1402,8 +1446,12 @@ impl NetEaseClient {
         let scope = profile.as_ref().map_or_else(|| SIGNED_OUT_SCOPE.to_string(), |p| p.id.clone());
         let meta_gen = self.cache.meta_gen();
         let out = self.singleflight.run((scope.clone(), MetaKind::Home, String::new(), generation, meta_gen, 0), || {
-            let home = self.fetch_home_uncached(profile.as_ref(), generation)?;
+            let (home, complete) = self.fetch_home_uncached(profile.as_ref(), generation)?;
             let _session = self.lock_session(generation)?;
+            if !complete {
+                let last_complete = self.cache.get_meta::<Home>(&scope, MetaKind::Home, "");
+                return Ok(CommandOutput::Home(last_complete.map_or(home, |record| record.value)));
+            }
             let outcome = self
                 .cache
                 .put_meta(Some(meta_gen), &scope, MetaKind::Home, "", &home, now_epoch_ms());
@@ -1418,7 +1466,7 @@ impl NetEaseClient {
         }
     }
 
-    fn fetch_home_uncached(&self, profile: Option<&NetEaseProfile>, generation: u64) -> Result<Home, EngineError> {
+    fn fetch_home_uncached(&self, profile: Option<&NetEaseProfile>, generation: u64) -> Result<(Home, bool), EngineError> {
         let greeting = if let Some(p) = profile {
             format!("发现音乐 · {}", p.name)
         } else {
@@ -1445,6 +1493,16 @@ impl NetEaseClient {
             )
         });
 
+        let require_array = |response: Value, field| {
+            if response.get(field).is_some_and(Value::is_array) {
+                Ok(response)
+            } else {
+                Err(EngineError::new(ErrorCode::Shape, "网易云首页响应缺少列表"))
+            }
+        };
+        let rec_res = rec_res.and_then(|response| require_array(response, "result"));
+        let top_res = top_res.and_then(|response| require_array(response, "list"));
+        let complete = rec_res.is_ok() && top_res.is_ok();
         let rec_items: Vec<Item> = match &rec_res {
             Ok(res) => res
                 .get("result")
@@ -1565,11 +1623,11 @@ impl NetEaseClient {
             });
         }
 
-        Ok(Home { greeting, sections })
+        Ok((Home { greeting, sections }, complete))
     }
 
     /// Searches NetEase for tracks, albums, artists, and playlists.
-    pub(super) fn search(&self, query: &str, generation: u64) -> Result<SearchResults, EngineError> {
+    pub(super) fn search(&self, query: &str, generation: u64, limits: RequestLimits<'_>) -> Result<SearchResults, EngineError> {
         let text = query.trim();
         if text.is_empty() {
             return Ok(SearchResults::default());
@@ -1582,7 +1640,7 @@ impl NetEaseClient {
             params.insert("limit", json!(limit));
             params.insert("offset", json!(0));
             params.insert("total", json!("true"));
-            self.request_for_session("/api/cloudsearch/pc", &params, false, generation)
+            self.request_for_session_with_limits("/api/cloudsearch/pc", &params, false, generation, limits)
         };
 
         let (track_res, artist_res, album_res, playlist_res) = std::thread::scope(|scope| {
@@ -1614,7 +1672,7 @@ impl NetEaseClient {
             .iter()
             .filter_map(|s| s.get("id").and_then(value_id_str))
             .collect();
-        let tracks = self.song_details_with_fallback(&song_ids, &raw_songs, generation)?;
+        let tracks = self.song_details_with_fallback(&song_ids, &raw_songs, generation, limits)?;
 
         let artists: Vec<Item> = artist_res
             .get("result")
@@ -1813,7 +1871,7 @@ impl NetEaseClient {
                 .iter()
                 .filter_map(|s| s.get("id").and_then(value_id_str))
                 .collect();
-            let tracks = self.song_details_with_fallback(&ids, &songs, generation)?;
+            let tracks = self.song_details_with_fallback(&ids, &songs, generation, RequestLimits::default())?;
 
             let collection = Collection {
                 header: Header {
@@ -1838,7 +1896,7 @@ impl NetEaseClient {
         let raw_id = valid_positive_id(uri.strip_prefix("netease:playlist:").unwrap_or(uri))?;
         let p = self.fetch_playlist_detail(&raw_id, generation)?;
         let parsed = parse_playlist_detail(&p);
-        let mut tracks = self.song_details_with_fallback(&parsed.track_ids, parsed.preview_tracks, generation)?;
+        let mut tracks = self.song_details_with_fallback(&parsed.track_ids, parsed.preview_tracks, generation, RequestLimits::default())?;
         apply_added_at(&mut tracks, &parsed.track_added_at);
         let total = parsed.track_count.unwrap_or(tracks.len() as f64);
 
@@ -1897,7 +1955,7 @@ impl NetEaseClient {
             .filter_map(|s| s.get("id").and_then(value_id_str))
             .collect();
 
-        let tracks = self.song_details_with_fallback(&song_ids, raw_songs, generation)?;
+        let tracks = self.song_details_with_fallback(&song_ids, raw_songs, generation, RequestLimits::default())?;
 
         Ok(Collection {
             header: Header {
@@ -1950,7 +2008,7 @@ impl NetEaseClient {
             .iter()
             .filter_map(|s| s.get("id").and_then(value_id_str))
             .collect();
-        let tracks = self.song_details_with_fallback(&hot_ids, raw_hot, generation)?;
+        let tracks = self.song_details_with_fallback(&hot_ids, raw_hot, generation, RequestLimits::default())?;
 
         let releases = alb_res
             .ok()
@@ -2401,7 +2459,7 @@ impl NetEaseClient {
             match self.fetch_playlist_detail(&pid, generation) {
                 Ok(p) => {
                     let parsed = parse_playlist_detail(&p);
-                    let mut tracks = self.song_details_with_fallback(&parsed.track_ids, parsed.preview_tracks, generation)?;
+                    let mut tracks = self.song_details_with_fallback(&parsed.track_ids, parsed.preview_tracks, generation, RequestLimits::default())?;
                     apply_added_at(&mut tracks, &parsed.track_added_at);
                     let cover = tracks
                         .first()
@@ -2651,6 +2709,12 @@ impl NetEaseClient {
         params.insert("tv", json!(-1));
 
         let res = self.request_for_session("/api/song/lyric", &params, false, generation)?;
+        let no_lyrics = |response: &Value| {
+            ["nolyric", "uncollected"].iter().any(|key| response.get(key).and_then(Value::as_bool) == Some(true))
+        };
+        if no_lyrics(&res) {
+            return Ok(parse_lyrics(""));
+        }
         let mut lrc = res
             .get("lrc")
             .and_then(|l| l.get("lyric"))
@@ -2670,14 +2734,11 @@ impl NetEaseClient {
             eapi_params.insert("yv", json!(0));
             eapi_params.insert("ytv", json!(0));
             eapi_params.insert("yrv", json!(0));
-            if let Ok(desktop_res) = self.request_for_session("/api/song/lyric/v1", &eapi_params, true, generation) {
-                if let Some(d_lrc) = desktop_res
-                    .get("lrc")
-                    .and_then(|l| l.get("lyric"))
-                    .and_then(Value::as_str)
-                {
-                    lrc = d_lrc.to_string();
-                }
+            let desktop = self.request_for_session("/api/song/lyric/v1", &eapi_params, true, generation)?;
+            if let Some(text) = desktop.get("lrc").and_then(|l| l.get("lyric")).and_then(Value::as_str) {
+                lrc = text.to_string();
+            } else if !no_lyrics(&desktop) {
+                return Err(EngineError::new(ErrorCode::Shape, "网易云歌词响应缺少有效内容"));
             }
         }
 
@@ -2730,8 +2791,12 @@ impl NetEaseClient {
     }
 
     /// Background refresh of Liked Songs after mutating the same session's library.
-    pub(super) fn refresh_liked_songs_if_changed(&self, generation: u64) {
-        let _ = self.fetch_and_cache_collection(MetaKind::LikedSongs, "", true, generation);
+    pub(super) fn refresh_liked_songs_if_changed(&self, generation: u64) -> Result<(), EngineError> {
+        self.fetch_and_cache_collection(MetaKind::LikedSongs, "", true, generation).map(|_| ())
+    }
+
+    pub(super) fn liked_revision(&self) -> u64 {
+        *self.liked_revision.lock().unwrap()
     }
 }
 
@@ -2879,16 +2944,9 @@ fn build_tracks_from_details(
     tracks
 }
 
-fn map_ureq_error(err: ureq::Error) -> EngineError {
-    match err {
-        ureq::Error::Timeout(_) => {
-            EngineError::new(ErrorCode::Timeout, "网易云请求超时，请稍后重试")
-        }
-        other => EngineError::new(
-            ErrorCode::Internal,
-            format!("无法读取网易云音乐，请检查网络及系统代理后重试: {other}"),
-        ),
-    }
+fn response_code(response: &Value) -> Result<i64, EngineError> {
+    response.get("code").and_then(Value::as_i64)
+        .ok_or_else(|| EngineError::new(ErrorCode::Shape, "网易云响应缺少有效的业务状态"))
 }
 
 fn song_cover_url(s: &Value) -> String {
@@ -3114,23 +3172,26 @@ enum StreamLookup {
 }
 
 fn parse_player_url_response(res: &Value, id_num: u64) -> Result<StreamLookup, EngineError> {
-    let code = res.get("code").and_then(Value::as_i64).unwrap_or(200);
-    if code == 460 || code == -460 {
-        return Err(EngineError::new(ErrorCode::Internal, format!("460:{code}")));
+    let code = response_code(res)?;
+    if matches!(code, 405 | 429 | 460 | -460) {
+        return Err(EngineError::new(ErrorCode::Internal, "网易云暂时限制了请求，请稍后再试"));
+    }
+    if code != 200 {
+        return Err(EngineError::new(ErrorCode::Internal, format!("网易云音频地址请求失败（{code}）")));
     }
 
-    let audio_obj = res
-        .get("data")
-        .and_then(Value::as_array)
-        .and_then(|arr| arr.iter().find(|item| item.get("id").and_then(value_id_u64) == Some(id_num)));
-
-    let Some(audio) = audio_obj else {
-        return Ok(StreamLookup::TryFallback);
+    let tracks = res.get("data").and_then(Value::as_array)
+        .ok_or_else(|| EngineError::new(ErrorCode::Shape, "网易云响应缺少音频地址列表"))?;
+    let Some(audio) = tracks.iter().find(|item| item.get("id").and_then(value_id_u64) == Some(id_num)) else {
+        return Ok(StreamLookup::Unavailable);
     };
 
     if let Some(audio_code) = audio.get("code").and_then(Value::as_i64) {
-        if audio_code == 460 || audio_code == -460 {
-            return Err(EngineError::new(ErrorCode::Internal, format!("460:{audio_code}")));
+        if matches!(audio_code, 405 | 429 | 460 | -460) {
+            return Err(EngineError::new(ErrorCode::Internal, "网易云暂时限制了请求，请稍后再试"));
+        }
+        if audio_code >= 500 {
+            return Err(EngineError::new(ErrorCode::Internal, "网易云音频服务暂时不可用"));
         }
         if audio_code != 200 {
             return Ok(StreamLookup::Unavailable);
@@ -3155,14 +3216,8 @@ fn parse_player_url_response(res: &Value, id_num: u64) -> Result<StreamLookup, E
         raw_url.to_string()
     };
 
-    if !secure_url.starts_with("https://") {
-        return Ok(StreamLookup::TryFallback);
-    }
-    let Some(host) = url_host(&secure_url) else {
-        return Ok(StreamLookup::TryFallback);
-    };
-    if !is_music_126_audio_host(host) {
-        return Ok(StreamLookup::TryFallback);
+    if !url::Url::parse(&secure_url).is_ok_and(|url| allowed_audio_url(&url)) {
+        return Err(EngineError::new(ErrorCode::Shape, "网易云返回了无效的音频地址"));
     }
 
     let audio_type = audio
@@ -3183,15 +3238,15 @@ impl NetEaseClient {
         id_num: u64,
         level: &str,
         encode_type: &str,
-        is_eapi: bool,
         selection: AudioSelection,
+        limits: RequestLimits<'_>,
     ) -> Result<StreamLookup, EngineError> {
         let mut params = HashMap::new();
         params.insert("ids", json!(format!("[{id_num}]")));
         params.insert("level", json!(level));
         params.insert("encodeType", json!(encode_type));
 
-        let res = self.request_for_session("/api/song/enhance/player/url/v1", &params, is_eapi, selection.generation)?;
+        let res = self.request_for_session_with_limits("/api/song/enhance/player/url/v1", &params, true, selection.generation, limits)?;
         parse_player_url_response(&res, id_num)
     }
 
@@ -3220,56 +3275,13 @@ impl NetEaseClient {
         }
     }
 
-    fn fetch_stream_url_once(&self, id_num: u64, selection: AudioSelection) -> Result<Option<StreamResolution>, EngineError> {
-        let tiers = Self::quality_tiers(selection.quality);
-        let mut last_err: Option<EngineError> = None;
-
-        for &(level, encode_type) in tiers {
-            match self.query_player_url(id_num, level, encode_type, true, selection) {
-                Ok(StreamLookup::Url(url)) => {
-                    return Ok(Some(StreamResolution {
-                        url,
-                        tier: level.to_string(),
-                    }));
-                }
-                Ok(StreamLookup::Unavailable) => return Ok(None),
-                Ok(StreamLookup::TryFallback) => continue,
-                Err(err) if err.code == ErrorCode::SignedOut => return Err(err),
-                Err(err) if err.message.starts_with("460:") => {
-                    // When EAPI hits risk control 460, try Web API endpoint for this tier (which also refreshes NMTID).
-                    match self.query_player_url(id_num, level, encode_type, false, selection) {
-                        Ok(StreamLookup::Url(url)) => {
-                            return Ok(Some(StreamResolution {
-                                url,
-                                tier: level.to_string(),
-                            }));
-                        }
-                        Ok(StreamLookup::Unavailable) => return Ok(None),
-                        Ok(StreamLookup::TryFallback) => {
-                            last_err = Some(err);
-                            continue;
-                        }
-                        Err(web_err) if web_err.code == ErrorCode::SignedOut => return Err(web_err),
-                        Err(web_err) if web_err.message.starts_with("460:") => return Err(web_err),
-                        Err(_) => return Err(err),
-                    }
-                }
-                Err(err) => {
-                    log::warn!("player url query failed for {id_num} at {level}: {err}");
-                    last_err = Some(err);
-                    continue;
-                }
-            }
-        }
-        if let Some(err) = last_err {
-            return Err(err);
-        }
-        Ok(None)
+    pub(super) fn audio_selection(&self) -> AudioSelection {
+        self.audio_selection_for_session(self.auth_state().0)
     }
 
-    pub(super) fn audio_selection(&self) -> AudioSelection {
+    pub(super) fn audio_selection_for_session(&self, generation: u64) -> AudioSelection {
         AudioSelection {
-            generation: self.auth_state().0,
+            generation,
             quality: self.quality(),
             clear_gen: self.cache.audio_clear_gen(),
         }
@@ -3307,6 +3319,14 @@ impl NetEaseClient {
         }
     }
 
+    fn open_audio_download(
+        &self, url: &str, limits: RequestLimits<'_>,
+    ) -> Result<(ureq::http::Response<ureq::Body>, super::http::RequestSlot), AudioHttpError> {
+        let slot = self.download_slots.acquire(limits)?;
+        let response = open_audio_response(&self.download_agent, url, UA, &format!("{SITE}/"), limits)?;
+        Ok((response, slot))
+    }
+
     /// Opens a progressive HTTP audio stream and writes a cache part when caching is enabled.
     pub(super) fn open_audio_stream_with_cache(
         &self,
@@ -3314,25 +3334,11 @@ impl NetEaseClient {
         max_bytes: u64,
         cache_target: (&str, AudioSelection, &str),
         is_cancelled: CancelLoad,
-        on_download_done: Option<Box<dyn FnOnce(bool) + Send>>,
-    ) -> Result<ProgressiveAudioStream, EngineError> {
-        let resp = self
-            .download_agent
-            .get(stream_url)
-            .header("User-Agent", UA)
-            .header("Referer", format!("{SITE}/"))
-            .call()
-            .map_err(map_ureq_error)?;
-        if is_cancelled() {
-            return Err(EngineError::new(ErrorCode::Internal, "音频加载已取消"));
-        }
-        let status = resp.status();
-        if !status.is_success() {
-            return Err(EngineError::new(
-                ErrorCode::NotFound,
-                format!("音频下载失败（HTTP {}）", status.as_u16()),
-            ));
-        }
+        deadline: Instant,
+        on_download_done: Option<Box<dyn FnOnce(DownloadOutcome) + Send>>,
+    ) -> Result<ProgressiveAudioStream, AudioHttpError> {
+        let limits = RequestLimits { deadline: Some(deadline), cancelled: Some(is_cancelled.as_ref()) };
+        let (resp, slot) = self.open_audio_download(stream_url, limits)?;
 
         let total_len = resp
             .headers()
@@ -3344,7 +3350,7 @@ impl NetEaseClient {
                 return Err(EngineError::new(
                     ErrorCode::Shape,
                     format!("音频文件过大（{len} 字节），超出限制"),
-                ));
+                ).into());
             }
         }
 
@@ -3381,24 +3387,26 @@ impl NetEaseClient {
         let url_hint = hint.clone();
         let mime_for_commit = mime_type.clone().unwrap_or_default();
 
+        let cancelled_load = Arc::clone(&is_cancelled);
         std::thread::Builder::new()
             .name("netease-audio-dl".into())
             .spawn(move || {
+                let _slot = slot;
                 let mut chunk = vec![0u8; STREAM_CHUNK_BYTES];
                 let mut read_total: u64 = 0;
                 let mut sniffed_ext: Option<&'static str> = None;
                 let mut disk_job = disk_job;
                 let mut on_done = on_download_done;
 
-                let cancelled = || is_cancelled() || bg_buffer.is_cancelled();
+                let cancelled = || cancelled_load() || bg_buffer.is_cancelled();
                 let fits_cache = |received: u64| {
                     cache.audio_clear_gen() == clear_gen
                         && total_len.unwrap_or(0).max(received) <= cache.audio_limit_bytes()
                 };
-                let clean_eof = loop {
+                let outcome = loop {
                     if cancelled() {
                         bg_buffer.cancel();
-                        break false;
+                        break DownloadOutcome::Cancelled;
                     }
                     if disk_job.is_some() && !fits_cache(read_total) {
                         disk_job = None;
@@ -3406,28 +3414,25 @@ impl NetEaseClient {
                     let read = body_reader.read(&mut chunk);
                     if cancelled() {
                         bg_buffer.cancel();
-                        break false;
+                        break DownloadOutcome::Cancelled;
                     }
                     match read {
                         Ok(0) => {
                             if read_total == 0 {
-                                bg_buffer.finish_error("音频响应为空".to_string());
-                                break false;
+                                break DownloadOutcome::Failed(EngineError::new(ErrorCode::Shape, "音频响应为空"));
                             }
                             if let Some(expected) = total_len {
                                 if read_total != expected {
-                                    bg_buffer.finish_error("音频下载不完整".to_string());
-                                    break false;
+                                    break DownloadOutcome::Failed(EngineError::new(ErrorCode::Internal, "音频下载不完整"));
                                 }
                             }
                             bg_buffer.finish_eof();
-                            break true;
+                            break DownloadOutcome::Complete;
                         }
                         Ok(n) => {
                             read_total += n as u64;
                             if read_total > max_bytes {
-                                bg_buffer.finish_error(format!("音频文件超出大小限制（{max_bytes} 字节）"));
-                                break false;
+                                break DownloadOutcome::Failed(EngineError::new(ErrorCode::Shape, "音频文件超出大小限制"));
                             }
                             if sniffed_ext.is_none() {
                                 sniffed_ext = sniff_audio_ext(&chunk[..n]);
@@ -3444,13 +3449,20 @@ impl NetEaseClient {
                         }
                         Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                         Err(e) => {
-                            bg_buffer.finish_error(format!("读取音频数据失败: {e}"));
-                            break false;
+                            let error = if e.kind() == io::ErrorKind::TimedOut {
+                                timeout_error()
+                            } else {
+                                EngineError::new(ErrorCode::Internal, format!("读取音频数据失败: {e}"))
+                            };
+                            break DownloadOutcome::Failed(error);
                         }
                     }
                 };
 
-                if clean_eof && !cancelled() && fits_cache(read_total) {
+                if let DownloadOutcome::Failed(error) = &outcome {
+                    bg_buffer.finish_error(error.clone());
+                }
+                if matches!(outcome, DownloadOutcome::Complete) && !cancelled() && fits_cache(read_total) {
                     if let Some((track_id, actual_tier, mut writer, part)) = disk_job {
                         let complete = writer.flush().is_ok();
                         drop(writer);
@@ -3460,7 +3472,8 @@ impl NetEaseClient {
                                 .map(ToString::to_string)
                                 .or(url_hint)
                                 .unwrap_or_else(|| "mp3".to_string());
-                            if let Err(err) = cache.commit_audio_if(
+                            if validate_audio_part(&part_path, read_total, &ext)
+                                && let Err(err) = cache.commit_audio_if(
                                 part,
                                 CommitAudioRequest {
                                     track_id,
@@ -3483,14 +3496,14 @@ impl NetEaseClient {
                 }
 
                 if let Some(cb) = on_done.take() {
-                    cb(clean_eof);
+                    cb(outcome);
                 }
             })
             .map_err(|e| EngineError::new(ErrorCode::Internal, format!("无法启动音频下载线程: {e}")))?;
 
-        if let Err(err) = buffer.wait_prebuffer(STREAM_PREBUFFER_BYTES) {
+        if let Err(err) = buffer.wait_prebuffer(STREAM_PREBUFFER_BYTES, limits) {
             cancel.cancel();
-            return Err(err);
+            return Err(err.into());
         }
 
         Ok(ProgressiveAudioStream {
@@ -3503,21 +3516,25 @@ impl NetEaseClient {
     }
 
     /// Background single-slot pre-download of an upcoming track directly into the disk audio cache.
-    pub fn prefetch_track_audio(&self, track_uri: &str, cancel: &AtomicBool) {
-        if cancel.load(Ordering::Acquire) || !self.is_signed_in() {
-            return;
+    pub(super) fn prefetch_track_audio(&self, track_uri: &str, selection: AudioSelection, cancel: &AtomicBool) {
+        {
+            let Ok(_session) = self.lock_session(selection.generation) else { return };
+            if cancel.load(Ordering::Acquire) || !self.is_signed_in() {
+                return;
+            }
         }
         let raw_id = track_uri.strip_prefix("netease:track:").unwrap_or(track_uri);
         if raw_id.parse::<u64>().is_err() {
             return;
         }
-        let selection = self.audio_selection();
         let limit = self.cache.audio_limit_bytes();
         if limit == 0 || self.cache.has_audio(raw_id, selection.quality) {
             return;
         }
 
-        let resolved = match self.stream_url_with_tier(track_uri, selection) {
+        let cancelled = || cancel.load(Ordering::Acquire);
+        let limits = RequestLimits { deadline: Some(Instant::now() + PLAY_START_TIMEOUT), cancelled: Some(&cancelled) };
+        let resolved = match self.stream_url_with_tier(track_uri, selection, limits) {
             Ok(r) => r,
             Err(_) => return,
         };
@@ -3529,16 +3546,10 @@ impl NetEaseClient {
             return;
         }
 
-        let Ok(resp) = self
-            .download_agent
-            .get(&resolved.url)
-            .header("User-Agent", UA)
-            .header("Referer", format!("{SITE}/"))
-            .call()
-        else {
+        let Ok((resp, _slot)) = self.open_audio_download(&resolved.url, limits) else {
             return;
         };
-        if cancel.load(Ordering::Acquire) || self.cache.audio_clear_gen() != clear_gen || !resp.status().is_success() {
+        if self.cache.audio_clear_gen() != clear_gen {
             return;
         }
 
@@ -3617,6 +3628,9 @@ impl NetEaseClient {
             .map(ToString::to_string)
             .or(url_hint)
             .unwrap_or_else(|| "mp3".to_string());
+        if !validate_audio_part(&part_path, read_total, &ext) {
+            return;
+        }
         let Ok(_session) = self.lock_session(selection.generation) else {
             return;
         };
@@ -3638,37 +3652,14 @@ impl NetEaseClient {
         }
     }
 
-    /// Downloads raw audio bytes from a CDN stream URL without sending account cookies.
-    pub fn download_bytes(&self, stream_url: &str, max_bytes: u64) -> Result<Vec<u8>, EngineError> {
-        let resp = self
-            .download_agent
-            .get(stream_url)
-            .header("User-Agent", UA)
-            .header("Referer", format!("{SITE}/"))
-            .call()
-            .map_err(map_ureq_error)?;
-        let status = resp.status();
-        if !status.is_success() {
-            return Err(EngineError::new(
-                ErrorCode::NotFound,
-                format!("音频下载失败（HTTP {}）", status.as_u16()),
-            ));
-        }
-        resp.into_body()
-            .into_with_config()
-            .limit(max_bytes)
-            .read_to_vec()
-            .map_err(|e| EngineError::new(ErrorCode::Shape, format!("读取音频数据失败: {e}")))
-    }
-
-    /// Fetches audio stream URL (MP3/FLAC) for a track, deduplicating concurrent lookups.
     #[cfg(test)]
     fn stream_url(&self, id_or_uri: &str) -> Result<String, EngineError> {
-        self.stream_url_with_tier(id_or_uri, self.audio_selection()).map(|r| r.url)
+        self.stream_url_with_tier(id_or_uri, self.audio_selection(), RequestLimits::default()).map(|r| r.url)
     }
 
     /// Resolves and deduplicates URLs within a single account session and quality.
-    pub(super) fn stream_url_with_tier(&self, id_or_uri: &str, selection: AudioSelection) -> Result<StreamResolution, EngineError> {
+    pub(super) fn stream_url_with_tier(&self, id_or_uri: &str, selection: AudioSelection, limits: RequestLimits<'_>) -> Result<StreamResolution, EngineError> {
+        limits.remaining(PLAY_START_TIMEOUT)?;
         let raw_id = id_or_uri.strip_prefix("netease:track:").unwrap_or(id_or_uri);
         let id_num = raw_id.parse::<u64>().map_err(|_| {
             EngineError::new(ErrorCode::NotFound, format!("无效的歌曲 ID: {raw_id}"))
@@ -3684,7 +3675,7 @@ impl NetEaseClient {
                 }
             }
 
-            let result = self.resolve_stream_url_uncached(id_num, selection)?;
+            let result = self.resolve_stream_url_uncached(id_num, selection, limits)?;
             let _session = self.lock_session(selection.generation)?;
             let mut cache = self.stream_cache.lock().unwrap();
             if self.quality() == selection.quality {
@@ -3692,44 +3683,22 @@ impl NetEaseClient {
             }
             Ok(result)
         })?;
+        limits.remaining(PLAY_START_TIMEOUT)?;
         let _session = self.lock_session(selection.generation)?;
         Ok(result)
     }
 
-    fn resolve_stream_url_uncached(&self, id_num: u64, selection: AudioSelection) -> Result<StreamResolution, EngineError> {
-        // Fetch with automatic 460 retry
-        let mut final_res = None;
-        for attempt in 0..2 {
-            match self.fetch_stream_url_once(id_num, selection) {
-                Ok(Some(res)) => {
-                    final_res = Some(res);
-                    break;
-                }
-                Ok(None) => break,
-                Err(err) if err.message.starts_with("460:") => {
-                    if attempt == 1 {
-                        return Err(EngineError::new(
-                            ErrorCode::Internal,
-                            "网易云仍拒绝播放请求（460），请稍后再试，并在官方客户端确认该歌曲可正常播放",
-                        ));
-                    }
-                    log::warn!("NetEase returned risk control 460; delaying 1000ms for NMTID renewal");
-                    std::thread::sleep(Duration::from_millis(1000));
-                }
-                Err(err) => return Err(err),
+    fn resolve_stream_url_uncached(
+        &self, id_num: u64, selection: AudioSelection, limits: RequestLimits<'_>,
+    ) -> Result<StreamResolution, EngineError> {
+        for &(level, encode_type) in Self::quality_tiers(selection.quality) {
+            match self.query_player_url(id_num, level, encode_type, selection, limits)? {
+                StreamLookup::Url(url) => return Ok(StreamResolution { url, tier: level.to_string() }),
+                StreamLookup::Unavailable => break,
+                StreamLookup::TryFallback => {}
             }
         }
-
-        let Some(res) = final_res else {
-            let reason = if !self.is_signed_in() {
-                "该歌曲需要登录或开通 VIP 才能播放，请先扫码登录"
-            } else {
-                "该歌曲暂无可用播放地址或需要黑胶 VIP"
-            };
-            return Err(EngineError::new(ErrorCode::NotFound, reason));
-        };
-
-        Ok(res)
+        Err(EngineError::new(ErrorCode::NotFound, "该歌曲暂无可用播放地址或需要黑胶 VIP"))
     }
 
     /// Adds or removes a track from Liked Songs and updates local caches consistently.
@@ -3802,6 +3771,16 @@ impl NetEaseClient {
     }
 }
 
+fn validate_audio_part(path: &Path, length: u64, extension: &str) -> bool {
+    let Ok(file) = fs::File::open(path) else { return false };
+    rodio::Decoder::builder()
+        .with_data(BufReader::new(file))
+        .with_byte_len(length)
+        .with_hint(extension)
+        .build()
+        .is_ok_and(|mut decoder| decoder.next().is_some())
+}
+
 fn sniff_audio_ext(chunk: &[u8]) -> Option<&'static str> {
     if chunk.starts_with(b"fLaC") {
         return Some("flac");
@@ -3850,7 +3829,7 @@ mod tests {
         headers.append(SET_COOKIE, HeaderValue::from_static("MUSIC_U=fixture; Path=/"));
         headers.append(SET_COOKIE, HeaderValue::from_static("__csrf=fixture; Path=/"));
         client.accept_response_cookies(&headers);
-        assert_eq!(client.finish_qr_login(&confirmed), Ok(QrPollResult::Success));
+        assert_eq!(client.finish_qr_login(&confirmed), Ok(()));
         let restored = NetEaseClient::new(&data);
         assert!(restored.is_signed_in());
         assert_eq!(restored.profile().unwrap().id, "42");
@@ -3905,6 +3884,132 @@ mod tests {
 
         client.clear_session();
         let _ = fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn inconclusive_profile_and_like_responses_keep_the_existing_state() {
+        let root = test_dir("inconclusive-profile");
+        let mut client = NetEaseClient::new(&root);
+        client.finish_qr_login(&json!({
+            "cookie": "MUSIC_U=fixture",
+            "profile": { "userId": "42", "nickname": "Fixture" },
+        })).unwrap();
+        client.cache.put_meta(None, "42", MetaKind::Home, "", &Home::default(), now_epoch_ms());
+        client.agent = ureq::Agent::config_builder()
+            .middleware(|request: ureq::http::Request<ureq::SendBody>, _: ureq::middleware::MiddlewareNext<'_>| {
+                let (status, response) = match request.uri().path() {
+                    "/api/nuser/account/get" => (200, r#"{"code":200,"profile":null}"#),
+                    "/eapi/nuser/account/get" => (503, ""),
+                    "/eapi/radio/like" => (200, "{}"),
+                    path => panic!("unexpected request to {path}"),
+                };
+                Ok(ureq::http::Response::builder().status(status)
+                    .body(ureq::Body::builder().data(response)).unwrap())
+            })
+            .build().into();
+
+        let generation = client.auth_state().0;
+        assert!(client.refresh_profile_for_session(generation).is_err());
+        assert_eq!(client.auth_state(), (generation, true));
+        assert!(client.session_file.exists());
+        assert!(client.cache.get_meta::<Home>("42", MetaKind::Home, "").is_some());
+        let revision = client.liked_revision();
+        let error = client.set_liked("42", true, generation).unwrap_err();
+        assert_eq!(error.code, ErrorCode::Shape);
+        assert_eq!(client.liked_revision(), revision);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn incomplete_home_or_lyrics_cannot_replace_the_previous_cache() {
+        let mut client = NetEaseClient::new_with_cache(Path::new(""), CacheStore::open_in_memory());
+        client.agent = ureq::Agent::config_builder()
+            .middleware(|request: ureq::http::Request<ureq::SendBody>, _: ureq::middleware::MiddlewareNext<'_>| {
+                let (status, response) = match request.uri().path() {
+                    "/api/personalized/playlist" => (200, r#"{"code":200,"result":[]}"#),
+                    "/api/toplist/detail" => (503, ""),
+                    "/api/song/lyric" => (200, r#"{"code":200,"lrc":{"lyric":""}}"#),
+                    "/eapi/song/lyric/v1" => (503, ""),
+                    path => panic!("unexpected request to {path}"),
+                };
+                Ok(ureq::http::Response::builder().status(status)
+                    .body(ureq::Body::builder().data(response)).unwrap())
+            })
+            .build().into();
+        let generation = client.auth_state().0;
+        let fetched_at = now_epoch_ms() - 31 * 86_400_000;
+        client.cache.put_meta(None, SIGNED_OUT_SCOPE, MetaKind::Home, "", &Home {
+            greeting: "Last complete Home".into(), ..Home::default()
+        }, fetched_at);
+        client.cache.put_meta(None, GLOBAL_SCOPE, MetaKind::Lyrics, "netease:track:42", &parse_lyrics("Last complete lyrics"), fetched_at);
+
+        let (home, _) = client.query_home(true, generation).unwrap();
+        assert_eq!(home.greeting, "Last complete Home");
+        assert!(client.query_lyrics("42", true, generation).is_err());
+        let home = client.cache.get_meta::<Home>(SIGNED_OUT_SCOPE, MetaKind::Home, "").unwrap();
+        let lyrics = client.cache.get_meta::<Lyrics>(GLOBAL_SCOPE, MetaKind::Lyrics, "netease:track:42").unwrap();
+        assert_eq!((home.fetched_at, lyrics.fetched_at), (fetched_at, fetched_at));
+        assert_eq!(lyrics.value.lines[0].words, "Last complete lyrics");
+    }
+
+    #[test]
+    fn upstream_failure_stops_quality_fallback() {
+        let mut client = NetEaseClient::new_with_cache(Path::new(""), CacheStore::open_in_memory());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&calls);
+        client.agent = ureq::Agent::config_builder()
+            .middleware(move |_: ureq::http::Request<ureq::SendBody>, _: ureq::middleware::MiddlewareNext<'_>| {
+                count.fetch_add(1, Ordering::Relaxed);
+                Ok(ureq::http::Response::builder().status(503)
+                    .body(ureq::Body::builder().data("")).unwrap())
+            })
+            .build().into();
+        client.set_quality(AudioQuality::Hires);
+        let result = client.stream_url_with_tier("42", client.audio_selection(), RequestLimits::default());
+        assert_eq!(result.unwrap_err().code, ErrorCode::Internal);
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn a_blocked_qr_poll_leaves_commands_and_login_cancellation_responsive() {
+        let mut client = NetEaseClient::new_with_cache(Path::new(""), CacheStore::open_in_memory());
+        let (started, waiting) = std::sync::mpsc::channel();
+        let (release, blocked) = std::sync::mpsc::channel();
+        let blocked = Mutex::new(blocked);
+        client.agent = ureq::Agent::config_builder()
+            .middleware(move |request: ureq::http::Request<ureq::SendBody>, _: ureq::middleware::MiddlewareNext<'_>| {
+                let response = match request.uri().path() {
+                    "/eapi/login/qrcode/unikey" => r#"{"code":200,"unikey":"fixture"}"#,
+                    "/eapi/login/qrcode/client/login" => {
+                        started.send(()).unwrap();
+                        let _ = blocked.lock().unwrap().recv_timeout(Duration::from_secs(5));
+                        r#"{"code":803,"cookie":"MUSIC_U=fixture","profile":{"userId":"42","nickname":"Fixture"}}"#
+                    }
+                    path => panic!("unexpected request to {path}"),
+                };
+                Ok(ureq::http::Response::new(ureq::Body::builder().data(response)))
+            })
+            .build().into();
+        let client = Arc::new(client);
+        let (session, mut state, runner) = crate::music::netease::session::start_with_client(Arc::clone(&client));
+        session.sign_in();
+        waiting.recv_timeout(Duration::from_secs(3)).unwrap();
+
+        let mut pause = session.command(crate::music::command::Command::Pause);
+        session.cancel_sign_in();
+        let deadline = Instant::now() + Duration::from_secs(1);
+        loop {
+            if state.has_changed().unwrap_or(false) && state.borrow_and_update().health.status == crate::music::model::HealthStatus::Ready {
+                break;
+            }
+            assert!(Instant::now() < deadline, "QR HTTP blocked the session runner");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(pause.try_recv().unwrap().is_ok());
+        release.send(()).unwrap();
+        assert!(session.shutdown(Duration::from_secs(1)));
+        runner.join().unwrap();
+        assert!(!client.is_signed_in());
     }
 
     #[test]
@@ -3978,7 +4083,7 @@ mod tests {
         assert_eq!(client.fetch_playlist_uncached("netease:playlist:21", old_generation).unwrap_err().code, ErrorCode::SignedOut);
         assert_eq!(client.fetch_album_uncached("netease:album:21", old_generation).unwrap_err().code, ErrorCode::SignedOut);
         assert_eq!(client.fetch_artist_uncached("netease:artist:21", old_generation).unwrap_err().code, ErrorCode::SignedOut);
-        client.refresh_liked_songs_if_changed(old_generation);
+        assert!(client.refresh_liked_songs_if_changed(old_generation).is_err());
 
         let mut headers = HeaderMap::new();
         headers.append(SET_COOKIE, HeaderValue::from_static("MUSIC_U=old; Path=/"));
@@ -4052,7 +4157,7 @@ mod tests {
                 (StreamResolution { url: "new".into(), tier: "lossless".into() }, Instant::now()),
             );
             scope.spawn(move || {
-                answer.send(client.stream_url_with_tier("42", next)).unwrap();
+                answer.send(client.stream_url_with_tier("42", next, RequestLimits::default())).unwrap();
             });
             let result = received.recv_timeout(Duration::from_secs(2));
             release.send(()).unwrap();
@@ -4080,7 +4185,17 @@ mod tests {
                     .map_err(|_| io::Error::other("test did not release the next audio chunk"))?;
             }
             let count = buf.len().min(STREAM_CHUNK_BYTES - offset);
+            let mut header = [0u8; 44];
+            header[0..4].copy_from_slice(b"RIFF");
+            header[4..8].copy_from_slice(&((TEST_AUDIO_BYTES - 8) as u32).to_le_bytes());
+            header[8..40].copy_from_slice(b"WAVEfmt \x10\x00\x00\x00\x01\x00\x01\x00\x40\x1f\x00\x00\x80\x3e\x00\x00\x02\x00\x10\x00data");
+            header[40..44].copy_from_slice(&((TEST_AUDIO_BYTES - 44) as u32).to_le_bytes());
             buf[..count].fill(1);
+            for (index, byte) in buf[..count].iter_mut().enumerate() {
+                if let Some(value) = header.get(self.sent + index) {
+                    *byte = *value;
+                }
+            }
             self.sent += count;
             Ok(count)
         }
@@ -4122,11 +4237,12 @@ mod tests {
             let selection = client.audio_selection();
             let (done, complete) = mpsc::channel();
             let mut stream = client.open_audio_stream_with_cache(
-                "https://example.invalid/fixture.mp3",
+                "https://m701.music.126.net/fixture.wav",
                 total,
                 ("42", selection, "exhigh"),
                 Arc::new(|| false),
-                Some(Box::new(move |clean| { let _ = done.send(clean); })),
+                Instant::now() + PLAY_START_TIMEOUT,
+                Some(Box::new(move |outcome| { let _ = done.send(matches!(outcome, DownloadOutcome::Complete)); })),
             ).unwrap();
 
             let audio_dir = root.join("cache/audio");
@@ -4135,7 +4251,8 @@ mod tests {
             advance.send(()).unwrap();
             let mut received = vec![0; STREAM_CHUNK_BYTES * 2];
             stream.reader.read_exact(&mut received).unwrap();
-            assert!(received.iter().all(|byte| *byte == 1));
+            assert_eq!(&received[..4], b"RIFF");
+            assert!(received[44..].iter().all(|byte| *byte == 1));
             assert_eq!(fs::read_dir(&audio_dir).unwrap().next().is_some(), next_limit >= total);
 
             advance.send(()).unwrap();
@@ -4145,6 +4262,51 @@ mod tests {
             drop(client);
             let _ = fs::remove_dir_all(root);
         }
+    }
+
+    #[test]
+    fn stalled_audio_reports_timeout_after_initial_playable_bytes() {
+        struct InterruptedBody {
+            first: bool,
+            advance: Arc<Mutex<std::sync::mpsc::Receiver<()>>>,
+        }
+
+        impl Read for InterruptedBody {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                if self.first {
+                    self.first = false;
+                    buf.fill(1);
+                    return Ok(buf.len());
+                }
+                let _ = self.advance.lock().unwrap().recv_timeout(Duration::from_secs(5));
+                Err(io::Error::new(io::ErrorKind::TimedOut, "fixture timed out"))
+            }
+        }
+
+        let mut client = NetEaseClient::new_with_cache(Path::new(""), CacheStore::open_in_memory());
+        let (advance, next) = std::sync::mpsc::channel();
+        let next = Arc::new(Mutex::new(next));
+        client.download_agent = ureq::Agent::config_builder()
+            .middleware(move |_: ureq::http::Request<ureq::SendBody>, _: ureq::middleware::MiddlewareNext<'_>| {
+                let body = InterruptedBody { first: true, advance: Arc::clone(&next) };
+                Ok(ureq::http::Response::new(ureq::Body::builder().reader(body)))
+            })
+            .build().into();
+        let (done, finished) = std::sync::mpsc::channel();
+        let mut stream = client.open_audio_stream_with_cache(
+            "https://m701.music.126.net/test.mp3",
+            TEST_AUDIO_BYTES,
+            ("42", client.audio_selection(), "exhigh"),
+            Arc::new(|| false),
+            Instant::now() + PLAY_START_TIMEOUT,
+            Some(Box::new(move |outcome| { let _ = done.send(outcome); })),
+        ).unwrap();
+
+        advance.send(()).unwrap();
+        let outcome = finished.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(matches!(outcome, DownloadOutcome::Failed(error) if error.code == ErrorCode::Timeout));
+        assert_eq!(stream.cancel.download_error().unwrap().code, ErrorCode::Timeout);
+        assert!(stream.reader.read_to_end(&mut Vec::new()).is_err());
     }
 
     #[test]
@@ -4160,14 +4322,14 @@ mod tests {
         let selection = client.audio_selection();
         client.stream_cache.lock().unwrap().insert(
             (selection.generation, 42, selection.quality),
-            (StreamResolution { url: "https://example.invalid/fixture.mp3".into(), tier: "exhigh".into() }, Instant::now()),
+            (StreamResolution { url: "https://m701.music.126.net/fixture.wav".into(), tier: "exhigh".into() }, Instant::now()),
         );
 
         let (done, finished) = std::sync::mpsc::channel();
         std::thread::scope(|scope| {
             let client = &client;
             scope.spawn(move || {
-                client.prefetch_track_audio("42", &AtomicBool::new(false));
+                client.prefetch_track_audio("42", selection, &AtomicBool::new(false));
                 let _ = done.send(());
             });
             waiting.recv_timeout(Duration::from_secs(2)).unwrap();
@@ -4289,7 +4451,7 @@ mod tests {
             "code": 200,
             "data": [{ "id": 1001, "code": 200, "url": "https://evil.example/music.126.net/a.mp3" }]
         });
-        assert_eq!(parse_player_url_response(&unexpected_host_res, 1001), Ok(StreamLookup::TryFallback));
+        assert_eq!(parse_player_url_response(&unexpected_host_res, 1001).unwrap_err().code, ErrorCode::Shape);
 
         let unsupported_type_res = json!({
             "code": 200,
@@ -4303,7 +4465,7 @@ mod tests {
         });
         assert_eq!(
             parse_player_url_response(&risk_res, 1001),
-            Err(EngineError::new(ErrorCode::Internal, "460:-460"))
+            Err(EngineError::new(ErrorCode::Internal, "网易云暂时限制了请求，请稍后再试"))
         );
 
         let ok_res = json!({
@@ -4450,7 +4612,7 @@ mod tests {
             writer_buf.finish_eof();
         });
 
-        buffer.wait_prebuffer(4).unwrap();
+        buffer.wait_prebuffer(4, RequestLimits::default()).unwrap();
         let mut first = [0u8; 4];
         assert_eq!(reader.read(&mut first).unwrap(), 4);
         assert_eq!(&first, b"0123");

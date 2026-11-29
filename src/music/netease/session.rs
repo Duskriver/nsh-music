@@ -1,7 +1,7 @@
 //! NetEase Cloud Music session runner and command dispatcher.
 
 use std::{
-    collections::VecDeque,
+    collections::{HashMap, VecDeque},
     sync::{
         Arc, Condvar, Mutex, mpsc,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -14,7 +14,8 @@ use log::warn;
 use tokio::sync::{oneshot, watch};
 
 use super::{
-    client::{NetEaseClient, QrPollResult},
+    client::{AudioSelection, DownloadOutcome, NetEaseClient, QrAttempt, QrPollResult},
+    http::{API_TIMEOUT, PLAY_START_TIMEOUT, RequestLimits, timeout_error},
     player::{PlayerManager, PreparedAudio, SwitchPlan, TickAction, context_href_of, prepare_track_audio},
 };
 use crate::music::{
@@ -28,16 +29,23 @@ use crate::music::{
 const QR_POLL_INTERVAL: Duration = Duration::from_millis(1500);
 const QR_TIMEOUT: Duration = Duration::from_secs(180);
 const DATA_WORKERS: usize = 4;
+const MAX_PENDING_TASKS: usize = 32;
 
 type Job = Box<dyn FnOnce() + Send + 'static>;
 
+#[derive(Default)]
+struct TaskQueue {
+    jobs: VecDeque<Job>,
+    search: Option<Job>,
+    shutdown: bool,
+}
+
 struct PoolInner {
-    queue: Mutex<(VecDeque<Job>, bool)>,
+    queue: Mutex<TaskQueue>,
     cvar: Condvar,
 }
 
-/// Lightweight fixed-size worker pool for NetEase API data fetches and prefetches,
-/// avoiding per-request OS thread creation and bounding concurrent requests.
+/// A bounded pool with a replaceable slot for the newest search.
 struct TaskPool {
     inner: Arc<PoolInner>,
 }
@@ -45,7 +53,7 @@ struct TaskPool {
 impl TaskPool {
     fn new(workers: usize) -> Self {
         let inner = Arc::new(PoolInner {
-            queue: Mutex::new((VecDeque::new(), false)),
+            queue: Mutex::new(TaskQueue::default()),
             cvar: Condvar::new(),
         });
         for i in 0..workers {
@@ -54,43 +62,101 @@ impl TaskPool {
                 .name(format!("netease-worker-{i}"))
                 .spawn(move || loop {
                     let job = {
-                        let mut guard = worker.queue.lock().unwrap();
-                        while guard.0.is_empty() && !guard.1 {
-                            guard = worker.cvar.wait(guard).unwrap();
+                        let mut queue = worker.queue.lock().unwrap();
+                        loop {
+                            if queue.shutdown {
+                                return;
+                            }
+                            if let Some(job) = queue.jobs.pop_front().or_else(|| queue.search.take()) {
+                                break job;
+                            }
+                            queue = worker.cvar.wait(queue).unwrap();
                         }
-                        if guard.1 && guard.0.is_empty() {
-                            return;
-                        }
-                        guard.0.pop_front()
                     };
-                    if let Some(job) = job {
-                        job();
-                    }
+                    job();
                 });
         }
         TaskPool { inner }
     }
 
-    fn execute(&self, job: impl FnOnce() + Send + 'static) {
-        let mut guard = self.inner.queue.lock().unwrap();
-        if guard.1 {
-            return;
+    fn execute(&self, job: impl FnOnce() + Send + 'static) -> bool {
+        let mut queue = self.inner.queue.lock().unwrap();
+        if queue.shutdown || queue.jobs.len() >= MAX_PENDING_TASKS {
+            return false;
         }
-        guard.0.push_back(Box::new(job));
+        queue.jobs.push_back(Box::new(job));
         self.inner.cvar.notify_one();
+        true
+    }
+
+    fn replace_search(&self, job: impl FnOnce() + Send + 'static) {
+        let mut queue = self.inner.queue.lock().unwrap();
+        if !queue.shutdown {
+            queue.search = Some(Box::new(job));
+            self.inner.cvar.notify_one();
+        }
     }
 }
 
 impl Drop for TaskPool {
     fn drop(&mut self) {
-        let mut guard = self.inner.queue.lock().unwrap();
-        guard.1 = true;
+        let mut queue = self.inner.queue.lock().unwrap();
+        queue.shutdown = true;
+        queue.jobs.clear();
+        queue.search = None;
         self.inner.cvar.notify_all();
     }
 }
 
+type RefreshKey = (u64, CacheEntryKind, Option<String>, Option<u64>);
+type RefreshWaiters = Arc<Mutex<HashMap<RefreshKey, Vec<oneshot::Sender<Answer>>>>>;
+
+#[derive(Clone)]
+struct BackgroundRefresh {
+    pool: Arc<TaskPool>,
+    pending: RefreshWaiters,
+}
+
+impl BackgroundRefresh {
+    fn new() -> Self {
+        Self { pool: Arc::new(TaskPool::new(1)), pending: Arc::new(Mutex::new(HashMap::new())) }
+    }
+
+    fn enqueue(&self, client: Arc<NetEaseClient>, key: RefreshKey, reply: Option<oneshot::Sender<Answer>>) {
+        {
+            let mut pending = self.pending.lock().unwrap();
+            if let Some(waiters) = pending.get_mut(&key) {
+                waiters.extend(reply);
+                return;
+            }
+            pending.insert(key.clone(), reply.into_iter().collect());
+        }
+        let pending = Arc::clone(&self.pending);
+        let queued_key = key.clone();
+        if !self.pool.execute(move || {
+            let (generation, kind, item, like_revision) = &queued_key;
+            let result = if like_revision.is_some() {
+                client.refresh_liked_songs_if_changed(*generation)
+            } else {
+                client.revalidate_entry(*kind, item.as_deref(), *generation)
+            }.map(|()| CommandOutput::Unit);
+            if let Some(waiters) = pending.lock().unwrap().remove(&queued_key) {
+                for reply in waiters {
+                    let _ = reply.send(result.clone());
+                }
+            }
+        }) {
+            if let Some(waiters) = self.pending.lock().unwrap().remove(&key) {
+                for reply in waiters {
+                    let _ = reply.send(Err(EngineError::new(ErrorCode::Internal, "网易云后台请求队列已满")));
+                }
+            }
+        }
+    }
+}
+
 struct PrefetchInner {
-    pending: Option<(String, Arc<AtomicBool>)>,
+    pending: Option<(String, AudioSelection, Arc<AtomicBool>)>,
     current_cancel: Option<Arc<AtomicBool>>,
     shutdown: bool,
 }
@@ -119,7 +185,7 @@ impl PrefetchManager {
             .spawn(move || {
                 let (lock, cvar) = &*bg;
                 loop {
-                    let (uri, cancel) = {
+                    let (uri, selection, cancel) = {
                         let mut guard = lock.lock().unwrap();
                         while guard.pending.is_none() && !guard.shutdown {
                             guard = cvar.wait(guard).unwrap();
@@ -127,11 +193,11 @@ impl PrefetchManager {
                         if guard.shutdown {
                             return;
                         }
-                        let (uri, cancel) = guard.pending.take().unwrap();
+                        let (uri, selection, cancel) = guard.pending.take().unwrap();
                         guard.current_cancel = Some(Arc::clone(&cancel));
-                        (uri, cancel)
+                        (uri, selection, cancel)
                     };
-                    client.prefetch_track_audio(&uri, &cancel);
+                    client.prefetch_track_audio(&uri, selection, &cancel);
                     let mut guard = lock.lock().unwrap();
                     if guard
                         .current_cancel
@@ -145,7 +211,7 @@ impl PrefetchManager {
         Self { inner }
     }
 
-    fn start(&self, uri: String) {
+    fn start(&self, uri: String, selection: AudioSelection) {
         let (lock, cvar) = &*self.inner;
         let mut guard = lock.lock().unwrap();
         if guard.shutdown {
@@ -154,10 +220,10 @@ impl PrefetchManager {
         if let Some(ref active) = guard.current_cancel {
             active.store(true, Ordering::Release);
         }
-        if let Some((_, prev)) = guard.pending.take() {
+        if let Some((_, _, prev)) = guard.pending.take() {
             prev.store(true, Ordering::Release);
         }
-        guard.pending = Some((uri, Arc::new(AtomicBool::new(false))));
+        guard.pending = Some((uri, selection, Arc::new(AtomicBool::new(false))));
         cvar.notify_one();
     }
 
@@ -167,7 +233,7 @@ impl PrefetchManager {
         if let Some(ref active) = guard.current_cancel {
             active.store(true, Ordering::Release);
         }
-        if let Some((_, prev)) = guard.pending.take() {
+        if let Some((_, _, prev)) = guard.pending.take() {
             prev.store(true, Ordering::Release);
         }
     }
@@ -190,10 +256,13 @@ impl Drop for PrefetchManager {
 
 /// Starts the NetEase Cloud Music native session backed by `cache`.
 pub fn start(paths: Paths, cache: Arc<CacheStore>) -> (Session, watch::Receiver<Snapshot>, JoinHandle<()>) {
+    start_with_client(Arc::new(NetEaseClient::new_with_cache(&paths.data, cache)))
+}
+
+pub(super) fn start_with_client(client: Arc<NetEaseClient>) -> (Session, watch::Receiver<Snapshot>, JoinHandle<()>) {
     let (requests, queue) = mpsc::channel();
     let wake_tx = requests.clone();
     let (events_tx, events_rx) = mpsc::channel();
-    let client = Arc::new(NetEaseClient::new_with_cache(&paths.data, cache));
     let auth = client.auth_state();
     let initial_snapshot = Snapshot {
         player: Player::default(),
@@ -217,6 +286,11 @@ pub fn start(paths: Paths, cache: Arc<CacheStore>) -> (Session, watch::Receiver<
                 client,
                 pool: TaskPool::new(DATA_WORKERS),
                 storage_pool: TaskPool::new(1),
+                mutation_pool: TaskPool::new(1),
+                qr_pool: TaskPool::new(2),
+                refresh: BackgroundRefresh::new(),
+                search_seq: Arc::new(AtomicU64::new(0)),
+                qr_seq: 0,
                 prefetch,
                 player: None, // initialized in thread
                 snapshot: initial_snapshot,
@@ -235,9 +309,14 @@ pub fn start(paths: Paths, cache: Arc<CacheStore>) -> (Session, watch::Receiver<
 }
 
 struct SigningInState {
-    unikey: String,
-    started_at: Instant,
-    last_poll: Instant,
+    id: u64,
+    generation: u64,
+    attempt: Arc<QrAttempt>,
+    cancelled: Arc<AtomicBool>,
+    unikey: Option<String>,
+    deadline: Instant,
+    next_poll: Instant,
+    polling: bool,
 }
 
 struct ActiveLoad {
@@ -246,6 +325,8 @@ struct ActiveLoad {
     auto_advance: bool,
     attempts: usize,
     context_href: String,
+    deadline: Instant,
+    preparing_audio: bool,
 }
 
 enum RunnerEvent {
@@ -255,6 +336,22 @@ enum RunnerEvent {
     },
     AudioDownloadFinished {
         load_id: u64,
+        outcome: DownloadOutcome,
+    },
+    QrStarted {
+        id: u64,
+        result: Result<(String, String), EngineError>,
+    },
+    QrPolled {
+        id: u64,
+        result: Result<QrPollResult, EngineError>,
+    },
+    LikeCompleted {
+        generation: u64,
+        track_uri: String,
+        on: bool,
+        reply: oneshot::Sender<Answer>,
+        result: Result<(), EngineError>,
     },
     SingleTrackReady {
         load_id: u64,
@@ -281,6 +378,11 @@ struct NetEaseRunner {
     client: Arc<NetEaseClient>,
     pool: TaskPool,
     storage_pool: TaskPool,
+    mutation_pool: TaskPool,
+    qr_pool: TaskPool,
+    refresh: BackgroundRefresh,
+    search_seq: Arc<AtomicU64>,
+    qr_seq: u64,
     prefetch: PrefetchManager,
     player: Option<PlayerManager>,
     snapshot: Snapshot,
@@ -312,12 +414,12 @@ impl NetEaseRunner {
                     self.publish();
                 }
                 Ok(Request::CancelSignIn) => {
-                    self.signing_in = None;
+                    self.cancel_sign_in();
                     self.snapshot.health = Health::ready();
                     self.publish();
                 }
                 Ok(Request::SignOut) => {
-                    self.signing_in = None;
+                    self.cancel_sign_in();
                     self.client.clear_session();
                     self.snapshot.health = Health::ready();
                     self.publish();
@@ -327,6 +429,8 @@ impl NetEaseRunner {
                     self.publish();
                 }
                 Ok(Request::Shutdown(ack)) => {
+                    self.cancel_sign_in();
+                    self.search_seq.fetch_add(1, Ordering::AcqRel);
                     self.prefetch.cancel();
                     self.current_download_ready = false;
                     self.supersede_load();
@@ -355,6 +459,14 @@ impl NetEaseRunner {
             match tick_action {
                 TickAction::None => {}
                 TickAction::Changed => self.publish(),
+                TickAction::StreamFailed(error) => {
+                    self.current_download_ready = false;
+                    self.prefetch.cancel();
+                    if self.snapshot.health.status == crate::music::model::HealthStatus::Ready {
+                        self.snapshot.health.error = Some(error);
+                    }
+                    self.publish();
+                }
                 TickAction::ReplayCurrent => {
                     if let Some(track) = self.player.as_ref().and_then(|p| p.current_track().cloned()) {
                         let href = self
@@ -367,65 +479,21 @@ impl NetEaseRunner {
                             .as_mut()
                             .unwrap()
                             .begin_track_load(track, href, 0);
-                        self.launch_switch(plan, None, false);
+                        self.launch_switch(plan, None, false, None);
                     }
                 }
                 TickAction::Ended => {
                     if let Some(ref mut p) = self.player {
                         match p.prepare_next() {
-                            Ok(plan) => self.launch_switch(plan, None, true),
+                            Ok(plan) => self.launch_switch(plan, None, true, None),
                             Err(_) => self.publish(),
                         }
                     }
                 }
             }
 
-            // 2. Poll QR login if active
-            if let Some(ref state) = self.signing_in {
-                if state.started_at.elapsed() >= QR_TIMEOUT {
-                    self.signing_in = None;
-                    self.snapshot.health = Health::failed(EngineError::new(
-                        ErrorCode::Timeout,
-                        "二维码已过期，请重新点击登录",
-                    ));
-                    self.publish();
-                } else if state.last_poll.elapsed() >= QR_POLL_INTERVAL {
-                    let unikey = state.unikey.clone();
-                    self.signing_in.as_mut().unwrap().last_poll = Instant::now();
-
-                    match self.client.poll_qr_login(&unikey) {
-                        Ok(QrPollResult::WaitingScan) => {
-                            self.snapshot.health.prompt = "请使用网易云音乐手机 App 扫码登录".to_string();
-                            self.publish();
-                        }
-                        Ok(QrPollResult::ScannedWaitingConfirm) => {
-                            self.snapshot.health.prompt = "已扫码，请在手机上确认登录".to_string();
-                            self.publish();
-                        }
-                        Ok(QrPollResult::Success) => {
-                            self.signing_in = None;
-                            self.snapshot.health = Health::ready();
-                            self.publish();
-                        }
-                        Ok(QrPollResult::Expired) => {
-                            self.signing_in = None;
-                            self.snapshot.health = Health::failed(EngineError::new(
-                                ErrorCode::Timeout,
-                                "二维码已过期，请重新点击登录",
-                            ));
-                            self.publish();
-                        }
-                        Err(e) if e.code == ErrorCode::SignedOut => {
-                            self.signing_in = None;
-                            self.snapshot.health = Health::signing_in_qr("", e.message);
-                            self.publish();
-                        }
-                        Err(e) => {
-                            warn!("QR poll error: {e}");
-                        }
-                    }
-                }
-            }
+            self.expire_load();
+            self.poll_sign_in();
         }
     }
 
@@ -443,6 +511,7 @@ impl NetEaseRunner {
     }
 
     fn drain_events(&mut self) {
+        self.expire_load();
         if self.client.auth_state() != self.last_auth {
             self.publish();
         }
@@ -453,6 +522,34 @@ impl NetEaseRunner {
 
     fn handle_event(&mut self, event: RunnerEvent) {
         match event {
+            RunnerEvent::QrStarted { id, result } => {
+                let Some(state) = self.signing_in.as_mut().filter(|state| state.id == id) else { return };
+                match result {
+                    Ok((unikey, image)) => {
+                        state.unikey = Some(unikey);
+                        state.next_poll = Instant::now() + QR_POLL_INTERVAL;
+                        self.snapshot.health = Health::signing_in_qr(image, "请使用网易云音乐手机 App 扫码并在手机上确认登录");
+                    }
+                    Err(error) => {
+                        self.cancel_sign_in();
+                        self.snapshot.health = Health::failed(error);
+                    }
+                }
+                self.publish();
+            }
+            RunnerEvent::QrPolled { id, result } => self.finish_sign_in_poll(id, result),
+            RunnerEvent::LikeCompleted { generation, track_uri, on, reply, result } => {
+                let result = if self.client.auth_state().0 == generation { result } else { Err(NetEaseClient::session_changed()) };
+                if result.is_ok() {
+                    if let Some(player) = &mut self.player {
+                        player.set_liked_state(&track_uri, on);
+                    }
+                    let key = (generation, CacheEntryKind::LikedSongs, None, Some(self.client.liked_revision()));
+                    self.refresh.enqueue(Arc::clone(&self.client), key, None);
+                }
+                let _ = reply.send(result.map(|()| CommandOutput::Unit));
+                self.publish();
+            }
             RunnerEvent::AudioPrepared { load_id, result } => {
                 if self.active_load.as_ref().is_none_or(|a| a.load_id != load_id) {
                     if let Ok(prepared) = *result
@@ -480,39 +577,40 @@ impl NetEaseRunner {
                         self.publish();
                     }
                     Err(err) => {
-                        let stop_retry = err.code == ErrorCode::Internal || err.code == ErrorCode::SignedOut;
-                        if active.auto_advance && !stop_retry {
+                        if active.auto_advance && err.code == ErrorCode::NotFound && Instant::now() < active.deadline {
                             if let Some(ref mut p) = self.player {
                                 match p.advance_next_after_failure(active.attempts, active.context_href.clone()) {
                                     Ok(plan) => {
-                                        self.launch_switch(plan, active.reply.take(), true);
+                                        self.launch_switch(plan, active.reply.take(), true, Some(active.deadline));
                                         return;
                                     }
                                     Err(_) => {
-                                        p.fail_track_load(load_id);
+                                        p.fail_audio_load(load_id);
                                     }
                                 }
                             }
                         } else if let Some(ref mut p) = self.player {
-                            p.fail_track_load(load_id);
+                            p.fail_audio_load(load_id);
                         }
                         if let Some(reply) = active.reply.take() {
                             let _ = reply.send(Err(err));
+                        } else if self.snapshot.health.status == crate::music::model::HealthStatus::Ready {
+                            self.snapshot.health.error = Some(err);
                         }
                         self.publish();
                     }
                 }
             }
-            RunnerEvent::AudioDownloadFinished { load_id } => {
-                self.download_done_load_id = load_id;
-                let still_current = self.loaded_track_load_id == load_id
-                    && self
-                        .player
-                        .as_ref()
-                        .is_some_and(|p| p.load_seq().load(Ordering::Acquire) == load_id);
-                if still_current {
-                    self.current_download_ready = true;
-                    self.spawn_prefetch();
+            RunnerEvent::AudioDownloadFinished { load_id, outcome } => {
+                if !self.player.as_ref().is_some_and(|p| p.load_seq().load(Ordering::Acquire) == load_id) {
+                    return;
+                }
+                if matches!(outcome, DownloadOutcome::Complete) {
+                    self.download_done_load_id = load_id;
+                    if self.loaded_track_load_id == load_id && !self.current_download_ready {
+                        self.current_download_ready = true;
+                        self.spawn_prefetch();
+                    }
                 }
             }
             RunnerEvent::SingleTrackReady { load_id, context_href, result } => {
@@ -524,7 +622,7 @@ impl NetEaseRunner {
                     Ok(track) => {
                         if let Some(ref mut p) = self.player {
                             let plan = p.start_single_track(track, context_href);
-                            self.launch_switch(plan, active.reply.take(), false);
+                            self.launch_switch(plan, active.reply.take(), false, Some(active.deadline));
                         }
                     }
                     Err(err) => {
@@ -548,7 +646,7 @@ impl NetEaseRunner {
                         if let Some(ref mut p) = self.player {
                             match p.prepare_context(&uri, track_uri.as_deref(), tracks) {
                                 Ok(plan) => {
-                                    self.launch_switch(plan, active.reply.take(), track_uri.is_none());
+                                    self.launch_switch(plan, active.reply.take(), track_uri.is_none(), Some(active.deadline));
                                 }
                                 Err(err) => {
                                     p.fail_track_load(load_id);
@@ -596,12 +694,15 @@ impl NetEaseRunner {
             return;
         };
         if let Some(next_uri) = p.peek_upcoming_track_uri() {
-            self.prefetch.start(next_uri);
+            self.prefetch.start(next_uri, self.client.audio_selection_for_session(self.last_auth.0));
         }
     }
 
-    fn launch_switch(&mut self, plan: SwitchPlan, reply: Option<oneshot::Sender<Answer>>, auto_advance: bool) {
+    fn launch_switch(&mut self, plan: SwitchPlan, reply: Option<oneshot::Sender<Answer>>, auto_advance: bool, deadline: Option<Instant>) {
         self.prefetch.cancel();
+        let deadline = deadline.unwrap_or_else(|| Instant::now() + PLAY_START_TIMEOUT);
+        let generation = self.last_auth.0;
+        self.snapshot.health.error = None;
         self.current_download_ready = false;
         match plan {
             SwitchPlan::Paused => {
@@ -625,6 +726,8 @@ impl NetEaseRunner {
                     auto_advance,
                     attempts,
                     context_href,
+                    deadline,
+                    preparing_audio: true,
                 });
 
                 if liked_needs_refresh {
@@ -642,6 +745,7 @@ impl NetEaseRunner {
                     return;
                 };
                 let need_audio = p.has_audio_sink();
+                let selection = self.client.audio_selection_for_session(generation);
                 let load_seq: Arc<AtomicU64> = p.load_seq();
                 let client = Arc::clone(&self.client);
                 let events_tx = self.events_tx.clone();
@@ -650,13 +754,10 @@ impl NetEaseRunner {
 
                 let done_tx = self.events_tx.clone();
                 let done_wake = self.wake_tx.clone();
-                let on_download_done: Arc<dyn Fn(bool) + Send + Sync> = Arc::new(move |clean| {
-                    if clean {
-                        let _ = done_tx.send(RunnerEvent::AudioDownloadFinished { load_id });
-                        let _ = done_wake.send(Request::Wake);
-                    }
+                let on_download_done: Arc<dyn Fn(DownloadOutcome) + Send + Sync> = Arc::new(move |outcome| {
+                    let _ = done_tx.send(RunnerEvent::AudioDownloadFinished { load_id, outcome });
+                    let _ = done_wake.send(Request::Wake);
                 });
-
                 if std::thread::Builder::new()
                     .name("netease-track-load".into())
                     .spawn(move || {
@@ -664,7 +765,9 @@ impl NetEaseRunner {
                             &client,
                             &track_uri,
                             need_audio,
+                            selection,
                             Arc::new(move || load_seq.load(Ordering::Acquire) != load_id),
+                            deadline,
                             Some(on_download_done),
                         );
                         let _ = events_tx.send(RunnerEvent::AudioPrepared {
@@ -689,6 +792,14 @@ impl NetEaseRunner {
         if auth != self.last_auth {
             self.last_auth = auth;
             self.snapshot.auth += 1;
+            if self.snapshot.health.status == crate::music::model::HealthStatus::Ready {
+                self.snapshot.health.error = None;
+            }
+            self.search_seq.fetch_add(1, Ordering::AcqRel);
+            if self.signing_in.as_ref().is_some_and(|state| state.generation != auth.0) {
+                self.cancel_sign_in();
+                self.snapshot.health = Health::ready();
+            }
             self.prefetch.cancel();
             self.current_download_ready = false;
             self.supersede_load();
@@ -705,24 +816,120 @@ impl NetEaseRunner {
         let _ = self.out.send(self.snapshot.clone());
     }
 
-    fn start_sign_in(&mut self) {
-        match self.client.start_qr_login() {
-            Ok((unikey, qr_image)) => {
-                self.snapshot.health = Health::signing_in_qr(
-                    qr_image,
-                    "请使用网易云音乐手机 App 扫码并在手机上确认登录",
-                );
-                let now = Instant::now();
-                self.signing_in = Some(SigningInState {
-                    unikey,
-                    started_at: now,
-                    last_poll: now,
-                });
+    fn expire_load(&mut self) {
+        if self.active_load.as_ref().is_some_and(|active| Instant::now() >= active.deadline) {
+            let mut active = self.active_load.take().unwrap();
+            if let Some(player) = &mut self.player {
+                player.expire_track_load(active.load_id, active.preparing_audio);
             }
-            Err(e) => {
-                self.snapshot.health = Health::failed(e);
+            if let Some(reply) = active.reply.take() {
+                let _ = reply.send(Err(timeout_error()));
+            } else if active.preparing_audio && self.snapshot.health.status == crate::music::model::HealthStatus::Ready {
+                self.snapshot.health.error = Some(timeout_error());
+            }
+            self.publish();
+        }
+    }
+
+    fn cancel_sign_in(&mut self) {
+        if let Some(state) = self.signing_in.take() {
+            state.cancelled.store(true, Ordering::Release);
+        }
+    }
+
+    fn start_sign_in(&mut self) {
+        self.cancel_sign_in();
+        self.qr_seq += 1;
+        let now = Instant::now();
+        let attempt = Arc::new(QrAttempt::default());
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let id = self.qr_seq;
+        self.signing_in = Some(SigningInState {
+            id, generation: self.last_auth.0, attempt: Arc::clone(&attempt), cancelled: Arc::clone(&cancelled),
+            unikey: None, deadline: now + QR_TIMEOUT, next_poll: now, polling: false,
+        });
+        self.snapshot.health = Health::signing_in_qr("", "正在获取网易云登录二维码");
+        let client = Arc::clone(&self.client);
+        let events = self.events_tx.clone();
+        let wake = self.wake_tx.clone();
+        if !self.qr_pool.execute(move || {
+            let is_cancelled = || cancelled.load(Ordering::Acquire);
+            let limits = RequestLimits { deadline: Some(now + API_TIMEOUT), cancelled: Some(&is_cancelled) };
+            let result = client.start_qr_login(&attempt, limits);
+            let _ = events.send(RunnerEvent::QrStarted { id, result });
+            let _ = wake.send(Request::Wake);
+        }) {
+            self.cancel_sign_in();
+            self.snapshot.health = Health::failed(EngineError::new(ErrorCode::Internal, "网易云登录请求队列已满"));
+        }
+    }
+
+    fn poll_sign_in(&mut self) {
+        let Some(state) = self.signing_in.as_mut() else { return };
+        let now = Instant::now();
+        if now >= state.deadline {
+            self.cancel_sign_in();
+            self.snapshot.health = Health::failed(EngineError::new(ErrorCode::Timeout, "二维码已过期，请重新点击登录"));
+            self.publish();
+            return;
+        }
+        if state.polling || now < state.next_poll {
+            return;
+        }
+        let Some(unikey) = state.unikey.clone() else { return };
+        let (id, deadline) = (state.id, state.deadline.min(now + API_TIMEOUT));
+        let (attempt, cancelled) = (Arc::clone(&state.attempt), Arc::clone(&state.cancelled));
+        let client = Arc::clone(&self.client);
+        let events = self.events_tx.clone();
+        let wake = self.wake_tx.clone();
+        state.next_poll = now + QR_POLL_INTERVAL;
+        state.polling = self.qr_pool.execute(move || {
+            let is_cancelled = || cancelled.load(Ordering::Acquire);
+            let limits = RequestLimits { deadline: Some(deadline), cancelled: Some(&is_cancelled) };
+            let result = client.poll_qr_login(&unikey, &attempt, limits);
+            let _ = events.send(RunnerEvent::QrPolled { id, result });
+            let _ = wake.send(Request::Wake);
+        });
+    }
+
+    fn finish_sign_in_poll(&mut self, id: u64, result: Result<QrPollResult, EngineError>) {
+        let Some(state) = self.signing_in.as_mut().filter(|state| state.id == id) else { return };
+        if Instant::now() >= state.deadline {
+            self.poll_sign_in();
+            return;
+        }
+        state.polling = false;
+        state.next_poll = Instant::now() + QR_POLL_INTERVAL;
+        match result {
+            Ok(QrPollResult::WaitingScan) => {
+                self.snapshot.health.prompt = "请使用网易云音乐手机 App 扫码登录".to_string();
+            }
+            Ok(QrPollResult::ScannedWaitingConfirm) => {
+                self.snapshot.health.prompt = "已扫码，请在手机上确认登录".to_string();
+            }
+            Ok(QrPollResult::Success(credentials)) => {
+                let generation = state.generation;
+                self.cancel_sign_in();
+                self.snapshot.health = match self.client.commit_qr_login(generation, credentials) {
+                    Ok(()) => Health::ready(),
+                    Err(error) => Health::failed(error),
+                };
+            }
+            Ok(QrPollResult::Expired) => {
+                self.cancel_sign_in();
+                self.snapshot.health = Health::failed(EngineError::new(ErrorCode::Timeout, "二维码已过期，请重新点击登录"));
+            }
+            Err(error) if error.code == ErrorCode::SignedOut => {
+                self.cancel_sign_in();
+                self.snapshot.health = Health::signing_in_qr("", error.message);
+            }
+            Err(error) => {
+                warn!("QR poll error: {error}");
+                self.snapshot.health.prompt = "网易云暂时无法连接，正在等待重试".to_string();
+                state.next_poll = Instant::now() + Duration::from_secs(5);
             }
         }
+        self.publish();
     }
 
     fn dispatch_command(&mut self, cmd: Command, reply: oneshot::Sender<Answer>) {
@@ -730,8 +937,19 @@ impl NetEaseRunner {
             Command::Colors(_) => {
                 let _ = reply.send(Ok(CommandOutput::Colors(CoverColor::default())));
             }
+            Command::Search(query) => {
+                let seq = self.search_seq.fetch_add(1, Ordering::AcqRel) + 1;
+                let current = Arc::clone(&self.search_seq);
+                let client = Arc::clone(&self.client);
+                let generation = self.last_auth.0;
+                self.pool.replace_search(move || {
+                    let cancelled = || current.load(Ordering::Acquire) != seq;
+                    let limits = RequestLimits { deadline: Some(Instant::now() + API_TIMEOUT), cancelled: Some(&cancelled) };
+                    let result = client.search(&query, generation, limits).map(CommandOutput::Search);
+                    let _ = reply.send(result);
+                });
+            }
             Command::Home { .. }
-            | Command::Search(_)
             | Command::Playlist { .. }
             | Command::Album { .. }
             | Command::Artist { .. }
@@ -743,6 +961,7 @@ impl NetEaseRunner {
                 let auth = self.last_auth;
                 let events_tx = self.events_tx.clone();
                 let wake_tx = self.wake_tx.clone();
+                let refresh = self.refresh.clone();
                 self.pool.execute(move || {
                     let (answer, revalidate) = if client.auth_state() == auth {
                         run_data_command(&client, cmd, auth.0)
@@ -752,7 +971,7 @@ impl NetEaseRunner {
                     let same_session = client.auth_state() == auth;
                     let _ = reply.send(if same_session { answer } else { Err(NetEaseClient::session_changed()) });
                     if same_session && let Some(task) = revalidate {
-                        let _ = client.revalidate_entry(task.kind, task.key.as_deref(), auth.0);
+                        refresh.enqueue(Arc::clone(&client), (auth.0, task.kind, task.key, None), None);
                     }
                     if client.auth_state() != auth {
                         let _ = events_tx.send(RunnerEvent::AuthCheck);
@@ -761,22 +980,7 @@ impl NetEaseRunner {
                 });
             }
             Command::Revalidate { kind, key } => {
-                let client = Arc::clone(&self.client);
-                let auth = self.last_auth;
-                let events_tx = self.events_tx.clone();
-                let wake_tx = self.wake_tx.clone();
-                self.pool.execute(move || {
-                    let res = if client.auth_state() == auth {
-                        client.revalidate_entry(kind, key.as_deref(), auth.0).map(|()| CommandOutput::Unit)
-                    } else {
-                        Err(NetEaseClient::session_changed())
-                    };
-                    let _ = reply.send(res);
-                    if client.auth_state() != auth {
-                        let _ = events_tx.send(RunnerEvent::AuthCheck);
-                        let _ = wake_tx.send(Request::Wake);
-                    }
-                });
+                self.refresh.enqueue(Arc::clone(&self.client), (self.last_auth.0, kind, key, None), Some(reply));
             }
             Command::ClearAudioCache => {
                 self.prefetch.cancel();
@@ -816,20 +1020,18 @@ impl NetEaseRunner {
                     }
                 });
             }
-            Command::Toggle => {
+            Command::Toggle | Command::Play => {
+                if let Some(plan) = self.player.as_mut().and_then(PlayerManager::retry_interrupted_stream) {
+                    self.launch_switch(plan, Some(reply), false, None);
+                    return;
+                }
                 let res = self
                     .player
                     .as_mut()
-                    .map_or(Ok(()), PlayerManager::toggle)
-                    .map(|()| CommandOutput::Unit);
-                let _ = reply.send(res);
-                self.publish();
-            }
-            Command::Play => {
-                let res = self
-                    .player
-                    .as_mut()
-                    .map_or(Ok(()), PlayerManager::play)
+                    .map_or(Ok(()), |player| match cmd {
+                        Command::Toggle => player.toggle(),
+                        _ => player.play(),
+                    })
                     .map(|()| CommandOutput::Unit);
                 let _ = reply.send(res);
                 self.publish();
@@ -849,7 +1051,7 @@ impl NetEaseRunner {
                     return;
                 };
                 match p.prepare_next() {
-                    Ok(plan) => self.launch_switch(plan, Some(reply), true),
+                    Ok(plan) => self.launch_switch(plan, Some(reply), true, None),
                     Err(err) => {
                         let _ = reply.send(Err(err));
                         self.publish();
@@ -862,7 +1064,7 @@ impl NetEaseRunner {
                     return;
                 };
                 match p.prepare_previous() {
-                    Ok(plan) => self.launch_switch(plan, Some(reply), false),
+                    Ok(plan) => self.launch_switch(plan, Some(reply), false, None),
                     Err(err) => {
                         let _ = reply.send(Err(err));
                         self.publish();
@@ -914,28 +1116,27 @@ impl NetEaseRunner {
                 self.prefetch.cancel();
                 let plan = self.player.as_mut().and_then(|p| p.set_quality(quality));
                 if let Some(plan) = plan {
-                    self.launch_switch(plan, Some(reply), false);
+                    self.launch_switch(plan, Some(reply), false, None);
                 } else {
                     let _ = reply.send(Ok(CommandOutput::Unit));
                     self.publish();
                 }
             }
             Command::SetLiked(on) => {
+                let Some(track) = self.player.as_ref().and_then(PlayerManager::current_track) else {
+                    let _ = reply.send(Ok(CommandOutput::Unit));
+                    return;
+                };
+                let track_uri = track.uri.clone();
+                let client = Arc::clone(&self.client);
                 let generation = self.last_auth.0;
-                let res = self
-                    .player
-                    .as_mut()
-                    .map_or(Ok(()), |p| p.set_liked(on, generation))
-                    .map(|()| CommandOutput::Unit);
-                let ok = res.is_ok();
-                let _ = reply.send(res);
-                if ok {
-                    let client = Arc::clone(&self.client);
-                    self.pool.execute(move || {
-                        client.refresh_liked_songs_if_changed(generation);
-                    });
-                }
-                self.publish();
+                let events = self.events_tx.clone();
+                let wake = self.wake_tx.clone();
+                self.mutation_pool.execute(move || {
+                    let result = client.set_liked(&track_uri, on, generation);
+                    let _ = events.send(RunnerEvent::LikeCompleted { generation, track_uri, on, reply, result });
+                    let _ = wake.send(Request::Wake);
+                });
             }
             Command::PlayTrack(uri) => {
                 let generation = self.last_auth.0;
@@ -950,7 +1151,7 @@ impl NetEaseRunner {
                 if let Some(track) = cached {
                     if let Some(ref mut p) = self.player {
                         let plan = p.start_single_track(track, context_href);
-                        self.launch_switch(plan, Some(reply), false);
+                        self.launch_switch(plan, Some(reply), false, None);
                     } else {
                         let _ = reply.send(Ok(CommandOutput::Unit));
                     }
@@ -970,6 +1171,8 @@ impl NetEaseRunner {
                     auto_advance: false,
                     attempts: 0,
                     context_href: context_href.clone(),
+                    deadline: Instant::now() + PLAY_START_TIMEOUT,
+                    preparing_audio: false,
                 });
                 self.publish();
 
@@ -1012,7 +1215,7 @@ impl NetEaseRunner {
                 if let Some(tracks) = cached_tracks {
                     if let Some(ref mut p) = self.player {
                         match p.prepare_context(&uri, track_uri.as_deref(), tracks) {
-                            Ok(plan) => self.launch_switch(plan, Some(reply), track_uri.is_none()),
+                            Ok(plan) => self.launch_switch(plan, Some(reply), track_uri.is_none(), None),
                             Err(err) => {
                                 let _ = reply.send(Err(err));
                                 self.publish();
@@ -1038,6 +1241,8 @@ impl NetEaseRunner {
                     auto_advance: track_uri.is_none(),
                     attempts: 0,
                     context_href,
+                    deadline: Instant::now() + PLAY_START_TIMEOUT,
+                    preparing_audio: false,
                 });
                 self.publish();
 
@@ -1081,7 +1286,6 @@ fn run_data_command(client: &NetEaseClient, cmd: Command, generation: u64) -> (A
             ),
             Err(err) => (Err(err), None),
         },
-        Command::Search(q) => (client.search(&q, generation).map(CommandOutput::Search), None),
         Command::Playlist { uri, force } => match client.query_collection(MetaKind::Playlist, &uri, force, generation) {
             Ok((col, stale)) => (
                 Ok(CommandOutput::Collection(col)),
@@ -1163,6 +1367,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn pending_search_is_replaced_and_foreground_commands_keep_priority() {
+        let pool = TaskPool::new(1);
+        let (release, blocked) = mpsc::channel();
+        let (completed, results) = mpsc::channel();
+        assert!(pool.execute(move || { let _ = blocked.recv(); }));
+
+        let obsolete = completed.clone();
+        pool.replace_search(move || { let _ = obsolete.send("old search"); });
+        let newest = completed.clone();
+        pool.replace_search(move || { let _ = newest.send("current search"); });
+        assert!(pool.execute(move || { let _ = completed.send("page"); }));
+        release.send(()).unwrap();
+        assert_eq!(results.recv_timeout(Duration::from_secs(1)).unwrap(), "page");
+        assert_eq!(results.recv_timeout(Duration::from_secs(1)).unwrap(), "current search");
+        assert!(results.recv_timeout(Duration::from_secs(1)).is_err());
+    }
+
+    #[test]
     fn publishing_reflects_a_session_cleared_by_the_client() {
         let data = std::env::temp_dir().join(format!("nsh-music-netease-session-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&data);
@@ -1195,6 +1417,11 @@ mod tests {
             client: client.clone(),
             pool: TaskPool::new(1),
             storage_pool: TaskPool::new(1),
+            mutation_pool: TaskPool::new(1),
+            qr_pool: TaskPool::new(2),
+            refresh: BackgroundRefresh::new(),
+            search_seq: Arc::new(AtomicU64::new(0)),
+            qr_seq: 0,
             prefetch: PrefetchManager::new(client.clone()),
             player: Some(player),
             snapshot,

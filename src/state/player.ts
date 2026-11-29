@@ -8,7 +8,8 @@
 // drops its change, so nothing stays on screen that did not happen.
 
 import { Animated, cleanup, type CompositeAnimation, computed, createAnimatedValue, Easing, effect, signal, Storage, untracked } from "nsh";
-import { type AudioQuality, EMPTY_PLAYER, type Item, type PlayerState, type PlayMode, positionAt, type Track } from "../backend/types";
+import { type AudioQuality, backendError, EMPTY_PLAYER, type Item, type PlayerState, type PlayMode, positionAt, type Track } from "../backend/types";
+import { t } from "../i18n";
 import { invalidateLikedSongs } from "../data/queries";
 import { backend } from "./engine";
 import { type MessageId, notify, report } from "./feedback";
@@ -254,6 +255,21 @@ export function isCurrentTrack(uri: string): boolean {
 }
 
 // ---- Intents ----
+
+effect(() => {
+  const state = backend.health();
+  if (state.status !== "ready" || !state.error) return;
+  const error = backendError(state.error.code, state.error.message);
+  untracked(() => {
+    const uri = player().trackUri;
+    report("playFailed", error, {
+      label: t("account.retry"),
+      run: () => {
+        if (player().trackUri === uri) play();
+      },
+    });
+  });
+});
 
 /** Whether a play request may go to the backend: a signed-out user is asked
  * to log in. Controls are disabled until the player is ready. */

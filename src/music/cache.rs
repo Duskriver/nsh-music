@@ -1145,7 +1145,7 @@ impl CacheStore {
         self.audio_clear_gen.fetch_add(1, Ordering::AcqRel);
         let _ = conn.execute("DELETE FROM audio_entries", []);
         if self.audio_disk_enabled {
-            let active = self.active_parts.lock().unwrap().clone();
+            let active = self.active_parts.lock().unwrap();
             if let Ok(read_dir) = fs::read_dir(&self.audio_dir) {
                 for entry in read_dir.flatten() {
                     let name = entry.file_name().to_string_lossy().into_owned();
@@ -1180,7 +1180,8 @@ impl CacheStore {
                 .collect()
         };
 
-        let active = self.active_parts.lock().unwrap().clone();
+        // Prevent a download from registering a part while the directory is scanned.
+        let active = self.active_parts.lock().unwrap();
         let Ok(read_dir) = fs::read_dir(&self.audio_dir) else {
             return;
         };

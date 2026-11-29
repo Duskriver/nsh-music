@@ -2,6 +2,7 @@
 
 pub mod client;
 pub mod crypto;
+mod http;
 pub mod player;
 pub mod session;
 
