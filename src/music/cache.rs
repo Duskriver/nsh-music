@@ -608,7 +608,11 @@ impl CacheStore {
         } else {
             self.scope()?
         };
+        let meta_gen = self.meta_gen();
         let record = self.get_meta::<T>(&scope, kind, item_key)?;
+        if self.meta_gen() != meta_gen || (!kind.is_global() && self.scope().as_deref() != Some(&scope)) {
+            return None;
+        }
         Some((record.value, record.fresh))
     }
 
@@ -972,7 +976,18 @@ impl CacheStore {
     }
 
     /// Atomically commits a verified `.part` download to the audio cache and evicts LRU entries if needed.
+    #[cfg(test)]
     pub fn commit_audio(&self, part: PartGuard, req: CommitAudioRequest) -> Result<(), String> {
+        self.commit_audio_if(part, req, &|| false)
+    }
+
+    /// Commits a completed part only while the download still owns it.
+    pub fn commit_audio_if(
+        &self,
+        part: PartGuard,
+        req: CommitAudioRequest,
+        is_cancelled: &dyn Fn() -> bool,
+    ) -> Result<(), String> {
         if !self.audio_disk_enabled {
             return Ok(());
         }
@@ -982,7 +997,7 @@ impl CacheStore {
 
         let conn = self.conn.lock().unwrap();
         let limit = self.audio_limit_bytes.load(Ordering::Acquire);
-        if req.clear_gen != self.audio_clear_gen.load(Ordering::Acquire) || limit == 0 || req.byte_len > limit {
+        if is_cancelled() || req.clear_gen != self.audio_clear_gen() || limit == 0 || req.byte_len > limit {
             return Ok(());
         }
 
@@ -1101,21 +1116,23 @@ impl CacheStore {
     }
 
     /// Sets and persists the audio disk cache limit in bytes (`0..=8 GiB`), evicting LRU files as needed.
-    pub fn set_audio_limit_bytes(&self, bytes: u64) {
+    pub fn set_audio_limit_bytes(&self, bytes: u64) -> Result<(), EngineError> {
         let clamped = bytes.min(MAX_AUDIO_CACHE_LIMIT_BYTES);
-        self.audio_limit_bytes.store(clamped, Ordering::Release);
         let conn = self.conn.lock().unwrap();
-        let _ = conn.execute(
+        conn.execute(
             "INSERT INTO settings (key, value) VALUES (?1, ?2)
              ON CONFLICT(key) DO UPDATE SET value = excluded.value",
             params![AUDIO_LIMIT_SETTING_KEY, clamped.to_string()],
-        );
+        )
+        .map_err(|err| EngineError::new(ErrorCode::Internal, format!("无法保存音频缓存上限：{err}")))?;
+        self.audio_limit_bytes.store(clamped, Ordering::Release);
         if clamped == 0 {
             self.clear_audio_locked(&conn);
         } else {
             self.evict_audio_locked(&conn, clamped, None);
             self.publish_stats(&conn);
         }
+        Ok(())
     }
 
     /// Clears all cached audio files and SQLite audio index entries.
@@ -1384,7 +1401,7 @@ mod tests {
     fn audio_cache_full_lifecycle() {
         let dir = test_dir("audio-full");
         let store = CacheStore::open(&dir);
-        store.set_audio_limit_bytes(100);
+        store.set_audio_limit_bytes(100).unwrap();
 
         // Commit track 1 (60 bytes)
         let part1 = store.begin_audio_part("1", AudioQuality::Exhigh, "dl").unwrap();
@@ -1486,7 +1503,7 @@ mod tests {
         assert!(!path_stale.exists());
 
         // Setting limit to 0 disables audio caching
-        store.set_audio_limit_bytes(0);
+        store.set_audio_limit_bytes(0).unwrap();
         assert!(store.begin_audio_part("4", AudioQuality::Standard, "dl").is_none());
 
         drop(store);

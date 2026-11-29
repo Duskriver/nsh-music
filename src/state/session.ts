@@ -46,7 +46,11 @@ effect(() => {
   });
 });
 
-backend.onAuth(() => epoch.update((e) => e + 1));
+backend.onAuth(() => {
+  account.set(backend.peekMe()?.data.id ?? null);
+  resetSessionQueryState();
+  epoch.update((e) => e + 1);
+});
 
 // Learn the account's id once signed in (and after each new epoch).
 effect(() => {

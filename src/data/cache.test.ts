@@ -6,6 +6,7 @@ import { signal, Storage } from "nsh";
 import { expect, test } from "nsh/test";
 import { DemoBackend } from "../backend/demo";
 import type { CacheEntryKind } from "../backend/types";
+import { lyricsQuery } from "./queries";
 import {
   cacheRevision,
   cleanupLegacyCacheStorage,
@@ -123,6 +124,12 @@ test("cache miss fetches cleanly and manual refetch passes force=true", async ()
     { key: "home", force: false },
     { key: "home", force: true },
   ]);
+});
+
+test("lyrics retry calls the underlying resource without recursing", () => {
+  const query = lyricsQuery(() => "");
+  query.refetch();
+  expect(query.state()).toBe("unresolved");
 });
 
 test("DemoBackend isolates per-account metadata on signOut while preserving global lyrics & audio", async () => {

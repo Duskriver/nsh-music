@@ -415,7 +415,9 @@ export function SettingsPage() {
                 if (typeof value === "number") audioLimitDraft.set(value);
               }}
               onChangeEnd={({ value }) => {
-                if (typeof value === "number") void setAudioCacheLimitGiB(value);
+                if (typeof value === "number") {
+                  void setAudioCacheLimitGiB(value).catch((error) => console.warn("nsh-music: audio cache limit failed:", String(error)));
+                }
                 audioLimitDraft.set(null);
               }}
             >

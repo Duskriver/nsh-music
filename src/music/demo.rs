@@ -172,8 +172,7 @@ pub fn session(cache: Arc<CacheStore>) -> (Session, watch::Receiver<Snapshot>, J
                 } else {
                     0
                 };
-                cache.set_audio_limit_bytes(bytes);
-                Ok(CommandOutput::Unit)
+                cache.set_audio_limit_bytes(bytes).map(|()| CommandOutput::Unit)
             }
             _ => answer(command),
         },

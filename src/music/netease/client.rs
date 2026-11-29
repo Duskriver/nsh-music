@@ -12,14 +12,14 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 
 use super::crypto::eapi_encrypt;
 use crate::music::{
     cache::{
         CacheStore, CommitAudioRequest, DAILY_PLAYLIST_URI, GLOBAL_SCOPE, LIKED_COLLECTION_URI,
-        MetaKind, MetaWriteOutcome, SIGNED_OUT_SCOPE, Singleflight, now_epoch_ms,
+        MetaKind, MetaRecord, SIGNED_OUT_SCOPE, Singleflight, now_epoch_ms,
     },
     command::CommandOutput,
     model::{
@@ -97,7 +97,16 @@ pub struct StreamResolution {
     pub tier: String,
 }
 
-type StreamInflightEntry = Arc<(Mutex<Option<Result<StreamResolution, EngineError>>>, Condvar)>;
+#[derive(Clone, Copy)]
+pub(super) struct AudioSelection {
+    generation: u64,
+    pub quality: AudioQuality,
+    pub clear_gen: u64,
+}
+
+type StreamKey = (u64, u64, AudioQuality);
+type MetadataKey = (String, MetaKind, String, u64, u64, u64);
+pub(super) type CancelLoad = Arc<dyn Fn() -> bool + Send + Sync>;
 
 #[derive(Default)]
 struct StreamBufferInner {
@@ -308,17 +317,20 @@ pub struct NetEaseClient {
     session_file: PathBuf,
     device_id: String,
     cache: Arc<CacheStore>,
-    singleflight: Singleflight<(String, MetaKind, String), CommandOutput>,
+    singleflight: Singleflight<MetadataKey, CommandOutput>,
+    // Serializes session transitions with response commits and session-file writes.
+    auth_generation: Mutex<u64>,
     cookies: Mutex<HashMap<String, String>>,
     pending_qr_cookies: Mutex<HashMap<String, String>>,
     profile: Mutex<Option<NetEaseProfile>>,
     profile_checked_at: Mutex<Option<Instant>>,
     agent: ureq::Agent,
     download_agent: ureq::Agent,
-    stream_cache: Mutex<HashMap<u64, (StreamResolution, Instant)>>,
-    stream_inflight: Mutex<HashMap<u64, StreamInflightEntry>>,
+    stream_cache: Mutex<HashMap<StreamKey, (StreamResolution, Instant)>>,
+    stream_inflight: Singleflight<StreamKey, StreamResolution>,
     quality: AtomicU8,
     track_cache: Mutex<HashMap<String, (Track, Instant)>>,
+    liked_revision: Mutex<u64>,
     liked_cache: Mutex<Option<LikedCache>>,
     liked_refreshing: AtomicBool,
     liked_playlist_id: Mutex<Option<(String, String)>>,
@@ -650,6 +662,7 @@ impl NetEaseClient {
             device_id,
             cache,
             singleflight: Singleflight::new(),
+            auth_generation: Mutex::new(0),
             cookies: Mutex::new(cookies),
             pending_qr_cookies: Mutex::new(HashMap::new()),
             profile: Mutex::new(profile),
@@ -657,9 +670,10 @@ impl NetEaseClient {
             agent,
             download_agent,
             stream_cache: Mutex::new(HashMap::new()),
-            stream_inflight: Mutex::new(HashMap::new()),
+            stream_inflight: Singleflight::new(),
             quality: AtomicU8::new(AudioQuality::default().to_u8()),
             track_cache: Mutex::new(HashMap::new()),
+            liked_revision: Mutex::new(0),
             liked_cache: Mutex::new(None),
             liked_refreshing: AtomicBool::new(false),
             liked_playlist_id: Mutex::new(None),
@@ -671,19 +685,33 @@ impl NetEaseClient {
         &self.cache
     }
 
-    /// Returns the active cache scope (`Some("<uid>")` when signed in with known profile,
-    /// `Some("signed-out")` when signed out, or `None` if signed in without a cached profile yet).
-    pub fn cache_scope(&self) -> Option<String> {
-        if !self.is_signed_in() {
-            return Some(SIGNED_OUT_SCOPE.to_string());
+    /// Returns the current session generation and sign-in status together.
+    pub(super) fn auth_state(&self) -> (u64, bool) {
+        let generation = self.auth_generation.lock().unwrap();
+        (*generation, self.is_signed_in())
+    }
+
+    pub(super) fn session_changed() -> EngineError {
+        EngineError::new(ErrorCode::SignedOut, "网易云登录状态已变更")
+    }
+
+    fn lock_session(&self, expected: u64) -> Result<std::sync::MutexGuard<'_, u64>, EngineError> {
+        let generation = self.auth_generation.lock().unwrap();
+        if *generation == expected {
+            Ok(generation)
+        } else {
+            Err(Self::session_changed())
         }
-        self.profile.lock().unwrap().as_ref().map(|p| p.id.clone())
+    }
+
+    /// Returns the active account cache scope, if known.
+    pub fn cache_scope(&self) -> Option<String> {
+        self.cache.scope()
     }
 
     /// Whether an active login session cookie (`MUSIC_U`) exists.
     pub fn is_signed_in(&self) -> bool {
-        let lock = self.cookies.lock().unwrap();
-        lock.get("MUSIC_U").is_some_and(|v| !v.is_empty())
+        self.cookies.lock().unwrap().contains_key("MUSIC_U")
     }
 
     /// The signed-in user's profile, if available.
@@ -695,48 +723,92 @@ impl NetEaseClient {
         cached.or_else(|| self.refresh_profile().ok().flatten())
     }
 
-    fn require_profile(&self) -> Result<NetEaseProfile, EngineError> {
-        if !self.is_signed_in() {
-            return Err(EngineError::new(ErrorCode::SignedOut, "请先扫码登录网易云音乐"));
-        }
-        let recently_checked = self
-            .profile_checked_at
-            .lock()
-            .unwrap()
-            .is_some_and(|at| at.elapsed() < PROFILE_TTL);
-        if recently_checked {
-            if let Some(cached) = self.profile.lock().unwrap().clone() {
-                return Ok(cached);
+    fn require_profile(&self, generation: u64) -> Result<NetEaseProfile, EngineError> {
+        {
+            let _session = self.lock_session(generation)?;
+            if !self.is_signed_in() {
+                return Err(EngineError::new(ErrorCode::SignedOut, "请先扫码登录网易云音乐"));
+            }
+            let recently_checked = self.profile_checked_at.lock().unwrap().is_some_and(|at| at.elapsed() < PROFILE_TTL);
+            if recently_checked && let Some(profile) = self.profile.lock().unwrap().clone() {
+                return Ok(profile);
             }
         }
-        self.refresh_profile()?
+        self.refresh_profile_for_session(generation)?
             .ok_or_else(|| EngineError::new(ErrorCode::SignedOut, "请先扫码登录网易云音乐"))
     }
 
-    /// Clears the login session, removes the stored session file, and purges the signed-out
-    /// account's page metadata cache while preserving global lyrics and audio files.
-    pub fn clear_session(&self) {
-        let prev_uid = self.profile.lock().unwrap().as_ref().map(|p| p.id.clone());
-        self.cookies.lock().unwrap().clear();
-        *self.profile.lock().unwrap() = None;
-        *self.profile_checked_at.lock().unwrap() = None;
-        self.stream_cache.lock().unwrap().clear();
-        self.track_cache.lock().unwrap().clear();
-        *self.liked_cache.lock().unwrap() = None;
-        *self.liked_playlist_id.lock().unwrap() = None;
-        if let Some(uid) = prev_uid {
-            self.cache.clear_scope(&uid);
+    fn public_page_profile(&self, generation: u64) -> Result<Option<NetEaseProfile>, EngineError> {
+        {
+            let _session = self.lock_session(generation)?;
+            if !self.is_signed_in() {
+                return Ok(None);
+            }
         }
-        self.cache.set_scope(Some(SIGNED_OUT_SCOPE.to_string()));
+        match self.require_profile(generation) {
+            Ok(profile) => Ok(Some(profile)),
+            Err(error) if error.code == ErrorCode::SignedOut => Err(error),
+            Err(_) => {
+                let _session = self.lock_session(generation)?;
+                Ok(self.profile.lock().unwrap().clone())
+            }
+        }
+    }
+
+    fn read_account_cache<T: DeserializeOwned>(
+        &self,
+        generation: u64,
+        kind: MetaKind,
+        key: &str,
+    ) -> Result<Option<MetaRecord<T>>, EngineError> {
+        let _session = self.lock_session(generation)?;
+        Ok(self.cache_scope().and_then(|scope| self.cache.get_meta(&scope, kind, key)))
+    }
+
+    /// Clears the login session and account metadata while preserving global lyrics and audio.
+    pub fn clear_session(&self) {
+        self.clear_session_locked(&mut self.auth_generation.lock().unwrap());
+    }
+
+    fn clear_session_locked(&self, generation: &mut u64) {
+        self.replace_session_locked(generation, HashMap::new(), None);
         let _ = fs::remove_file(&self.session_file);
     }
 
-    /// Clears in-memory metadata caches alongside SQLite page & lyrics cache.
-    pub fn clear_metadata_and_lyrics_cache(&self) {
+    fn replace_session_locked(
+        &self,
+        generation: &mut u64,
+        cookies: HashMap<String, String>,
+        profile: Option<NetEaseProfile>,
+    ) {
+        *generation += 1;
+        let outgoing = self.profile.lock().unwrap().take();
+        let next_scope = profile.as_ref().map_or_else(|| SIGNED_OUT_SCOPE.to_string(), |p| p.id.clone());
+        self.cache.set_scope(None);
+        if let Some(previous) = outgoing
+            && previous.id != next_scope
+        {
+            self.cache.clear_scope(&previous.id);
+        }
+        *self.cookies.lock().unwrap() = cookies;
+        *self.profile_checked_at.lock().unwrap() = profile.as_ref().map(|_| Instant::now());
+        *self.profile.lock().unwrap() = profile;
+        self.stream_cache.lock().unwrap().clear();
+        self.clear_metadata_mirrors();
+        self.cache.set_scope(Some(next_scope));
+    }
+
+    fn clear_metadata_mirrors(&self) {
         self.track_cache.lock().unwrap().clear();
         *self.liked_cache.lock().unwrap() = None;
         *self.liked_playlist_id.lock().unwrap() = None;
+    }
+
+    /// Clears in-memory metadata alongside SQLite page and lyrics data.
+    pub fn clear_metadata_and_lyrics_cache(&self) {
+        let _session = self.auth_generation.lock().unwrap();
         self.cache.clear_metadata_and_lyrics();
+        self.clear_metadata_mirrors();
     }
 
     fn persist_session(&self) {
@@ -763,8 +835,9 @@ impl NetEaseClient {
         }
     }
 
-    /// Parses and saves raw cookies from a cookie string or header.
+    #[cfg(test)]
     pub fn save_cookie_str(&self, cookie_str: &str) {
+        let _session = self.auth_generation.lock().unwrap();
         let changed = {
             let mut lock = self.cookies.lock().unwrap();
             apply_cookie_str(&mut lock, cookie_str)
@@ -776,15 +849,16 @@ impl NetEaseClient {
 
     #[cfg(test)]
     fn accept_response_cookies(&self, headers: &ureq::http::HeaderMap) {
-        let _ = self.accept_response_cookies_into(headers, &self.cookies, true);
+        let _ = self.accept_response_cookies_into(headers, &self.cookies, Some(self.auth_state().0));
     }
 
     fn accept_response_cookies_into(
         &self,
         headers: &ureq::http::HeaderMap,
         target: &Mutex<HashMap<String, String>>,
-        persist_on_change: bool,
+        expected_generation: Option<u64>,
     ) -> Result<(), EngineError> {
+        let mut session = expected_generation.map(|generation| self.lock_session(generation)).transpose()?;
         let now_unix = now_secs() as i64;
         let (was_signed_in, still_signed_in, changed) = {
             let mut lock = target.lock().unwrap();
@@ -801,9 +875,9 @@ impl NetEaseClient {
             (was_signed_in, still_signed_in, changed)
         };
 
-        if persist_on_change {
+        if let Some(generation) = session.as_deref_mut() {
             if was_signed_in && !still_signed_in {
-                self.clear_session();
+                self.clear_session_locked(generation);
                 return Err(EngineError::new(
                     ErrorCode::SignedOut,
                     "网易云登录状态已失效，请重新登录",
@@ -816,14 +890,14 @@ impl NetEaseClient {
         Ok(())
     }
 
-    /// Executes an HTTP request against the NetEase Web or EAPI endpoint.
-    pub fn request(
+    fn request_for_session(
         &self,
         path: &str,
         params: &HashMap<&str, Value>,
         is_eapi: bool,
+        generation: u64,
     ) -> Result<Value, EngineError> {
-        self.request_with_codes(path, params, is_eapi, &[200], &self.cookies, true)
+        self.request_with_codes(path, params, is_eapi, &[200], &self.cookies, Some(generation))
     }
 
     fn request_with_codes(
@@ -833,17 +907,17 @@ impl NetEaseClient {
         is_eapi: bool,
         allowed_codes: &[i64],
         cookie_jar: &Mutex<HashMap<String, String>>,
-        persist_cookies: bool,
+        expected_generation: Option<u64>,
     ) -> Result<Value, EngineError> {
-        let response = self.request_raw_into(path, params, is_eapi, cookie_jar, persist_cookies)?;
+        let response = self.request_raw_into(path, params, is_eapi, cookie_jar, expected_generation)?;
         let code = response.get("code").and_then(Value::as_i64).unwrap_or(200);
         if allowed_codes.contains(&code) {
             return Ok(response);
         }
         if matches!(code, 301 | 302 | 401) {
-            if persist_cookies && self.is_signed_in() {
+            if let Some(generation) = expected_generation && self.is_signed_in() {
                 // Content can be restricted even while the account is signed in.
-                match self.refresh_profile() {
+                match self.refresh_profile_for_session(generation) {
                     Ok(Some(_)) => {
                         log::warn!("NetEase {path} returned code {code}; keeping the login session");
                         return Err(EngineError::new(ErrorCode::Internal, "当前账号无权访问该内容"));
@@ -887,9 +961,12 @@ impl NetEaseClient {
         params: &HashMap<&str, Value>,
         is_eapi: bool,
         cookie_jar: &Mutex<HashMap<String, String>>,
-        persist_cookies: bool,
+        expected_generation: Option<u64>,
     ) -> Result<Value, EngineError> {
-        let cookies_snapshot = cookie_jar.lock().unwrap().clone();
+        let cookies_snapshot = {
+            let _session = expected_generation.map(|generation| self.lock_session(generation)).transpose()?;
+            cookie_jar.lock().unwrap().clone()
+        };
 
         let resp = if is_eapi {
             let now_m = now_millis();
@@ -1022,7 +1099,7 @@ impl NetEaseClient {
             return Err(EngineError::new(ErrorCode::Shape, "网易云返回了无效数据"));
         }
 
-        self.accept_response_cookies_into(&headers, cookie_jar, persist_cookies)?;
+        self.accept_response_cookies_into(&headers, cookie_jar, expected_generation)?;
 
         Ok(parsed)
     }
@@ -1038,7 +1115,7 @@ impl NetEaseClient {
             true,
             &[200],
             &self.pending_qr_cookies,
-            false,
+            None,
         )?;
         let unikey = res
             .get("unikey")
@@ -1070,7 +1147,7 @@ impl NetEaseClient {
             true,
             &[800, 801, 802, 803],
             &self.pending_qr_cookies,
-            false,
+            None,
         )?;
         let code = res.get("code").and_then(|v| v.as_i64()).unwrap_or(801);
 
@@ -1117,9 +1194,9 @@ impl NetEaseClient {
         let profile = if let Some(profile) = profile_from_response(response) {
             profile
         } else {
-            match self.fetch_profile_from_jar(&candidate_jar, false) {
+            match self.fetch_profile_from_jar(&candidate_jar, false, None) {
                 Ok(Some(profile)) => profile,
-                Ok(None) | Err(_) => match self.fetch_profile_from_jar(&candidate_jar, true) {
+                Ok(None) | Err(_) => match self.fetch_profile_from_jar(&candidate_jar, true, None) {
                     Ok(Some(profile)) => profile,
                     _ => {
                         return Err(EngineError::new(
@@ -1132,60 +1209,79 @@ impl NetEaseClient {
         };
 
         let committed_cookies = candidate_jar.into_inner().unwrap();
-        *self.cookies.lock().unwrap() = committed_cookies;
         self.pending_qr_cookies.lock().unwrap().clear();
-        let uid = profile.id.clone();
-        *self.profile.lock().unwrap() = Some(profile);
-        *self.profile_checked_at.lock().unwrap() = Some(Instant::now());
-        self.stream_cache.lock().unwrap().clear();
-        self.track_cache.lock().unwrap().clear();
-        *self.liked_cache.lock().unwrap() = None;
-        *self.liked_playlist_id.lock().unwrap() = None;
-        self.cache.set_scope(Some(uid));
+        let mut generation = self.auth_generation.lock().unwrap();
+        self.replace_session_locked(&mut generation, committed_cookies, Some(profile));
         self.persist_session();
         Ok(QrPollResult::Success)
     }
 
     /// Refreshes the user profile from `/api/nuser/account/get`.
     pub fn refresh_profile(&self) -> Result<Option<NetEaseProfile>, EngineError> {
-        if !self.is_signed_in() {
-            return Ok(None);
+        self.refresh_profile_for_session(self.auth_state().0)
+    }
+
+    fn refresh_profile_for_session(&self, generation: u64) -> Result<Option<NetEaseProfile>, EngineError> {
+        {
+            let _session = self.lock_session(generation)?;
+            if !self.is_signed_in() {
+                return Ok(None);
+            }
         }
-        let web = self.request_profile(false);
-        let profile = match web {
+        let request = |is_eapi| self.fetch_profile_from_jar(&self.cookies, is_eapi, Some(generation));
+        let profile = match request(false) {
             Ok(Some(profile)) => Some(profile),
-            Ok(None) => match self.request_profile(true) {
-                Ok(p) => p,
+            Ok(None) => match request(true) {
+                Ok(profile) => profile,
+                Err(err) if err.code == ErrorCode::SignedOut => return Err(err),
                 Err(_) => None,
             },
-            Err(web_err) => match self.request_profile(true) {
+            Err(web_err) if web_err.code == ErrorCode::SignedOut => return Err(web_err),
+            Err(web_err) => match request(true) {
                 Ok(p) => p,
+                Err(err) if err.code == ErrorCode::SignedOut => return Err(err),
                 Err(_) => return Err(web_err),
             },
         };
-        if let Some(profile) = &profile {
-            let uid = profile.id.clone();
-            *self.profile.lock().unwrap() = Some(profile.clone());
-            *self.profile_checked_at.lock().unwrap() = Some(Instant::now());
-            self.cache.set_scope(Some(uid));
-            self.persist_session();
-        } else {
-            self.clear_session();
-        }
-        Ok(profile)
+        self.commit_profile(generation, profile)
     }
 
-    fn request_profile(&self, is_eapi: bool) -> Result<Option<NetEaseProfile>, EngineError> {
-        self.fetch_profile_from_jar(&self.cookies, is_eapi)
+    fn commit_profile(
+        &self,
+        expected_generation: u64,
+        profile: Option<NetEaseProfile>,
+    ) -> Result<Option<NetEaseProfile>, EngineError> {
+        let mut generation = self.lock_session(expected_generation)?;
+        if let Some(profile) = &profile {
+            let changed_account = self.profile.lock().unwrap().as_ref().is_some_and(|p| p.id != profile.id);
+            if changed_account {
+                let cookies = self.cookies.lock().unwrap().clone();
+                self.replace_session_locked(&mut generation, cookies, Some(profile.clone()));
+            } else {
+                *self.profile.lock().unwrap() = Some(profile.clone());
+                *self.profile_checked_at.lock().unwrap() = Some(Instant::now());
+                self.cache.set_scope(Some(profile.id.clone()));
+            }
+            self.persist_session();
+        } else {
+            self.clear_session_locked(&mut generation);
+        }
+        Ok(profile)
     }
 
     fn fetch_profile_from_jar(
         &self,
         cookie_jar: &Mutex<HashMap<String, String>>,
         is_eapi: bool,
+        expected_generation: Option<u64>,
     ) -> Result<Option<NetEaseProfile>, EngineError> {
-        let persist = std::ptr::eq(cookie_jar, &self.cookies);
-        let response = self.request_raw_into("/api/nuser/account/get", &HashMap::new(), is_eapi, cookie_jar, persist)?;
+        let response = self.request_raw_into(
+            "/api/nuser/account/get",
+            &HashMap::new(),
+            is_eapi,
+            cookie_jar,
+            expected_generation,
+        )?;
         match response.get("code").and_then(Value::as_i64) {
             Some(301 | 302 | 401) => Ok(None),
             Some(200) if response.get("profile") == Some(&Value::Null) => Ok(None),
@@ -1200,23 +1296,25 @@ impl NetEaseClient {
     }
 
     /// Fetches song details by batch from `/api/v3/song/detail`.
-    pub fn song_details(&self, ids: &[String]) -> Result<Vec<Track>, EngineError> {
-        self.song_details_with_fallback(ids, &[])
+    pub(super) fn song_details(&self, ids: &[String], generation: u64) -> Result<Vec<Track>, EngineError> {
+        self.song_details_with_fallback(ids, &[], generation)
     }
 
-    fn fetch_song_detail_batch(&self, chunk: &[u64]) -> Result<Value, EngineError> {
+    fn fetch_song_detail_batch(&self, chunk: &[u64], generation: u64) -> Result<Value, EngineError> {
         let c_arr: Vec<Value> = chunk.iter().map(|num| json!({ "id": num })).collect();
         let mut params = HashMap::new();
         let c_str = serde_json::to_string(&c_arr).unwrap_or_default();
         params.insert("c", json!(c_str));
-        self.request("/api/v3/song/detail", &params, true)
+        self.request_for_session("/api/v3/song/detail", &params, true, generation)
     }
 
     fn song_details_with_fallback(
         &self,
         ids: &[String],
         originals: &[Value],
+        generation: u64,
     ) -> Result<Vec<Track>, EngineError> {
+        let meta_gen = self.cache.meta_gen();
         if ids.is_empty() {
             return Ok(Vec::new());
         }
@@ -1231,7 +1329,7 @@ impl NetEaseClient {
 
         let chunks: Vec<&[u64]> = unique_nums.chunks(SONG_DETAIL_BATCH).collect();
         let batch_results: Vec<Result<Value, EngineError>> = if chunks.len() <= 1 {
-            chunks.into_iter().map(|c| self.fetch_song_detail_batch(c)).collect()
+            chunks.into_iter().map(|c| self.fetch_song_detail_batch(c, generation)).collect()
         } else {
             let next_idx = AtomicUsize::new(0);
             let slots: Vec<Mutex<Option<Result<Value, EngineError>>>> =
@@ -1245,7 +1343,7 @@ impl NetEaseClient {
                             if idx >= chunks.len() {
                                 break;
                             }
-                            let res = self.fetch_song_detail_batch(chunks[idx]);
+                            let res = self.fetch_song_detail_batch(chunks[idx], generation);
                             *slots[idx].lock().unwrap() = Some(res);
                         }
                     });
@@ -1284,52 +1382,32 @@ impl NetEaseClient {
         }
 
         let tracks = build_tracks_from_details(ids, &songs_by_id, &privs_by_id, originals);
-        self.cache_tracks(&tracks);
+        let _session = self.lock_session(generation)?;
+        if self.cache.meta_gen() == meta_gen {
+            self.cache_tracks(&tracks);
+        }
         Ok(tracks)
     }
 
-    /// The home page content (recommended playlists and charts), cached with SWR.
-    pub fn home(&self) -> Result<Home, EngineError> {
-        let (home, _) = self.query_home(false)?;
-        Ok(home)
-    }
-
-    /// Queries the home page from cache (`force` bypasses freshness) and returns
-    /// whether a background revalidation should be dispatched.
-    pub fn query_home(&self, force: bool) -> Result<(Home, bool), EngineError> {
-        if !force {
-            if let Some(scope) = self.cache_scope() {
-                if let Some(rec) = self.cache.get_meta::<Home>(&scope, MetaKind::Home, "") {
-                    return Ok((rec.value, !rec.fresh));
-                }
-            }
+    /// Queries Home, returning whether the cached result needs revalidation.
+    pub(super) fn query_home(&self, force: bool, generation: u64) -> Result<(Home, bool), EngineError> {
+        if !force && let Some(rec) = self.read_account_cache::<Home>(generation, MetaKind::Home, "")? {
+            return Ok((rec.value, !rec.fresh));
         }
-        let home = self.fetch_and_cache_home(false)?;
-        Ok((home, false))
+        Ok((self.fetch_and_cache_home(false, generation)?, false))
     }
 
-    fn fetch_and_cache_home(&self, emit_on_update: bool) -> Result<Home, EngineError> {
-        let scope = if self.is_signed_in() {
-            match self.require_profile() {
-                Ok(p) => p.id,
-                Err(e) if e.code == ErrorCode::SignedOut => SIGNED_OUT_SCOPE.to_string(),
-                Err(_) => self
-                    .profile
-                    .lock()
-                    .unwrap()
-                    .as_ref()
-                    .map_or_else(|| SIGNED_OUT_SCOPE.to_string(), |p| p.id.clone()),
-            }
-        } else {
-            SIGNED_OUT_SCOPE.to_string()
-        };
+    fn fetch_and_cache_home(&self, emit_on_update: bool, generation: u64) -> Result<Home, EngineError> {
+        let profile = self.public_page_profile(generation)?;
+        let scope = profile.as_ref().map_or_else(|| SIGNED_OUT_SCOPE.to_string(), |p| p.id.clone());
         let meta_gen = self.cache.meta_gen();
-        let out = self.singleflight.run((scope.clone(), MetaKind::Home, String::new()), || {
-            let home = self.fetch_home_uncached()?;
+        let out = self.singleflight.run((scope.clone(), MetaKind::Home, String::new(), generation, meta_gen, 0), || {
+            let home = self.fetch_home_uncached(profile.as_ref(), generation)?;
+            let _session = self.lock_session(generation)?;
             let outcome = self
                 .cache
                 .put_meta(Some(meta_gen), &scope, MetaKind::Home, "", &home, now_epoch_ms());
-            if emit_on_update && outcome == MetaWriteOutcome::Updated {
+            if emit_on_update && outcome.changed() {
                 self.cache.emit_update(CacheEntryKind::Home, String::new());
             }
             Ok(CommandOutput::Home(home))
@@ -1340,17 +1418,8 @@ impl NetEaseClient {
         }
     }
 
-    fn fetch_home_uncached(&self) -> Result<Home, EngineError> {
-        let profile = if self.is_signed_in() {
-            match self.require_profile() {
-                Ok(p) => Some(p),
-                Err(e) if e.code == ErrorCode::SignedOut => None,
-                Err(_) => self.profile.lock().unwrap().clone(),
-            }
-        } else {
-            None
-        };
-        let greeting = if let Some(ref p) = profile {
+    fn fetch_home_uncached(&self, profile: Option<&NetEaseProfile>, generation: u64) -> Result<Home, EngineError> {
+        let greeting = if let Some(p) = profile {
             format!("发现音乐 · {}", p.name)
         } else {
             "网易云音乐 · 发现音乐".to_string()
@@ -1360,12 +1429,12 @@ impl NetEaseClient {
             let rec_handle = scope.spawn(|| {
                 let mut params = HashMap::new();
                 params.insert("limit", json!(24));
-                self.request("/api/personalized/playlist", &params, false)
+                self.request_for_session("/api/personalized/playlist", &params, false, generation)
             });
-            let top_handle = scope.spawn(|| self.request("/api/toplist/detail", &HashMap::new(), false));
-            let daily_handle = profile.as_ref().map(|p| {
+            let top_handle = scope.spawn(|| self.request_for_session("/api/toplist/detail", &HashMap::new(), false, generation));
+            let daily_handle = profile.map(|p| {
                 let uid = p.id.as_str();
-                scope.spawn(move || self.daily_cover(uid))
+                scope.spawn(move || self.daily_cover(uid, generation))
             });
             (
                 rec_handle.join().unwrap_or_else(|_| Err(EngineError::new(ErrorCode::Internal, "home request failed"))),
@@ -1500,7 +1569,7 @@ impl NetEaseClient {
     }
 
     /// Searches NetEase for tracks, albums, artists, and playlists.
-    pub fn search(&self, query: &str) -> Result<SearchResults, EngineError> {
+    pub(super) fn search(&self, query: &str, generation: u64) -> Result<SearchResults, EngineError> {
         let text = query.trim();
         if text.is_empty() {
             return Ok(SearchResults::default());
@@ -1513,7 +1582,7 @@ impl NetEaseClient {
             params.insert("limit", json!(limit));
             params.insert("offset", json!(0));
             params.insert("total", json!("true"));
-            self.request("/api/cloudsearch/pc", &params, false)
+            self.request_for_session("/api/cloudsearch/pc", &params, false, generation)
         };
 
         let (track_res, artist_res, album_res, playlist_res) = std::thread::scope(|scope| {
@@ -1545,7 +1614,7 @@ impl NetEaseClient {
             .iter()
             .filter_map(|s| s.get("id").and_then(value_id_str))
             .collect();
-        let tracks = self.song_details_with_fallback(&song_ids, &raw_songs)?;
+        let tracks = self.song_details_with_fallback(&song_ids, &raw_songs, generation)?;
 
         let artists: Vec<Item> = artist_res
             .get("result")
@@ -1651,35 +1720,24 @@ impl NetEaseClient {
         }
     }
 
-    fn collection_scope(&self, kind: MetaKind, key: &str) -> Result<String, EngineError> {
+    fn collection_scope(&self, kind: MetaKind, key: &str, generation: u64) -> Result<String, EngineError> {
         if kind == MetaKind::LikedSongs || key == DAILY_PLAYLIST_URI {
-            return Ok(self.require_profile()?.id);
+            return Ok(self.require_profile(generation)?.id);
         }
-        if self.is_signed_in() {
-            match self.require_profile() {
-                Ok(p) => Ok(p.id),
-                Err(e) if e.code == ErrorCode::SignedOut => Ok(SIGNED_OUT_SCOPE.to_string()),
-                Err(_) => Ok(self
-                    .profile
-                    .lock()
-                    .unwrap()
-                    .as_ref()
-                    .map_or_else(|| SIGNED_OUT_SCOPE.to_string(), |p| p.id.clone())),
-            }
-        } else {
-            Ok(SIGNED_OUT_SCOPE.to_string())
-        }
+        Ok(self.public_page_profile(generation)?.map_or_else(|| SIGNED_OUT_SCOPE.to_string(), |p| p.id))
     }
 
     /// Queries a playlist, album, artist, or Liked Songs collection with cache + SWR.
-    pub fn query_collection(
+    pub(super) fn query_collection(
         &self,
         kind: MetaKind,
         id_or_uri: &str,
         force: bool,
+        generation: u64,
     ) -> Result<(Collection, bool), EngineError> {
         let key = Self::normalize_collection_key(kind, id_or_uri)?;
         if !force {
+            let _session = self.lock_session(generation)?;
             if let Some(scope) = self.cache_scope() {
                 if let Some(rec) = self.cache.get_meta::<Collection>(&scope, kind, &key) {
                     self.cache_tracks(&rec.value.tracks);
@@ -1687,7 +1745,7 @@ impl NetEaseClient {
                 }
             }
         }
-        let col = self.fetch_and_cache_collection(kind, &key, false)?;
+        let col = self.fetch_and_cache_collection(kind, &key, false, generation)?;
         Ok((col, false))
     }
 
@@ -1696,23 +1754,33 @@ impl NetEaseClient {
         kind: MetaKind,
         key: &str,
         emit_on_update: bool,
+        generation: u64,
     ) -> Result<Collection, EngineError> {
-        let scope = self.collection_scope(kind, key)?;
+        let scope = self.collection_scope(kind, key, generation)?;
         let meta_gen = self.cache.meta_gen();
+        let liked_version = if kind == MetaKind::LikedSongs {
+            *self.liked_revision.lock().unwrap()
+        } else {
+            0
+        };
         let out = self
             .singleflight
-            .run((scope.clone(), kind, key.to_string()), || {
+            .run((scope.clone(), kind, key.to_string(), generation, meta_gen, liked_version), || {
                 let col = match kind {
-                    MetaKind::Playlist => self.fetch_playlist_uncached(key)?,
-                    MetaKind::Album => self.fetch_album_uncached(key)?,
-                    MetaKind::Artist => self.fetch_artist_uncached(key)?,
-                    MetaKind::LikedSongs => self.fetch_liked_songs_uncached()?,
+                    MetaKind::Playlist => self.fetch_playlist_uncached(key, generation)?,
+                    MetaKind::Album => self.fetch_album_uncached(key, generation)?,
+                    MetaKind::Artist => self.fetch_artist_uncached(key, generation)?,
+                    MetaKind::LikedSongs => self.fetch_liked_songs_uncached(&scope, generation)?,
                     _ => return Err(EngineError::new(ErrorCode::Shape, "unsupported collection kind")),
                 };
+                let _session = self.lock_session(generation)?;
+                let _liked_revision = (kind == MetaKind::LikedSongs)
+                    .then(|| self.lock_likes(liked_version))
+                    .transpose()?;
                 let outcome =
                     self.cache
                         .put_meta(Some(meta_gen), &scope, kind, key, &col, now_epoch_ms());
-                if emit_on_update && outcome == MetaWriteOutcome::Updated {
+                if emit_on_update && outcome.changed() {
                     if let Some(entry_kind) = kind.to_entry_kind() {
                         let event_key = if kind == MetaKind::LikedSongs {
                             String::new()
@@ -1730,16 +1798,11 @@ impl NetEaseClient {
         }
     }
 
-    /// Fetches a playlist or daily songs as a Collection.
-    pub fn playlist(&self, id_or_uri: &str) -> Result<Collection, EngineError> {
-        let (col, _) = self.query_collection(MetaKind::Playlist, id_or_uri, false)?;
-        Ok(col)
-    }
-
-    fn fetch_playlist_uncached(&self, uri: &str) -> Result<Collection, EngineError> {
+    fn fetch_playlist_uncached(&self, uri: &str, generation: u64) -> Result<Collection, EngineError> {
         if uri == DAILY_PLAYLIST_URI {
-            let profile = self.require_profile()?;
-            let res = self.request("/api/v3/discovery/recommend/songs", &HashMap::new(), false)?;
+            let meta_gen = self.cache.meta_gen();
+            let profile = self.require_profile(generation)?;
+            let res = self.request_for_session("/api/v3/discovery/recommend/songs", &HashMap::new(), false, generation)?;
             let songs = res
                 .get("data")
                 .and_then(|d| d.get("dailySongs"))
@@ -1750,7 +1813,7 @@ impl NetEaseClient {
                 .iter()
                 .filter_map(|s| s.get("id").and_then(value_id_str))
                 .collect();
-            let tracks = self.song_details_with_fallback(&ids, &songs)?;
+            let tracks = self.song_details_with_fallback(&ids, &songs, generation)?;
 
             let collection = Collection {
                 header: Header {
@@ -1765,14 +1828,17 @@ impl NetEaseClient {
                 tracks,
                 releases: Vec::new(),
             };
-            self.cache_daily_cover(&profile.id, &collection.header.image);
+            let _session = self.lock_session(generation)?;
+            if self.cache.meta_gen() == meta_gen {
+                self.cache_daily_cover(&profile.id, &collection.header.image);
+            }
             return Ok(collection);
         }
 
         let raw_id = valid_positive_id(uri.strip_prefix("netease:playlist:").unwrap_or(uri))?;
-        let p = self.fetch_playlist_detail(&raw_id)?;
+        let p = self.fetch_playlist_detail(&raw_id, generation)?;
         let parsed = parse_playlist_detail(&p);
-        let mut tracks = self.song_details_with_fallback(&parsed.track_ids, parsed.preview_tracks)?;
+        let mut tracks = self.song_details_with_fallback(&parsed.track_ids, parsed.preview_tracks, generation)?;
         apply_added_at(&mut tracks, &parsed.track_added_at);
         let total = parsed.track_count.unwrap_or(tracks.len() as f64);
 
@@ -1791,16 +1857,10 @@ impl NetEaseClient {
         })
     }
 
-    /// Fetches an album by id.
-    pub fn album(&self, id_or_uri: &str) -> Result<Collection, EngineError> {
-        let (col, _) = self.query_collection(MetaKind::Album, id_or_uri, false)?;
-        Ok(col)
-    }
-
-    fn fetch_album_uncached(&self, id_or_uri: &str) -> Result<Collection, EngineError> {
+    fn fetch_album_uncached(&self, id_or_uri: &str, generation: u64) -> Result<Collection, EngineError> {
         let raw_id = valid_positive_id(id_or_uri.strip_prefix("netease:album:").unwrap_or(id_or_uri))?;
         let path = format!("/api/v1/album/{raw_id}");
-        let res = self.request(&path, &HashMap::new(), false)?;
+        let res = self.request_for_session(&path, &HashMap::new(), false, generation)?;
         let a = res
             .get("album")
             .ok_or_else(|| EngineError::new(ErrorCode::NotFound, "专辑不存在或不可用"))?;
@@ -1837,7 +1897,7 @@ impl NetEaseClient {
             .filter_map(|s| s.get("id").and_then(value_id_str))
             .collect();
 
-        let tracks = self.song_details_with_fallback(&song_ids, raw_songs)?;
+        let tracks = self.song_details_with_fallback(&song_ids, raw_songs, generation)?;
 
         Ok(Collection {
             header: Header {
@@ -1854,23 +1914,17 @@ impl NetEaseClient {
         })
     }
 
-    /// Fetches an artist by id.
-    pub fn artist(&self, id_or_uri: &str) -> Result<Collection, EngineError> {
-        let (col, _) = self.query_collection(MetaKind::Artist, id_or_uri, false)?;
-        Ok(col)
-    }
-
-    fn fetch_artist_uncached(&self, id_or_uri: &str) -> Result<Collection, EngineError> {
+    fn fetch_artist_uncached(&self, id_or_uri: &str, generation: u64) -> Result<Collection, EngineError> {
         let raw_id = valid_positive_id(id_or_uri.strip_prefix("netease:artist:").unwrap_or(id_or_uri))?;
         let artist_path = format!("/api/v1/artist/{raw_id}");
         let albums_path = format!("/api/artist/albums/{raw_id}");
 
         let (res, alb_res) = std::thread::scope(|scope| {
-            let artist_h = scope.spawn(|| self.request(&artist_path, &HashMap::new(), false));
+            let artist_h = scope.spawn(|| self.request_for_session(&artist_path, &HashMap::new(), false, generation));
             let albums_h = scope.spawn(|| {
                 let mut album_params = HashMap::new();
                 album_params.insert("limit", json!(50));
-                self.request(&albums_path, &album_params, false)
+                self.request_for_session(&albums_path, &album_params, false, generation)
             });
             (
                 artist_h.join().unwrap_or_else(|_| Err(EngineError::new(ErrorCode::Internal, "artist request failed"))),
@@ -1896,7 +1950,7 @@ impl NetEaseClient {
             .iter()
             .filter_map(|s| s.get("id").and_then(value_id_str))
             .collect();
-        let tracks = self.song_details_with_fallback(&hot_ids, raw_hot)?;
+        let tracks = self.song_details_with_fallback(&hot_ids, raw_hot, generation)?;
 
         let releases = alb_res
             .ok()
@@ -1934,67 +1988,66 @@ impl NetEaseClient {
         })
     }
 
-    fn hydrate_liked_cache_from_db(&self, uid: &str) -> Option<(bool, bool)> {
-        let rec = self.cache.get_meta::<Vec<String>>(uid, MetaKind::LikedIds, "")?;
-        let id_set: HashSet<String> = rec.value.iter().cloned().collect();
-        let mut lock = self.liked_cache.lock().unwrap();
-        *lock = Some(LikedCache {
-            uid: uid.to_string(),
-            ids: rec.value,
-            id_set,
-            fetched_at_ms: rec.fetched_at,
-            at: Instant::now(),
-        });
-        Some((true, !rec.fresh))
+    fn likes_changed() -> EngineError {
+        EngineError::new(ErrorCode::Internal, "收藏状态已变更，请刷新")
     }
 
-    fn liked_ids_for(&self, uid: &str) -> Result<Vec<String>, EngineError> {
-        {
-            let lock = self.liked_cache.lock().unwrap();
-            if let Some(ref cache) = *lock {
-                if cache.uid == uid
-                    && MetaKind::LikedIds.is_fresh("", cache.fetched_at_ms, now_epoch_ms())
-                    && cache.at.elapsed() < LIKED_TTL
-                {
-                    return Ok(cache.ids.clone());
-                }
-            }
+    fn lock_likes(&self, expected: u64) -> Result<std::sync::MutexGuard<'_, u64>, EngineError> {
+        let revision = self.liked_revision.lock().unwrap();
+        if *revision == expected {
+            Ok(revision)
+        } else {
+            Err(Self::likes_changed())
         }
-        if let Some(rec) = self.cache.get_meta::<Vec<String>>(uid, MetaKind::LikedIds, "") {
-            if rec.fresh {
-                let id_set: HashSet<String> = rec.value.iter().cloned().collect();
-                *self.liked_cache.lock().unwrap() = Some(LikedCache {
-                    uid: uid.to_string(),
-                    ids: rec.value.clone(),
-                    id_set,
-                    fetched_at_ms: rec.fetched_at,
-                    at: Instant::now(),
-                });
+    }
+
+    fn remember_liked_ids(&self, uid: &str, ids: Vec<String>, fetched_at_ms: i64) {
+        *self.liked_cache.lock().unwrap() = Some(LikedCache {
+            uid: uid.to_string(),
+            id_set: ids.iter().cloned().collect(),
+            ids,
+            fetched_at_ms,
+            at: Instant::now(),
+        });
+    }
+
+    fn liked_ids_for(&self, uid: &str, generation: u64) -> Result<Vec<String>, EngineError> {
+        let (meta_gen, revision) = {
+            let _session = self.lock_session(generation)?;
+            if !self.is_signed_in() || self.cache.scope().as_deref() != Some(uid) {
+                return Err(Self::session_changed());
+            }
+            if let Some(cache) = self.liked_cache.lock().unwrap().as_ref()
+                && cache.uid == uid
+                && MetaKind::LikedIds.is_fresh("", cache.fetched_at_ms, now_epoch_ms())
+                && cache.at.elapsed() < LIKED_TTL
+            {
+                return Ok(cache.ids.clone());
+            }
+            if let Some(rec) = self.cache.get_meta::<Vec<String>>(uid, MetaKind::LikedIds, "")
+                && rec.fresh
+            {
+                self.remember_liked_ids(uid, rec.value.clone(), rec.fetched_at);
                 return Ok(rec.value);
             }
-        }
+            (self.cache.meta_gen(), *self.liked_revision.lock().unwrap())
+        };
 
         let mut params = HashMap::new();
         params.insert("uid", json!(uid));
-        let res = self.request("/api/song/like/get", &params, true)?;
+        let res = self.request_for_session("/api/song/like/get", &params, true, generation)?;
         let ids: Vec<String> = res
             .get("ids")
             .and_then(Value::as_array)
             .map(|arr| arr.iter().filter_map(value_id_str).collect())
             .unwrap_or_default();
-        let id_set: HashSet<String> = ids.iter().cloned().collect();
-        let now_ms = now_epoch_ms();
-        let meta_gen = self.cache.meta_gen();
-        self.cache.put_meta(Some(meta_gen), uid, MetaKind::LikedIds, "", &ids, now_ms);
-
-        *self.liked_cache.lock().unwrap() = Some(LikedCache {
-            uid: uid.to_string(),
-            ids: ids.clone(),
-            id_set,
-            fetched_at_ms: now_ms,
-            at: Instant::now(),
-        });
-
+        let _session = self.lock_session(generation)?;
+        let _revision = self.lock_likes(revision)?;
+        if self.cache.meta_gen() == meta_gen {
+            let now_ms = now_epoch_ms();
+            self.cache.put_meta(Some(meta_gen), uid, MetaKind::LikedIds, "", &ids, now_ms);
+            self.remember_liked_ids(uid, ids.clone(), now_ms);
+        }
         Ok(ids)
     }
 
@@ -2007,10 +2060,11 @@ impl NetEaseClient {
         if raw_id.is_empty() {
             return false;
         }
-        let Ok(profile) = self.require_profile() else {
+        let generation = self.auth_state().0;
+        let Ok(profile) = self.require_profile(generation) else {
             return false;
         };
-        if self.liked_ids_for(&profile.id).is_err() {
+        if self.liked_ids_for(&profile.id, generation).is_err() {
             return false;
         }
         let lock = self.liked_cache.lock().unwrap();
@@ -2019,6 +2073,7 @@ impl NetEaseClient {
 
     /// Non-blocking cache lookup for whether `id_or_uri` is liked; returns `(liked, needs_refresh)`.
     pub fn cached_track_liked(&self, id_or_uri: &str) -> (bool, bool) {
+        let _session = self.auth_generation.lock().unwrap();
         if !self.is_signed_in() {
             return (false, false);
         }
@@ -2026,32 +2081,29 @@ impl NetEaseClient {
         if raw_id.is_empty() {
             return (false, false);
         }
-        let uid = self.profile.lock().unwrap().as_ref().map(|p| p.id.clone());
+        let Some(uid) = self.cache.scope() else {
+            return (false, true);
+        };
         {
             let lock = self.liked_cache.lock().unwrap();
-            if let Some(c) = lock.as_ref() {
-                if uid.as_deref().is_none_or(|id| id == c.uid) {
-                    let fresh = MetaKind::LikedIds.is_fresh("", c.fetched_at_ms, now_epoch_ms())
-                        && c.at.elapsed() < LIKED_TTL;
-                    return (c.id_set.contains(raw_id), !fresh);
-                }
+            if let Some(c) = lock.as_ref().filter(|c| c.uid == uid) {
+                let fresh = MetaKind::LikedIds.is_fresh("", c.fetched_at_ms, now_epoch_ms())
+                    && c.at.elapsed() < LIKED_TTL;
+                return (c.id_set.contains(raw_id), !fresh);
             }
         }
-        if let Some(uid) = uid {
-            if self.hydrate_liked_cache_from_db(&uid).is_some() {
-                let lock = self.liked_cache.lock().unwrap();
-                if let Some(c) = lock.as_ref() {
-                    let fresh = MetaKind::LikedIds.is_fresh("", c.fetched_at_ms, now_epoch_ms());
-                    return (c.id_set.contains(raw_id), !fresh);
-                }
-            }
+        if let Some(rec) = self.cache.get_meta::<Vec<String>>(&uid, MetaKind::LikedIds, "") {
+            let liked = rec.value.iter().any(|id| id == raw_id);
+            self.remember_liked_ids(&uid, rec.value, rec.fetched_at);
+            return (liked, !rec.fresh);
         }
         (false, true)
     }
 
     /// Triggers a deduplicated background refresh of the user's liked track IDs.
     pub fn try_start_liked_refresh(self: &Arc<Self>, on_done: impl FnOnce() + Send + 'static) {
-        if !self.is_signed_in() {
+        let (generation, signed_in) = self.auth_state();
+        if !signed_in {
             return;
         }
         if self.liked_refreshing.swap(true, Ordering::AcqRel) {
@@ -2068,17 +2120,15 @@ impl NetEaseClient {
                     }
                 }
                 let _reset = Reset(&client.liked_refreshing);
-                let uid = {
-                    let cached_uid = client.profile.lock().unwrap().as_ref().map(|p| p.id.clone());
-                    match cached_uid {
-                        Some(id) => Some(id),
-                        None => client.require_profile().ok().map(|p| p.id),
-                    }
+                let scope = {
+                    let Ok(_session) = client.lock_session(generation) else { return };
+                    client.cache_scope()
                 };
-                if let Some(uid) = uid {
-                    if client.liked_ids_for(&uid).is_ok() {
-                        on_done();
-                    }
+                let uid = scope.or_else(|| client.require_profile(generation).ok().map(|p| p.id));
+                if let Some(uid) = uid
+                    && client.liked_ids_for(&uid, generation).is_ok()
+                {
+                    on_done();
                 }
             })
             .is_err()
@@ -2200,16 +2250,20 @@ impl NetEaseClient {
         None
     }
 
-    fn daily_cover(&self, uid: &str) -> String {
-        if let Some(cover) = self.cached_daily_cover(uid) {
-            return cover;
+    fn daily_cover(&self, uid: &str, generation: u64) -> String {
+        {
+            let Ok(_session) = self.lock_session(generation) else { return String::new() };
+            if let Some(cover) = self.cached_daily_cover(uid) {
+                return cover;
+            }
         }
         let meta_gen = self.cache.meta_gen();
         let res = self.singleflight.run(
-            (uid.to_string(), MetaKind::DailyCover, String::new()),
+            (uid.to_string(), MetaKind::DailyCover, String::new(), generation, meta_gen, 0),
             || {
-                let res = self.request("/api/v3/discovery/recommend/songs", &HashMap::new(), false)?;
+                let res = self.request_for_session("/api/v3/discovery/recommend/songs", &HashMap::new(), false, generation)?;
                 let cover = daily_cover_from_response(&res);
+                let _session = self.lock_session(generation)?;
                 if !cover.is_empty() {
                     let still_same_user = self
                         .profile
@@ -2240,68 +2294,59 @@ impl NetEaseClient {
         }
     }
 
+    fn collection_key_for_playback(uri: &str) -> Option<(MetaKind, &str)> {
+        if uri == LIKED_COLLECTION_URI {
+            Some((MetaKind::LikedSongs, ""))
+        } else if uri.starts_with("netease:playlist:") {
+            Some((MetaKind::Playlist, uri))
+        } else if uri.starts_with("netease:album:") {
+            Some((MetaKind::Album, uri))
+        } else if uri.starts_with("netease:artist:") {
+            Some((MetaKind::Artist, uri))
+        } else {
+            None
+        }
+    }
+
     /// Returns cached tracks for `uri` from SQLite without hitting the network.
-    pub fn cached_collection_tracks(&self, uri: &str) -> Option<Vec<Track>> {
-        let scope = self.cache_scope()?;
-        let (kind, key) = if uri == LIKED_COLLECTION_URI {
-            (MetaKind::LikedSongs, String::new())
-        } else if uri.starts_with("netease:playlist:") {
-            (MetaKind::Playlist, uri.to_string())
-        } else if uri.starts_with("netease:album:") {
-            (MetaKind::Album, uri.to_string())
-        } else if uri.starts_with("netease:artist:") {
-            (MetaKind::Artist, uri.to_string())
-        } else {
-            return None;
-        };
-        let rec = self.cache.get_meta::<Collection>(&scope, kind, &key)?;
-        if rec.value.tracks.is_empty() {
-            return None;
-        }
+    pub(super) fn cached_collection_tracks(&self, uri: &str, generation: u64) -> Result<Option<Vec<Track>>, EngineError> {
+        let _session = self.lock_session(generation)?;
+        let Some((kind, key)) = Self::collection_key_for_playback(uri) else { return Ok(None) };
+        let record = self.cache_scope().and_then(|scope| self.cache.get_meta::<Collection>(&scope, kind, key));
+        let Some(rec) = record.filter(|rec| !rec.value.tracks.is_empty()) else { return Ok(None) };
         self.cache_tracks(&rec.value.tracks);
-        Some(rec.value.tracks)
+        Ok(Some(rec.value.tracks))
     }
 
-    /// Returns tracks for `uri` when starting playback, reusing a cached
-    /// collection fetch when available to avoid re-fetching large lists.
-    pub fn collection_tracks_for_playback(&self, uri: &str) -> Result<Vec<Track>, EngineError> {
-        if let Some(tracks) = self.cached_collection_tracks(uri) {
-            return Ok(tracks);
-        }
-        let col = if uri == LIKED_COLLECTION_URI {
-            self.liked_songs()?
-        } else if uri.starts_with("netease:playlist:") {
-            self.playlist(uri)?
-        } else if uri.starts_with("netease:album:") {
-            self.album(uri)?
-        } else if uri.starts_with("netease:artist:") {
-            self.artist(uri)?
-        } else {
-            return Ok(Vec::new());
-        };
-        Ok(col.tracks)
+    /// Returns tracks for playback from the same account as the initiating command.
+    pub(super) fn collection_tracks_for_playback(&self, uri: &str, generation: u64) -> Result<Vec<Track>, EngineError> {
+        let Some((kind, key)) = Self::collection_key_for_playback(uri) else { return Ok(Vec::new()) };
+        let (collection, _) = self.query_collection(kind, key, false, generation)?;
+        Ok(collection.tracks)
     }
 
-    fn fetch_playlist_detail(&self, raw_id: &str) -> Result<Value, EngineError> {
+    fn fetch_playlist_detail(&self, raw_id: &str, generation: u64) -> Result<Value, EngineError> {
         let mut params = HashMap::new();
         params.insert("id", json!(raw_id));
         params.insert("n", json!(PLAYLIST_PREVIEW_LIMIT));
-        let res = self.request("/api/v6/playlist/detail", &params, false)?;
+        let res = self.request_for_session("/api/v6/playlist/detail", &params, false, generation)?;
         res.get("playlist")
             .cloned()
             .ok_or_else(|| EngineError::new(ErrorCode::NotFound, "歌单不存在或无权访问"))
     }
 
-    fn fetch_user_playlist_page(&self, uid: &str, offset: usize) -> Result<Value, EngineError> {
+    fn fetch_user_playlist_page(&self, uid: &str, offset: usize, generation: u64) -> Result<Value, EngineError> {
         let mut params = HashMap::new();
         params.insert("uid", json!(uid));
         params.insert("limit", json!(200));
         params.insert("offset", json!(offset));
-        self.request("/api/user/playlist", &params, false)
+        self.request_for_session("/api/user/playlist", &params, false, generation)
     }
 
-    fn liked_playlist_id(&self, uid: &str) -> Result<Option<String>, EngineError> {
+    fn liked_playlist_id(&self, uid: &str, generation: u64) -> Result<Option<String>, EngineError> {
+        let meta_gen = self.cache.meta_gen();
         {
+            let _session = self.lock_session(generation)?;
             let lock = self.liked_playlist_id.lock().unwrap();
             if let Some((cached_uid, pid)) = lock.as_ref() {
                 if cached_uid == uid {
@@ -2312,7 +2357,7 @@ impl NetEaseClient {
 
         let mut offset = 0usize;
         while offset < 2000 {
-            let res = self.fetch_user_playlist_page(uid, offset)?;
+            let res = self.fetch_user_playlist_page(uid, offset, generation)?;
             let arr = res.get("playlist").and_then(Value::as_array);
             let page_len = arr.map_or(0, Vec::len);
 
@@ -2320,7 +2365,7 @@ impl NetEaseClient {
                 for p in arr {
                     if is_own_liked_playlist(p, uid) {
                         if let Some(id) = p.get("id").and_then(value_id_str) {
-                            *self.liked_playlist_id.lock().unwrap() = Some((uid.to_string(), id.clone()));
+                            self.remember_liked_playlist_id(generation, meta_gen, uid, id.clone())?;
                             return Ok(Some(id));
                         }
                     }
@@ -2337,21 +2382,26 @@ impl NetEaseClient {
         Ok(None)
     }
 
-    /// Fetches the signed-in user's Liked Songs.
-    pub fn liked_songs(&self) -> Result<Collection, EngineError> {
-        let (col, _) = self.query_collection(MetaKind::LikedSongs, "", false)?;
-        Ok(col)
+    fn remember_liked_playlist_id(&self, generation: u64, meta_gen: u64, uid: &str, id: String) -> Result<(), EngineError> {
+        let _session = self.lock_session(generation)?;
+        if self.cache.meta_gen() == meta_gen && self.cache.scope().as_deref() == Some(uid) {
+            *self.liked_playlist_id.lock().unwrap() = Some((uid.to_string(), id));
+        }
+        Ok(())
     }
 
-    fn fetch_liked_songs_uncached(&self) -> Result<Collection, EngineError> {
-        let profile = self.require_profile()?;
+    fn fetch_liked_songs_uncached(&self, uid: &str, generation: u64) -> Result<Collection, EngineError> {
+        let profile = self.require_profile(generation)?;
+        if profile.id != uid {
+            return Err(Self::session_changed());
+        }
 
         let mut playlist_result = None;
-        if let Some(pid) = self.liked_playlist_id(&profile.id)? {
-            match self.fetch_playlist_detail(&pid) {
+        if let Some(pid) = self.liked_playlist_id(uid, generation)? {
+            match self.fetch_playlist_detail(&pid, generation) {
                 Ok(p) => {
                     let parsed = parse_playlist_detail(&p);
-                    let mut tracks = self.song_details_with_fallback(&parsed.track_ids, parsed.preview_tracks)?;
+                    let mut tracks = self.song_details_with_fallback(&parsed.track_ids, parsed.preview_tracks, generation)?;
                     apply_added_at(&mut tracks, &parsed.track_added_at);
                     let cover = tracks
                         .first()
@@ -2366,6 +2416,7 @@ impl NetEaseClient {
                     playlist_result = Some((tracks, cover, total_count));
                 }
                 Err(err) if err.code == ErrorCode::NotFound => {
+                    let _session = self.lock_session(generation)?;
                     *self.liked_playlist_id.lock().unwrap() = None;
                 }
                 Err(err) => return Err(err),
@@ -2375,8 +2426,8 @@ impl NetEaseClient {
         let (tracks, cover, total_count) = match playlist_result {
             Some(found) => found,
             None => {
-                let ids = self.liked_ids_for(&profile.id)?;
-                let tracks = self.song_details(&ids)?;
+                let ids = self.liked_ids_for(uid, generation)?;
+                let tracks = self.song_details(&ids, generation)?;
                 let cover = tracks.first().map(|t| t.image.clone()).unwrap_or_default();
                 let total_count = ids.len().max(tracks.len());
                 (tracks, cover, total_count)
@@ -2399,36 +2450,26 @@ impl NetEaseClient {
     }
 
     /// Queries the user's library playlists with cache + SWR.
-    pub fn query_library(&self, force: bool) -> Result<(Library, bool), EngineError> {
-        if !force {
-            if let Some(scope) = self.cache_scope() {
-                if let Some(rec) = self.cache.get_meta::<Library>(&scope, MetaKind::Library, "") {
-                    return Ok((rec.value, !rec.fresh));
-                }
-            }
+    pub(super) fn query_library(&self, force: bool, generation: u64) -> Result<(Library, bool), EngineError> {
+        if !force && let Some(rec) = self.read_account_cache::<Library>(generation, MetaKind::Library, "")? {
+            return Ok((rec.value, !rec.fresh));
         }
-        let lib = self.fetch_and_cache_library(false)?;
-        Ok((lib, false))
+        Ok((self.fetch_and_cache_library(false, generation)?, false))
     }
 
-    /// Fetches the user's library playlists.
-    pub fn library(&self) -> Result<Library, EngineError> {
-        let (lib, _) = self.query_library(false)?;
-        Ok(lib)
-    }
-
-    fn fetch_and_cache_library(&self, emit_on_update: bool) -> Result<Library, EngineError> {
-        let profile = self.require_profile()?;
-        let scope = profile.id;
+    fn fetch_and_cache_library(&self, emit_on_update: bool, generation: u64) -> Result<Library, EngineError> {
+        let profile = self.require_profile(generation)?;
+        let scope = profile.id.clone();
         let meta_gen = self.cache.meta_gen();
         let out = self
             .singleflight
-            .run((scope.clone(), MetaKind::Library, String::new()), || {
-                let lib = self.fetch_library_uncached()?;
+            .run((scope.clone(), MetaKind::Library, String::new(), generation, meta_gen, 0), || {
+                let lib = self.fetch_library_uncached(&profile, generation, meta_gen)?;
+                let _session = self.lock_session(generation)?;
                 let outcome =
                     self.cache
                         .put_meta(Some(meta_gen), &scope, MetaKind::Library, "", &lib, now_epoch_ms());
-                if emit_on_update && outcome == MetaWriteOutcome::Updated {
+                if emit_on_update && outcome.changed() {
                     self.cache.emit_update(CacheEntryKind::Library, String::new());
                 }
                 Ok(CommandOutput::Library(lib))
@@ -2439,19 +2480,18 @@ impl NetEaseClient {
         }
     }
 
-    fn fetch_library_uncached(&self) -> Result<Library, EngineError> {
-        let profile = self.require_profile()?;
+    fn fetch_library_uncached(&self, profile: &NetEaseProfile, generation: u64, meta_gen: u64) -> Result<Library, EngineError> {
 
         let (daily_cover, playlists_res) = std::thread::scope(|scope| {
             let uid = profile.id.as_str();
-            let daily_handle = scope.spawn(move || self.daily_cover(uid));
+            let daily_handle = scope.spawn(move || self.daily_cover(uid, generation));
             let playlists_res = (|| -> Result<(String, Vec<Item>), EngineError> {
                 let mut playlist_items = Vec::new();
                 let mut liked_cover = String::new();
                 let mut offset = 0usize;
 
                 while offset < 2000 {
-                    let res = self.fetch_user_playlist_page(&profile.id, offset)?;
+                    let res = self.fetch_user_playlist_page(&profile.id, offset, generation)?;
                     let arr = res.get("playlist").and_then(Value::as_array);
                     let page_len = arr.map_or(0, Vec::len);
 
@@ -2459,7 +2499,7 @@ impl NetEaseClient {
                         for p in arr {
                             if is_own_liked_playlist(p, &profile.id) {
                                 if let Some(id) = p.get("id").and_then(value_id_str) {
-                                    *self.liked_playlist_id.lock().unwrap() = Some((profile.id.clone(), id));
+                                    self.remember_liked_playlist_id(generation, meta_gen, &profile.id, id)?;
                                 }
                                 if liked_cover.is_empty() {
                                     liked_cover = artwork_url(p.get("coverImgUrl").and_then(Value::as_str));
@@ -2521,49 +2561,34 @@ impl NetEaseClient {
     }
 
     /// Queries the signed-in user profile (`Me`) with cache + SWR.
-    pub fn query_me(&self, force: bool) -> Result<(Me, bool), EngineError> {
-        if !force {
-            if let Some(scope) = self.cache_scope() {
-                if self.is_signed_in() {
-                    if let Some(rec) = self.cache.get_meta::<Me>(&scope, MetaKind::Me, "") {
-                        return Ok((rec.value, !rec.fresh));
-                    }
-                }
-            }
+    pub(super) fn query_me(&self, force: bool, generation: u64) -> Result<(Me, bool), EngineError> {
+        if !force && let Some(rec) = self.read_account_cache::<Me>(generation, MetaKind::Me, "")? {
+            return Ok((rec.value, !rec.fresh));
         }
-        let me = self.fetch_and_cache_me(false)?;
-        Ok((me, false))
+        Ok((self.fetch_and_cache_me(false, generation)?, false))
     }
 
-    /// Gets the signed-in user info (`Me`).
-    pub fn me(&self) -> Result<Me, EngineError> {
-        let (me, _) = self.query_me(false)?;
-        Ok(me)
-    }
-
-    fn fetch_and_cache_me(&self, emit_on_update: bool) -> Result<Me, EngineError> {
-        let profile = self.require_profile()?;
-        let scope = profile.id.clone();
-        let meta_gen = self.cache.meta_gen();
+    fn fetch_and_cache_me(&self, emit_on_update: bool, generation: u64) -> Result<Me, EngineError> {
+        let (scope, meta_gen) = {
+            let _session = self.lock_session(generation)?;
+            (self.cache_scope().unwrap_or_default(), self.cache.meta_gen())
+        };
         let out = self
             .singleflight
-            .run((scope.clone(), MetaKind::Me, String::new()), || {
-                let p = if self.profile_checked_at.lock().unwrap().is_some_and(|at| at.elapsed() < PROFILE_TTL) {
-                    profile.clone()
-                } else {
-                    self.refresh_profile()?
-                        .ok_or_else(|| EngineError::new(ErrorCode::SignedOut, "请先扫码登录网易云音乐"))?
-                };
+            .run((scope, MetaKind::Me, String::new(), generation, meta_gen, 0), || {
+                let profile = self.refresh_profile_for_session(generation)?
+                    .ok_or_else(|| EngineError::new(ErrorCode::SignedOut, "请先扫码登录网易云音乐"))?;
+                let _session = self.lock_session(generation)?;
                 let me = Me {
-                    id: p.id,
-                    name: p.name.clone(),
-                    username: p.name,
-                    image: p.avatar_url,
+                    id: profile.id.clone(),
+                    name: profile.name.clone(),
+                    username: profile.name,
+                    image: profile.avatar_url,
                 };
                 let outcome =
                     self.cache
-                        .put_meta(Some(meta_gen), &scope, MetaKind::Me, "", &me, now_epoch_ms());
-                if emit_on_update && outcome == MetaWriteOutcome::Updated {
+                        .put_meta(Some(meta_gen), &me.id, MetaKind::Me, "", &me, now_epoch_ms());
+                if emit_on_update && outcome.changed() {
                     self.cache.emit_update(CacheEntryKind::Me, String::new());
                 }
                 Ok(CommandOutput::Me(me))
@@ -2575,7 +2600,7 @@ impl NetEaseClient {
     }
 
     /// Queries lyrics for `id_or_uri` using the 30-day global SQLite cache + SWR.
-    pub fn query_lyrics(&self, id_or_uri: &str, force: bool) -> Result<(Lyrics, bool), EngineError> {
+    pub(super) fn query_lyrics(&self, id_or_uri: &str, force: bool, generation: u64) -> Result<(Lyrics, bool), EngineError> {
         let raw_id = valid_positive_id(id_or_uri.strip_prefix("netease:track:").unwrap_or(id_or_uri))?;
         let key = format!("netease:track:{raw_id}");
         if !force {
@@ -2583,14 +2608,8 @@ impl NetEaseClient {
                 return Ok((rec.value, !rec.fresh));
             }
         }
-        let lyrics = self.fetch_and_cache_lyrics(&raw_id, &key, false)?;
+        let lyrics = self.fetch_and_cache_lyrics(&raw_id, &key, false, generation)?;
         Ok((lyrics, false))
-    }
-
-    /// Fetches lyrics for a track ID.
-    pub fn lyrics(&self, id_or_uri: &str) -> Result<Lyrics, EngineError> {
-        let (lyrics, _) = self.query_lyrics(id_or_uri, false)?;
-        Ok(lyrics)
     }
 
     fn fetch_and_cache_lyrics(
@@ -2598,12 +2617,14 @@ impl NetEaseClient {
         raw_id: &str,
         key: &str,
         emit_on_update: bool,
+        generation: u64,
     ) -> Result<Lyrics, EngineError> {
         let meta_gen = self.cache.meta_gen();
         let out = self
             .singleflight
-            .run((GLOBAL_SCOPE.to_string(), MetaKind::Lyrics, key.to_string()), || {
-                let lyrics = self.fetch_lyrics_uncached(raw_id)?;
+            .run((GLOBAL_SCOPE.to_string(), MetaKind::Lyrics, key.to_string(), generation, meta_gen, 0), || {
+                let lyrics = self.fetch_lyrics_uncached(raw_id, generation)?;
+                let _session = self.lock_session(generation)?;
                 let outcome = self.cache.put_meta(
                     Some(meta_gen),
                     GLOBAL_SCOPE,
@@ -2612,7 +2633,7 @@ impl NetEaseClient {
                     &lyrics,
                     now_epoch_ms(),
                 );
-                if emit_on_update && outcome == MetaWriteOutcome::Updated {
+                if emit_on_update && outcome.changed() {
                     self.cache.emit_update(CacheEntryKind::Lyrics, key.to_string());
                 }
                 Ok(CommandOutput::Lyrics(lyrics))
@@ -2623,13 +2644,13 @@ impl NetEaseClient {
         }
     }
 
-    fn fetch_lyrics_uncached(&self, raw_id: &str) -> Result<Lyrics, EngineError> {
+    fn fetch_lyrics_uncached(&self, raw_id: &str, generation: u64) -> Result<Lyrics, EngineError> {
         let mut params = HashMap::new();
         params.insert("id", json!(raw_id));
         params.insert("lv", json!(1));
         params.insert("tv", json!(-1));
 
-        let res = self.request("/api/song/lyric", &params, false)?;
+        let res = self.request_for_session("/api/song/lyric", &params, false, generation)?;
         let mut lrc = res
             .get("lrc")
             .and_then(|l| l.get("lyric"))
@@ -2649,7 +2670,7 @@ impl NetEaseClient {
             eapi_params.insert("yv", json!(0));
             eapi_params.insert("ytv", json!(0));
             eapi_params.insert("yrv", json!(0));
-            if let Ok(desktop_res) = self.request("/api/song/lyric/v1", &eapi_params, true) {
+            if let Ok(desktop_res) = self.request_for_session("/api/song/lyric/v1", &eapi_params, true, generation) {
                 if let Some(d_lrc) = desktop_res
                     .get("lrc")
                     .and_then(|l| l.get("lyric"))
@@ -2663,79 +2684,54 @@ impl NetEaseClient {
         Ok(parse_lyrics(&lrc))
     }
 
-    /// Revalidates a stale cache entry in the background, emitting `CacheUpdate` if changed.
-    pub fn revalidate_entry(&self, kind: CacheEntryKind, key: Option<&str>) -> Result<(), EngineError> {
+    /// Revalidates a stale entry for the session that scheduled the work.
+    pub(super) fn revalidate_entry(&self, kind: CacheEntryKind, key: Option<&str>, generation: u64) -> Result<(), EngineError> {
+        {
+            let _session = self.lock_session(generation)?;
+            if matches!(kind, CacheEntryKind::Library | CacheEntryKind::Me | CacheEntryKind::LikedSongs)
+                && !self.is_signed_in()
+            {
+                return Ok(());
+            }
+        }
         match kind {
             CacheEntryKind::Home => {
-                if let Some(scope) = self.cache_scope() {
-                    if self.cache.get_meta::<Home>(&scope, MetaKind::Home, "").is_some_and(|r| r.fresh) {
-                        return Ok(());
-                    }
+                if !self.read_account_cache::<Home>(generation, MetaKind::Home, "")?.is_some_and(|r| r.fresh) {
+                    self.fetch_and_cache_home(true, generation)?;
                 }
-                self.fetch_and_cache_home(true)?;
             }
             CacheEntryKind::Library => {
-                if !self.is_signed_in() {
-                    return Ok(());
+                if !self.read_account_cache::<Library>(generation, MetaKind::Library, "")?.is_some_and(|r| r.fresh) {
+                    self.fetch_and_cache_library(true, generation)?;
                 }
-                if let Some(scope) = self.cache_scope() {
-                    if self.cache.get_meta::<Library>(&scope, MetaKind::Library, "").is_some_and(|r| r.fresh) {
-                        return Ok(());
-                    }
-                }
-                self.fetch_and_cache_library(true)?;
             }
             CacheEntryKind::Me => {
-                if !self.is_signed_in() {
-                    return Ok(());
+                if !self.read_account_cache::<Me>(generation, MetaKind::Me, "")?.is_some_and(|r| r.fresh) {
+                    self.fetch_and_cache_me(true, generation)?;
                 }
-                if let Some(scope) = self.cache_scope() {
-                    if self.cache.get_meta::<Me>(&scope, MetaKind::Me, "").is_some_and(|r| r.fresh) {
-                        return Ok(());
-                    }
-                }
-                self.fetch_and_cache_me(true)?;
             }
-            CacheEntryKind::Playlist | CacheEntryKind::Album | CacheEntryKind::Artist => {
+            CacheEntryKind::Playlist | CacheEntryKind::Album | CacheEntryKind::Artist | CacheEntryKind::LikedSongs => {
                 let meta_kind = MetaKind::from_entry_kind(kind);
                 let normalized = Self::normalize_collection_key(meta_kind, key.unwrap_or_default())?;
-                if let Some(scope) = self.cache_scope() {
-                    if self.cache.get_meta::<Collection>(&scope, meta_kind, &normalized).is_some_and(|r| r.fresh) {
-                        return Ok(());
-                    }
+                if !self.read_account_cache::<Collection>(generation, meta_kind, &normalized)?.is_some_and(|r| r.fresh) {
+                    self.fetch_and_cache_collection(meta_kind, &normalized, true, generation)?;
                 }
-                self.fetch_and_cache_collection(meta_kind, &normalized, true)?;
-            }
-            CacheEntryKind::LikedSongs => {
-                if !self.is_signed_in() {
-                    return Ok(());
-                }
-                if let Some(scope) = self.cache_scope() {
-                    if self.cache.get_meta::<Collection>(&scope, MetaKind::LikedSongs, "").is_some_and(|r| r.fresh) {
-                        return Ok(());
-                    }
-                }
-                self.fetch_and_cache_collection(MetaKind::LikedSongs, "", true)?;
             }
             CacheEntryKind::Lyrics => {
                 let raw = key.unwrap_or_default();
                 let raw_id = valid_positive_id(raw.strip_prefix("netease:track:").unwrap_or(raw))?;
                 let normalized = format!("netease:track:{raw_id}");
-                if self.cache.get_meta::<Lyrics>(GLOBAL_SCOPE, MetaKind::Lyrics, &normalized).is_some_and(|r| r.fresh) {
-                    return Ok(());
+                if !self.cache.get_meta::<Lyrics>(GLOBAL_SCOPE, MetaKind::Lyrics, &normalized).is_some_and(|r| r.fresh) {
+                    self.fetch_and_cache_lyrics(&raw_id, &normalized, true, generation)?;
                 }
-                self.fetch_and_cache_lyrics(&raw_id, &normalized, true)?;
             }
         }
         Ok(())
     }
 
-    /// Background refresh of Liked Songs after `set_liked` mutates state.
-    pub fn refresh_liked_songs_if_changed(&self) {
-        if !self.is_signed_in() {
-            return;
-        }
-        let _ = self.fetch_and_cache_collection(MetaKind::LikedSongs, "", true);
+    /// Background refresh of Liked Songs after mutating the same session's library.
+    pub(super) fn refresh_liked_songs_if_changed(&self, generation: u64) {
+        let _ = self.fetch_and_cache_collection(MetaKind::LikedSongs, "", true, generation);
     }
 }
 
@@ -3188,13 +3184,14 @@ impl NetEaseClient {
         level: &str,
         encode_type: &str,
         is_eapi: bool,
+        selection: AudioSelection,
     ) -> Result<StreamLookup, EngineError> {
         let mut params = HashMap::new();
         params.insert("ids", json!(format!("[{id_num}]")));
         params.insert("level", json!(level));
         params.insert("encodeType", json!(encode_type));
 
-        let res = self.request("/api/song/enhance/player/url/v1", &params, is_eapi)?;
+        let res = self.request_for_session("/api/song/enhance/player/url/v1", &params, is_eapi, selection.generation)?;
         parse_player_url_response(&res, id_num)
     }
 
@@ -3223,12 +3220,12 @@ impl NetEaseClient {
         }
     }
 
-    fn fetch_stream_url_once(&self, id_num: u64) -> Result<Option<StreamResolution>, EngineError> {
-        let tiers = Self::quality_tiers(self.quality());
+    fn fetch_stream_url_once(&self, id_num: u64, selection: AudioSelection) -> Result<Option<StreamResolution>, EngineError> {
+        let tiers = Self::quality_tiers(selection.quality);
         let mut last_err: Option<EngineError> = None;
 
         for &(level, encode_type) in tiers {
-            match self.query_player_url(id_num, level, encode_type, true) {
+            match self.query_player_url(id_num, level, encode_type, true, selection) {
                 Ok(StreamLookup::Url(url)) => {
                     return Ok(Some(StreamResolution {
                         url,
@@ -3240,7 +3237,7 @@ impl NetEaseClient {
                 Err(err) if err.code == ErrorCode::SignedOut => return Err(err),
                 Err(err) if err.message.starts_with("460:") => {
                     // When EAPI hits risk control 460, try Web API endpoint for this tier (which also refreshes NMTID).
-                    match self.query_player_url(id_num, level, encode_type, false) {
+                    match self.query_player_url(id_num, level, encode_type, false, selection) {
                         Ok(StreamLookup::Url(url)) => {
                             return Ok(Some(StreamResolution {
                                 url,
@@ -3270,31 +3267,27 @@ impl NetEaseClient {
         Ok(None)
     }
 
-    /// Invalidates any cached audio stream URL for `id_or_uri`.
-    pub fn invalidate_stream_cache(&self, id_or_uri: &str) {
+    pub(super) fn audio_selection(&self) -> AudioSelection {
+        AudioSelection {
+            generation: self.auth_state().0,
+            quality: self.quality(),
+            clear_gen: self.cache.audio_clear_gen(),
+        }
+    }
+
+    /// Invalidates the failed URL at the quality and session used to resolve it.
+    pub(super) fn invalidate_stream_cache(&self, id_or_uri: &str, selection: AudioSelection) {
         let raw_id = id_or_uri.strip_prefix("netease:track:").unwrap_or(id_or_uri);
         if let Ok(id_num) = raw_id.parse::<u64>() {
-            self.stream_cache.lock().unwrap().remove(&id_num);
+            self.stream_cache.lock().unwrap().remove(&(selection.generation, id_num, selection.quality));
         }
     }
 
-    /// Returns whether a fresh stream URL for `id_or_uri` is already cached in memory.
-    pub fn has_fresh_stream_url(&self, id_or_uri: &str) -> bool {
+    /// Looks up a cached audio file at the requested quality.
+    pub(super) fn lookup_cached_audio(&self, id_or_uri: &str, quality: AudioQuality) -> Option<crate::music::cache::CachedAudioFile> {
         let raw_id = id_or_uri.strip_prefix("netease:track:").unwrap_or(id_or_uri);
-        let Ok(id_num) = raw_id.parse::<u64>() else {
-            return false;
-        };
-        let cache = self.stream_cache.lock().unwrap();
-        cache.get(&id_num).is_some_and(|(_, at)| at.elapsed() < STREAM_TTL)
-    }
-
-    /// Looks up a verified cached audio file on disk for `id_or_uri` at the current preferred quality.
-    pub fn lookup_cached_audio(&self, id_or_uri: &str) -> Option<crate::music::cache::CachedAudioFile> {
-        let raw_id = id_or_uri.strip_prefix("netease:track:").unwrap_or(id_or_uri);
-        if raw_id.parse::<u64>().is_err() {
-            return None;
-        }
-        self.cache.lookup_audio(raw_id, self.quality())
+        raw_id.parse::<u64>().ok()?;
+        self.cache.lookup_audio(raw_id, quality)
     }
 
     /// Returns whether `id_or_uri` already has a verified cached audio file on disk at the current quality.
@@ -3314,19 +3307,13 @@ impl NetEaseClient {
         }
     }
 
-    /// Opens a progressive HTTP audio stream, buffering only the initial header bytes
-    /// before returning so decoding and playback can start immediately.
-    pub fn open_audio_stream(&self, stream_url: &str, max_bytes: u64) -> Result<ProgressiveAudioStream, EngineError> {
-        self.open_audio_stream_with_cache(stream_url, max_bytes, None, None)
-    }
-
-    /// Opens a progressive HTTP audio stream and, when `cache_target` is provided and
-    /// disk caching is enabled, writes chunks to a `.part` file and promotes it atomically on clean EOF.
-    pub fn open_audio_stream_with_cache(
+    /// Opens a progressive HTTP audio stream and writes a cache part when caching is enabled.
+    pub(super) fn open_audio_stream_with_cache(
         &self,
         stream_url: &str,
         max_bytes: u64,
-        cache_target: Option<(&str, AudioQuality, &str)>,
+        cache_target: (&str, AudioSelection, &str),
+        is_cancelled: CancelLoad,
         on_download_done: Option<Box<dyn FnOnce(bool) + Send>>,
     ) -> Result<ProgressiveAudioStream, EngineError> {
         let resp = self
@@ -3336,6 +3323,9 @@ impl NetEaseClient {
             .header("Referer", format!("{SITE}/"))
             .call()
             .map_err(map_ureq_error)?;
+        if is_cancelled() {
+            return Err(EngineError::new(ErrorCode::Internal, "音频加载已取消"));
+        }
         let status = resp.status();
         if !status.is_success() {
             return Err(EngineError::new(
@@ -3374,25 +3364,20 @@ impl NetEaseClient {
 
         let cache = Arc::clone(&self.cache);
         let audio_limit = cache.audio_limit_bytes();
-        let clear_gen = cache.audio_clear_gen();
-        let disk_job = cache_target.and_then(|(track_uri, req_quality, actual_tier)| {
-            let track_id = track_uri.strip_prefix("netease:track:").unwrap_or(track_uri);
-            if track_id.parse::<u64>().is_err() || audio_limit == 0 {
+        let (track_uri, selection, actual_tier) = cache_target;
+        let track_id = track_uri.strip_prefix("netease:track:").unwrap_or(track_uri);
+        let clear_gen = selection.clear_gen;
+        let disk_job = (|| {
+            if track_id.parse::<u64>().is_err() || audio_limit == 0 || cache.audio_clear_gen() != clear_gen {
                 return None;
             }
             if total_len.is_some_and(|len| len > audio_limit) {
                 return None;
             }
-            let part = cache.begin_audio_part(track_id, req_quality, "play")?;
-            let writer = fs::File::create(part.path()).ok().map(BufWriter::new)?;
-            Some((
-                track_id.to_string(),
-                req_quality,
-                actual_tier.to_string(),
-                part,
-                writer,
-            ))
-        });
+            let part = cache.begin_audio_part(track_id, selection.quality, "play")?;
+            let writer = BufWriter::new(fs::File::create(part.path()).ok()?);
+            Some((track_id.to_string(), actual_tier.to_string(), writer, part))
+        })();
         let url_hint = hint.clone();
         let mime_for_commit = mime_type.clone().unwrap_or_default();
 
@@ -3405,11 +3390,25 @@ impl NetEaseClient {
                 let mut disk_job = disk_job;
                 let mut on_done = on_download_done;
 
+                let cancelled = || is_cancelled() || bg_buffer.is_cancelled();
+                let fits_cache = |received: u64| {
+                    cache.audio_clear_gen() == clear_gen
+                        && total_len.unwrap_or(0).max(received) <= cache.audio_limit_bytes()
+                };
                 let clean_eof = loop {
-                    if bg_buffer.is_cancelled() {
+                    if cancelled() {
+                        bg_buffer.cancel();
                         break false;
                     }
-                    match body_reader.read(&mut chunk) {
+                    if disk_job.is_some() && !fits_cache(read_total) {
+                        disk_job = None;
+                    }
+                    let read = body_reader.read(&mut chunk);
+                    if cancelled() {
+                        bg_buffer.cancel();
+                        break false;
+                    }
+                    match read {
                         Ok(0) => {
                             if read_total == 0 {
                                 bg_buffer.finish_error("音频响应为空".to_string());
@@ -3433,11 +3432,14 @@ impl NetEaseClient {
                             if sniffed_ext.is_none() {
                                 sniffed_ext = sniff_audio_ext(&chunk[..n]);
                             }
+                            if disk_job.is_some() && !fits_cache(read_total) {
+                                disk_job = None;
+                            }
                             bg_buffer.push_chunk(&chunk[..n]);
-                            if let Some((_, _, _, _, ref mut writer)) = disk_job {
-                                if read_total > audio_limit || writer.write_all(&chunk[..n]).is_err() {
-                                    disk_job = None;
-                                }
+                            if let Some((_, _, ref mut writer, _)) = disk_job
+                                && writer.write_all(&chunk[..n]).is_err()
+                            {
+                                disk_job = None;
                             }
                         }
                         Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
@@ -3448,20 +3450,21 @@ impl NetEaseClient {
                     }
                 };
 
-                if clean_eof {
-                    if let Some((track_id, req_quality, actual_tier, part, mut writer)) = disk_job {
-                        if writer.flush().is_ok() {
-                            drop(writer);
+                if clean_eof && !cancelled() && fits_cache(read_total) {
+                    if let Some((track_id, actual_tier, mut writer, part)) = disk_job {
+                        let complete = writer.flush().is_ok();
+                        drop(writer);
+                        if complete {
                             let part_path = part.path().to_path_buf();
                             let ext = sniffed_ext
                                 .map(ToString::to_string)
                                 .or(url_hint)
                                 .unwrap_or_else(|| "mp3".to_string());
-                            if let Err(err) = cache.commit_audio(
+                            if let Err(err) = cache.commit_audio_if(
                                 part,
                                 CommitAudioRequest {
                                     track_id,
-                                    requested_quality: req_quality,
+                                    requested_quality: selection.quality,
                                     actual_tier,
                                     ext,
                                     mime_type: mime_for_commit,
@@ -3469,6 +3472,7 @@ impl NetEaseClient {
                                     byte_len: read_total,
                                     clear_gen,
                                 },
+                                &cancelled,
                             ) {
                                 log::warn!("failed to commit audio cache entry: {err}");
                             }
@@ -3507,22 +3511,21 @@ impl NetEaseClient {
         if raw_id.parse::<u64>().is_err() {
             return;
         }
-        let requested_quality = self.quality();
+        let selection = self.audio_selection();
         let limit = self.cache.audio_limit_bytes();
-        if limit == 0 || self.cache.has_audio(raw_id, requested_quality) {
+        if limit == 0 || self.cache.has_audio(raw_id, selection.quality) {
             return;
         }
 
-        let resolved = match self.stream_url_with_tier(track_uri) {
+        let resolved = match self.stream_url_with_tier(track_uri, selection) {
             Ok(r) => r,
             Err(_) => return,
         };
         if cancel.load(Ordering::Acquire) {
             return;
         }
-        let limit = self.cache.audio_limit_bytes();
-        let clear_gen = self.cache.audio_clear_gen();
-        if limit == 0 || self.cache.has_audio(raw_id, requested_quality) {
+        let clear_gen = selection.clear_gen;
+        if self.cache.audio_limit_bytes() == 0 || self.cache.audio_clear_gen() != clear_gen || self.cache.has_audio(raw_id, selection.quality) {
             return;
         }
 
@@ -3535,7 +3538,7 @@ impl NetEaseClient {
         else {
             return;
         };
-        if !resp.status().is_success() {
+        if cancel.load(Ordering::Acquire) || self.cache.audio_clear_gen() != clear_gen || !resp.status().is_success() {
             return;
         }
 
@@ -3544,7 +3547,10 @@ impl NetEaseClient {
             .get(ureq::http::header::CONTENT_LENGTH)
             .and_then(|v| v.to_str().ok())
             .and_then(|s| s.trim().parse::<u64>().ok());
-        if total_len.is_some_and(|len| len > limit || len > MAX_AUDIO_CACHE_DOWNLOAD_BYTES) {
+        let fits_cache = |received| {
+            total_len.unwrap_or(0).max(received) <= self.cache.audio_limit_bytes().min(MAX_AUDIO_CACHE_DOWNLOAD_BYTES)
+        };
+        if !fits_cache(0) {
             return;
         }
 
@@ -3557,7 +3563,7 @@ impl NetEaseClient {
             .unwrap_or_default();
         let url_hint = audio_hint_from_url_or_mime(&resolved.url, (!mime_type.is_empty()).then_some(mime_type.as_str()));
 
-        let Some(part) = self.cache.begin_audio_part(raw_id, requested_quality, "pre") else {
+        let Some(part) = self.cache.begin_audio_part(raw_id, selection.quality, "pre") else {
             return;
         };
         let Ok(file) = fs::File::create(part.path()) else {
@@ -3569,11 +3575,16 @@ impl NetEaseClient {
         let mut read_total: u64 = 0;
         let mut sniffed_ext: Option<&'static str> = None;
 
+        let cancelled = || cancel.load(Ordering::Acquire) || self.cache.audio_clear_gen() != clear_gen;
         loop {
-            if cancel.load(Ordering::Acquire) || self.cache.audio_clear_gen() != clear_gen {
+            if cancelled() || !fits_cache(read_total) {
                 return;
             }
-            match body_reader.read(&mut chunk) {
+            let read = body_reader.read(&mut chunk);
+            if cancelled() {
+                return;
+            }
+            match read {
                 Ok(0) => {
                     if read_total == 0 || total_len.is_some_and(|exp| read_total != exp) {
                         return;
@@ -3582,7 +3593,7 @@ impl NetEaseClient {
                 }
                 Ok(n) => {
                     read_total += n as u64;
-                    if read_total > limit || read_total > MAX_AUDIO_CACHE_DOWNLOAD_BYTES {
+                    if !fits_cache(read_total) {
                         return;
                     }
                     if sniffed_ext.is_none() {
@@ -3597,7 +3608,7 @@ impl NetEaseClient {
             }
         }
 
-        if cancel.load(Ordering::Acquire) || writer.flush().is_err() {
+        if cancelled() || !fits_cache(read_total) || writer.flush().is_err() {
             return;
         }
         drop(writer);
@@ -3606,11 +3617,14 @@ impl NetEaseClient {
             .map(ToString::to_string)
             .or(url_hint)
             .unwrap_or_else(|| "mp3".to_string());
-        if let Err(err) = self.cache.commit_audio(
+        let Ok(_session) = self.lock_session(selection.generation) else {
+            return;
+        };
+        if let Err(err) = self.cache.commit_audio_if(
             part,
             CommitAudioRequest {
                 track_id: raw_id.to_string(),
-                requested_quality,
+                requested_quality: selection.quality,
                 actual_tier: resolved.tier,
                 ext,
                 mime_type,
@@ -3618,6 +3632,7 @@ impl NetEaseClient {
                 byte_len: read_total,
                 clear_gen,
             },
+            &|| cancel.load(Ordering::Acquire) || self.quality() != selection.quality,
         ) {
             log::warn!("failed to commit prefetched audio: {err}");
         }
@@ -3647,90 +3662,45 @@ impl NetEaseClient {
     }
 
     /// Fetches audio stream URL (MP3/FLAC) for a track, deduplicating concurrent lookups.
-    pub fn stream_url(&self, id_or_uri: &str) -> Result<String, EngineError> {
-        self.stream_url_with_tier(id_or_uri).map(|r| r.url)
+    #[cfg(test)]
+    fn stream_url(&self, id_or_uri: &str) -> Result<String, EngineError> {
+        self.stream_url_with_tier(id_or_uri, self.audio_selection()).map(|r| r.url)
     }
 
-    /// Fetches audio stream URL along with its resolved NetEase quality tier.
-    pub fn stream_url_with_tier(&self, id_or_uri: &str) -> Result<StreamResolution, EngineError> {
+    /// Resolves and deduplicates URLs within a single account session and quality.
+    pub(super) fn stream_url_with_tier(&self, id_or_uri: &str, selection: AudioSelection) -> Result<StreamResolution, EngineError> {
         let raw_id = id_or_uri.strip_prefix("netease:track:").unwrap_or(id_or_uri);
         let id_num = raw_id.parse::<u64>().map_err(|_| {
             EngineError::new(ErrorCode::NotFound, format!("无效的歌曲 ID: {raw_id}"))
         })?;
-
-        // 1. Check in-memory stream cache
-        {
-            let mut cache = self.stream_cache.lock().unwrap();
-            if let Some((res, at)) = cache.get(&id_num) {
-                if at.elapsed() < STREAM_TTL {
+        let key = (selection.generation, id_num, selection.quality);
+        let result = self.stream_inflight.run(key, || {
+            {
+                let _session = self.lock_session(selection.generation)?;
+                let mut cache = self.stream_cache.lock().unwrap();
+                cache.retain(|_, (_, at)| at.elapsed() < STREAM_TTL);
+                if let Some((res, _)) = cache.get(&key) {
                     return Ok(res.clone());
                 }
             }
-            cache.retain(|_, (_, at)| at.elapsed() < STREAM_TTL);
-        }
 
-        // 2. Join any in-flight lookup for the same track ID or become the leader
-        let entry: StreamInflightEntry = {
-            let mut inflight = self.stream_inflight.lock().unwrap();
-            if let Some(existing) = inflight.get(&id_num) {
-                let existing = Arc::clone(existing);
-                drop(inflight);
-                let mut res_guard = existing.0.lock().unwrap();
-                while res_guard.is_none() {
-                    res_guard = existing.1.wait(res_guard).unwrap();
-                }
-                return res_guard
-                    .as_ref()
-                    .expect("inflight result populated")
-                    .clone();
-            }
-            let new_entry = Arc::new((Mutex::new(None), Condvar::new()));
-            inflight.insert(id_num, Arc::clone(&new_entry));
-            new_entry
-        };
-
-        struct InflightGuard<'a> {
-            map: &'a Mutex<HashMap<u64, StreamInflightEntry>>,
-            id_num: u64,
-            entry: StreamInflightEntry,
-            completed: bool,
-        }
-        impl Drop for InflightGuard<'_> {
-            fn drop(&mut self) {
-                self.map.lock().unwrap().remove(&self.id_num);
-                if !self.completed {
-                    *self.entry.0.lock().unwrap() = Some(Err(EngineError::new(
-                        ErrorCode::Internal,
-                        "音频地址解析意外中断",
-                    )));
-                    self.entry.1.notify_all();
-                }
-            }
-        }
-        let mut guard = InflightGuard {
-            map: &self.stream_inflight,
-            id_num,
-            entry: Arc::clone(&entry),
-            completed: false,
-        };
-
-        let result = self.resolve_stream_url_uncached(id_num);
-        if let Ok(ref res) = result {
+            let result = self.resolve_stream_url_uncached(id_num, selection)?;
+            let _session = self.lock_session(selection.generation)?;
             let mut cache = self.stream_cache.lock().unwrap();
-            cache.insert(id_num, (res.clone(), Instant::now()));
-        }
-
-        *entry.0.lock().unwrap() = Some(result.clone());
-        entry.1.notify_all();
-        guard.completed = true;
-        result
+            if self.quality() == selection.quality {
+                cache.insert(key, (result.clone(), Instant::now()));
+            }
+            Ok(result)
+        })?;
+        let _session = self.lock_session(selection.generation)?;
+        Ok(result)
     }
 
-    fn resolve_stream_url_uncached(&self, id_num: u64) -> Result<StreamResolution, EngineError> {
+    fn resolve_stream_url_uncached(&self, id_num: u64, selection: AudioSelection) -> Result<StreamResolution, EngineError> {
         // Fetch with automatic 460 retry
         let mut final_res = None;
         for attempt in 0..2 {
-            match self.fetch_stream_url_once(id_num) {
+            match self.fetch_stream_url_once(id_num, selection) {
                 Ok(Some(res)) => {
                     final_res = Some(res);
                     break;
@@ -3763,9 +3733,12 @@ impl NetEaseClient {
     }
 
     /// Adds or removes a track from Liked Songs and updates local caches consistently.
-    pub fn set_liked(&self, id_or_uri: &str, like: bool) -> Result<(), EngineError> {
-        if !self.is_signed_in() {
-            return Err(EngineError::new(ErrorCode::SignedOut, "请先扫码登录网易云音乐"));
+    pub(super) fn set_liked(&self, id_or_uri: &str, like: bool, generation: u64) -> Result<(), EngineError> {
+        {
+            let _session = self.lock_session(generation)?;
+            if !self.is_signed_in() {
+                return Err(EngineError::new(ErrorCode::SignedOut, "请先扫码登录网易云音乐"));
+            }
         }
         let raw_id = valid_positive_id(id_or_uri.strip_prefix("netease:track:").unwrap_or(id_or_uri))?;
         let mut params = HashMap::new();
@@ -3774,54 +3747,57 @@ impl NetEaseClient {
         params.insert("like", json!(like.to_string()));
         params.insert("time", json!("3"));
 
-        self.request("/api/radio/like", &params, true)?;
+        self.request_for_session("/api/radio/like", &params, true, generation)?;
+        self.apply_liked_change(generation, &raw_id, like)
+    }
 
-        let uid = self.profile.lock().unwrap().as_ref().map(|p| p.id.clone());
-        let now_ms = now_epoch_ms();
-        let updated_ids: Option<Vec<String>> = {
-            let mut lock = self.liked_cache.lock().unwrap();
-            if let Some(ref mut cached) = *lock {
-                if like {
-                    if cached.id_set.insert(raw_id.clone()) {
-                        cached.ids.insert(0, raw_id.clone());
-                    }
-                } else if cached.id_set.remove(&raw_id) {
-                    cached.ids.retain(|id| id != &raw_id);
-                }
-                Some(cached.ids.clone())
-            } else {
-                None
-            }
+    fn apply_liked_change(&self, generation: u64, raw_id: &str, like: bool) -> Result<(), EngineError> {
+        let _session = self.lock_session(generation)?;
+        let mut revision = self.liked_revision.lock().unwrap();
+        *revision += 1;
+        let Some(uid) = self.cache.scope().filter(|scope| scope != SIGNED_OUT_SCOPE) else {
+            return Ok(());
         };
-
-        if let Some(uid) = uid {
-            if let Some(ids) = updated_ids {
-                let meta_gen = self.cache.meta_gen();
-                self.cache
-                    .put_meta(Some(meta_gen), &uid, MetaKind::LikedIds, "", &ids, now_ms);
-            } else {
-                self.cache.mark_stale(&uid, MetaKind::LikedIds, "");
-            }
-
-            if !like {
-                let target_uri = format!("netease:track:{raw_id}");
-                if let Some(mut col) = self
-                    .cache
-                    .get_meta::<Collection>(&uid, MetaKind::LikedSongs, "")
-                    .map(|r| r.value)
-                {
-                    let before = col.tracks.len();
-                    col.tracks.retain(|t| t.uri != target_uri);
-                    if col.tracks.len() != before {
-                        col.total = (col.total - (before - col.tracks.len()) as f64).max(col.tracks.len() as f64);
-                        self.cache
-                            .patch_meta_preserving_age(&uid, MetaKind::LikedSongs, "", &col, now_ms);
+        let now_ms = now_epoch_ms();
+        {
+            let mut lock = self.liked_cache.lock().unwrap();
+            if let Some(cached) = lock.as_mut().filter(|cached| cached.uid == uid) {
+                if like {
+                    if cached.id_set.insert(raw_id.to_string()) {
+                        cached.ids.insert(0, raw_id.to_string());
                     }
+                } else if cached.id_set.remove(raw_id) {
+                    cached.ids.retain(|id| id != raw_id);
                 }
             }
-            self.cache.mark_stale(&uid, MetaKind::LikedSongs, "");
+        }
+        if let Some(mut ids) = self.cache.get_meta::<Vec<String>>(&uid, MetaKind::LikedIds, "").map(|record| record.value) {
+            if like {
+                if !ids.iter().any(|id| id == raw_id) {
+                    ids.insert(0, raw_id.to_string());
+                }
+            } else {
+                ids.retain(|id| id != raw_id);
+            }
+            self.cache.patch_meta_preserving_age(&uid, MetaKind::LikedIds, "", &ids, now_ms);
         }
 
+        self.cache.mark_stale(&uid, MetaKind::LikedSongs, "");
+        if !like {
+            let target_uri = format!("netease:track:{raw_id}");
+            if let Some(mut col) = self
+                .cache
+                .get_meta::<Collection>(&uid, MetaKind::LikedSongs, "")
+                .map(|record| record.value)
+            {
+                let before = col.tracks.len();
+                col.tracks.retain(|t| t.uri != target_uri);
+                if col.tracks.len() != before {
+                    col.total = (col.total - (before - col.tracks.len()) as f64).max(col.tracks.len() as f64);
+                    self.cache.patch_meta_preserving_age(&uid, MetaKind::LikedSongs, "", &col, now_ms);
+                }
+            }
+        }
         Ok(())
     }
 }
@@ -3906,7 +3882,7 @@ mod tests {
 
             let mut headers = HeaderMap::new();
             headers.append(SET_COOKIE, HeaderValue::from_static(revoke));
-            let res = client.accept_response_cookies_into(&headers, &client.cookies, true);
+            let res = client.accept_response_cookies_into(&headers, &client.cookies, Some(client.auth_state().0));
             assert_eq!(res.unwrap_err().code, ErrorCode::SignedOut);
             assert!(!client.is_signed_in());
             assert!(!data.join(crate::music::paths::SESSION_FILE).exists());
@@ -3920,7 +3896,7 @@ mod tests {
             SET_COOKIE,
             HeaderValue::from_static("MUSIC_U=synthetic-renewed; Max-Age=3600; Expires=Thu, 01 Jan 1970 00:00:00 GMT; Path=/"),
         );
-        client.accept_response_cookies_into(&headers, &client.cookies, true).unwrap();
+        client.accept_response_cookies_into(&headers, &client.cookies, Some(client.auth_state().0)).unwrap();
         let restored = NetEaseClient::new(&data);
         assert_eq!(
             restored.cookies.lock().unwrap().get("MUSIC_U").map(String::as_str),
@@ -3932,6 +3908,281 @@ mod tests {
     }
 
     #[test]
+    fn me_revalidation_and_force_fetch_ignore_the_recent_profile_snapshot() {
+        let data = test_dir("me-revalidation");
+        let mut client = NetEaseClient::new(&data);
+        client.finish_qr_login(&json!({
+            "cookie": "MUSIC_U=fixture",
+            "profile": { "userId": "42", "nickname": "Cached" },
+        })).unwrap();
+        let generation = client.auth_state().0;
+        client.cache.put_meta(None, "42", MetaKind::Me, "", &Me {
+            id: "42".into(), name: "Cached".into(), ..Me::default()
+        }, now_epoch_ms());
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let recorded = Arc::clone(&calls);
+        client.agent = ureq::Agent::config_builder()
+            .middleware(move |request: ureq::http::Request<ureq::SendBody>, _: ureq::middleware::MiddlewareNext<'_>| {
+                assert_eq!(request.uri().path(), "/api/nuser/account/get");
+                assert_eq!(request.headers()["cookie"], "MUSIC_U=fixture");
+                let number = recorded.fetch_add(1, Ordering::Relaxed) + 1;
+                let profile = json!({ "code": 200, "profile": { "userId": "42", "nickname": format!("Server {number}") } });
+                Ok(ureq::http::Response::new(ureq::Body::builder().data(profile.to_string())))
+            })
+            .build().into();
+
+        assert_eq!(client.query_me(false, generation).unwrap().0.name, "Cached");
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
+        assert_eq!(client.query_me(true, generation).unwrap().0.name, "Server 1");
+        client.cache.mark_stale("42", MetaKind::Me, "");
+        let (stale, should_refresh) = client.query_me(false, generation).unwrap();
+        assert!(should_refresh);
+        assert_eq!(stale.name, "Server 1");
+        client.revalidate_entry(CacheEntryKind::Me, None, generation).unwrap();
+        assert_eq!(client.query_me(false, generation).unwrap().0.name, "Server 2");
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+        let _ = fs::remove_dir_all(data);
+    }
+
+    #[test]
+    fn displaced_session_cannot_apply_its_profile_or_cookies() {
+        let data = test_dir("displaced-session");
+        let mut client = NetEaseClient::new(&data);
+        client.finish_qr_login(&json!({
+            "cookie": "MUSIC_U=first",
+            "profile": { "userId": "42", "nickname": "First" },
+        })).unwrap();
+        let old_generation = client.auth_state().0;
+        let old_profile = client.profile().unwrap();
+        client.cache.put_meta(None, "42", MetaKind::Home, "", &Home::default(), now_epoch_ms());
+
+        client.clear_session();
+        client.finish_qr_login(&json!({
+            "cookie": "MUSIC_U=second",
+            "profile": { "userId": "99", "nickname": "Second" },
+        })).unwrap();
+
+        client.cache.put_meta(None, "99", MetaKind::Home, "", &Home::default(), now_epoch_ms());
+        client.cache.put_meta(None, "99", MetaKind::Library, "", &Library::default(), now_epoch_ms());
+        client.cache.put_meta(None, "99", MetaKind::Me, "", &Me::default(), now_epoch_ms());
+        client.agent = ureq::Agent::config_builder()
+            .middleware(|_: ureq::http::Request<ureq::SendBody>, _: ureq::middleware::MiddlewareNext<'_>| {
+                panic!("old session must not send an HTTP request");
+            })
+            .build().into();
+
+        assert_eq!(client.query_home(false, old_generation).unwrap_err().code, ErrorCode::SignedOut);
+        assert_eq!(client.query_library(false, old_generation).unwrap_err().code, ErrorCode::SignedOut);
+        assert_eq!(client.query_me(false, old_generation).unwrap_err().code, ErrorCode::SignedOut);
+        assert_eq!(client.fetch_playlist_uncached("netease:playlist:21", old_generation).unwrap_err().code, ErrorCode::SignedOut);
+        assert_eq!(client.fetch_album_uncached("netease:album:21", old_generation).unwrap_err().code, ErrorCode::SignedOut);
+        assert_eq!(client.fetch_artist_uncached("netease:artist:21", old_generation).unwrap_err().code, ErrorCode::SignedOut);
+        client.refresh_liked_songs_if_changed(old_generation);
+
+        let mut headers = HeaderMap::new();
+        headers.append(SET_COOKIE, HeaderValue::from_static("MUSIC_U=old; Path=/"));
+        assert!(client.accept_response_cookies_into(&headers, &client.cookies, Some(old_generation)).is_err());
+        assert!(client.commit_profile(old_generation, Some(old_profile)).is_err());
+        assert!(client.commit_profile(old_generation, None).is_err());
+        assert_eq!(client.cache_scope().as_deref(), Some("99"));
+        assert!(client.cache.get_meta::<Home>("42", MetaKind::Home, "").is_none());
+
+        let stored: StoredSession = serde_json::from_slice(&fs::read(&client.session_file).unwrap()).unwrap();
+        assert_eq!(stored.cookies.get("MUSIC_U").map(String::as_str), Some("second"));
+        assert_eq!(stored.profile.unwrap().id, "99");
+        let _ = fs::remove_dir_all(data);
+    }
+
+    #[test]
+    fn liked_change_invalidates_older_refreshes_and_preserves_age() {
+        let client = NetEaseClient::new_with_cache(Path::new(""), CacheStore::open_in_memory());
+        // Keep the fixture in memory, including its synthetic credentials.
+        let mut generation = client.auth_generation.lock().unwrap();
+        client.replace_session_locked(
+            &mut generation,
+            HashMap::from([("MUSIC_U".into(), "fixture".into())]),
+            Some(NetEaseProfile { id: "42".into(), name: "Fixture".into(), avatar_url: String::new() }),
+        );
+        let session = *generation;
+        drop(generation);
+
+        let mut collection = Collection::default();
+        collection.tracks.push(Track { uri: "netease:track:777".into(), ..Track::default() });
+        collection.total = 1.0;
+        let fetched_at = now_epoch_ms() - 6 * 60_000;
+        client.cache.put_meta(None, "42", MetaKind::LikedSongs, "", &collection, fetched_at);
+        client.cache.put_meta(None, "42", MetaKind::LikedIds, "", &vec!["777"], fetched_at);
+        assert_eq!(client.cached_track_liked("777"), (true, true));
+
+        let previous_revision = *client.liked_revision.lock().unwrap();
+        client.apply_liked_change(session, "777", false).unwrap();
+        assert!(client.lock_likes(previous_revision).is_err());
+        let ids = client.cache.get_meta::<Vec<String>>("42", MetaKind::LikedIds, "").unwrap();
+        assert!(ids.value.is_empty());
+        assert_eq!(ids.fetched_at, fetched_at);
+        let patched = client.cache.get_meta::<Collection>("42", MetaKind::LikedSongs, "").unwrap();
+        assert!(patched.value.tracks.is_empty());
+        assert!(!patched.fresh);
+    }
+
+    #[test]
+    fn stream_resolution_does_not_join_an_old_quality() {
+        use std::sync::mpsc;
+
+        let client = NetEaseClient::new_with_cache(Path::new(""), CacheStore::open_in_memory());
+        let old = client.audio_selection();
+        let (started, waiting) = mpsc::channel();
+        let (release, blocked) = mpsc::channel();
+        let (answer, received) = mpsc::channel();
+        std::thread::scope(|scope| {
+            let client = &client;
+            scope.spawn(move || {
+                client.stream_inflight.run((old.generation, 42, old.quality), || {
+                    started.send(()).unwrap();
+                    blocked.recv().unwrap();
+                    Ok(StreamResolution { url: "old".into(), tier: old.quality.as_str().into() })
+                }).unwrap();
+            });
+            waiting.recv_timeout(Duration::from_secs(2)).unwrap();
+            client.set_quality(AudioQuality::Lossless);
+            let next = client.audio_selection();
+            client.stream_cache.lock().unwrap().insert(
+                (next.generation, 42, next.quality),
+                (StreamResolution { url: "new".into(), tier: "lossless".into() }, Instant::now()),
+            );
+            scope.spawn(move || {
+                answer.send(client.stream_url_with_tier("42", next)).unwrap();
+            });
+            let result = received.recv_timeout(Duration::from_secs(2));
+            release.send(()).unwrap();
+            assert_eq!(result.unwrap().unwrap().tier, "lossless");
+        });
+    }
+
+    const TEST_AUDIO_BYTES: u64 = (STREAM_CHUNK_BYTES * 3) as u64;
+
+    struct StagedAudioBody {
+        advance: Arc<Mutex<std::sync::mpsc::Receiver<()>>>,
+        ready: std::sync::mpsc::Sender<()>,
+        sent: usize,
+    }
+
+    impl Read for StagedAudioBody {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if buf.is_empty() || self.sent as u64 == TEST_AUDIO_BYTES {
+                return Ok(0);
+            }
+            let offset = self.sent % STREAM_CHUNK_BYTES;
+            if offset == 0 && self.sent > 0 {
+                let _ = self.ready.send(());
+                self.advance.lock().unwrap().recv_timeout(Duration::from_secs(5))
+                    .map_err(|_| io::Error::other("test did not release the next audio chunk"))?;
+            }
+            let count = buf.len().min(STREAM_CHUNK_BYTES - offset);
+            buf[..count].fill(1);
+            self.sent += count;
+            Ok(count)
+        }
+    }
+
+    fn staged_audio(known_length: bool) -> (ureq::Agent, std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>) {
+        let (advance, next_chunk) = std::sync::mpsc::channel();
+        let chunks = Arc::new(Mutex::new(next_chunk));
+        let (ready, waiting) = std::sync::mpsc::channel();
+        let agent = ureq::Agent::config_builder()
+            .middleware(move |_: ureq::http::Request<ureq::SendBody>, _: ureq::middleware::MiddlewareNext<'_>| {
+                let mut response = ureq::http::Response::builder();
+                if known_length {
+                    response = response.header(ureq::http::header::CONTENT_LENGTH, TEST_AUDIO_BYTES);
+                }
+                let body = StagedAudioBody { advance: Arc::clone(&chunks), ready: ready.clone(), sent: 0 };
+                Ok(response.body(ureq::Body::builder().reader(body)).unwrap())
+            })
+            .build().into();
+        (agent, advance, waiting)
+    }
+
+    #[test]
+    fn progressive_audio_parts_follow_the_live_quota_without_interrupting_playback() {
+        use std::sync::mpsc;
+
+        let total = TEST_AUDIO_BYTES;
+        for (name, first_limit, next_limit, known_length) in [
+            ("disabled", total, 0, true),
+            ("lowered", total, (STREAM_CHUNK_BYTES * 2) as u64, true),
+            ("raised", (STREAM_CHUNK_BYTES * 2) as u64, total, false),
+        ] {
+            let root = test_dir(name);
+            let mut client = NetEaseClient::new(&root);
+            client.cache.set_audio_limit_bytes(first_limit).unwrap();
+            let (agent, advance, _) = staged_audio(known_length);
+            client.download_agent = agent;
+
+            let selection = client.audio_selection();
+            let (done, complete) = mpsc::channel();
+            let mut stream = client.open_audio_stream_with_cache(
+                "https://example.invalid/fixture.mp3",
+                total,
+                ("42", selection, "exhigh"),
+                Arc::new(|| false),
+                Some(Box::new(move |clean| { let _ = done.send(clean); })),
+            ).unwrap();
+
+            let audio_dir = root.join("cache/audio");
+            assert!(fs::read_dir(&audio_dir).unwrap().next().is_some());
+            client.cache.set_audio_limit_bytes(next_limit).unwrap();
+            advance.send(()).unwrap();
+            let mut received = vec![0; STREAM_CHUNK_BYTES * 2];
+            stream.reader.read_exact(&mut received).unwrap();
+            assert!(received.iter().all(|byte| *byte == 1));
+            assert_eq!(fs::read_dir(&audio_dir).unwrap().next().is_some(), next_limit >= total);
+
+            advance.send(()).unwrap();
+            assert_eq!(stream.reader.read_to_end(&mut received).unwrap(), STREAM_CHUNK_BYTES);
+            assert!(complete.recv_timeout(Duration::from_secs(2)).unwrap());
+            assert_eq!(client.cache.has_audio("42", selection.quality), next_limit >= total);
+            drop(client);
+            let _ = fs::remove_dir_all(root);
+        }
+    }
+
+    #[test]
+    fn prefetch_releases_its_part_when_the_live_quota_drops() {
+        let root = test_dir("prefetch-quota");
+        let mut client = NetEaseClient::new(&root);
+        client.finish_qr_login(&json!({
+            "cookie": "MUSIC_U=fixture",
+            "profile": { "userId": "42", "nickname": "Fixture" },
+        })).unwrap();
+        let (agent, advance, waiting) = staged_audio(true);
+        client.download_agent = agent;
+        let selection = client.audio_selection();
+        client.stream_cache.lock().unwrap().insert(
+            (selection.generation, 42, selection.quality),
+            (StreamResolution { url: "https://example.invalid/fixture.mp3".into(), tier: "exhigh".into() }, Instant::now()),
+        );
+
+        let (done, finished) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let client = &client;
+            scope.spawn(move || {
+                client.prefetch_track_audio("42", &AtomicBool::new(false));
+                let _ = done.send(());
+            });
+            waiting.recv_timeout(Duration::from_secs(2)).unwrap();
+            let audio_dir = root.join("cache/audio");
+            assert!(fs::read_dir(&audio_dir).unwrap().next().is_some());
+            client.cache.set_audio_limit_bytes((STREAM_CHUNK_BYTES * 2) as u64).unwrap();
+            advance.send(()).unwrap();
+            finished.recv_timeout(Duration::from_secs(2)).unwrap();
+            assert!(fs::read_dir(&audio_dir).unwrap().next().is_none());
+        });
+        drop(client);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn stream_cache_hits_and_clears_with_session() {
         let data = test_dir("stream-cache");
         let client = NetEaseClient::new(&data);
@@ -3939,7 +4190,7 @@ mod tests {
         // Prepopulate stream cache
         let fake_url = "https://m701.music.126.net/fixture.mp3".to_string();
         client.stream_cache.lock().unwrap().insert(
-            123456,
+            (client.auth_state().0, 123456, client.quality()),
             (
                 StreamResolution {
                     url: fake_url.clone(),
@@ -3953,12 +4204,12 @@ mod tests {
         assert_eq!(client.stream_url("netease:track:123456").unwrap(), fake_url);
 
         // Invalidating single track removes only that entry
-        client.invalidate_stream_cache("netease:track:123456");
+        client.invalidate_stream_cache("netease:track:123456", client.audio_selection());
         assert!(client.stream_cache.lock().unwrap().is_empty());
 
         // Clearing session clears the stream cache
         client.stream_cache.lock().unwrap().insert(
-            123456,
+            (client.auth_state().0, 123456, client.quality()),
             (
                 StreamResolution {
                     url: fake_url,
@@ -3993,7 +4244,7 @@ mod tests {
         assert!(!client.set_quality(AudioQuality::Exhigh));
 
         client.stream_cache.lock().unwrap().insert(
-            42,
+            (client.auth_state().0, 42, client.quality()),
             (
                 StreamResolution {
                     url: "https://m701.music.126.net/a.mp3".into(),
@@ -4231,7 +4482,10 @@ mod tests {
     fn track_and_liked_caches_resolve_without_network() {
         let data = test_dir("track-cache");
         let client = NetEaseClient::new(&data);
-        client.save_cookie_str("MUSIC_U=fixture");
+        client.finish_qr_login(&json!({
+            "cookie": "MUSIC_U=fixture",
+            "profile": { "userId": "42", "nickname": "Fixture" },
+        })).unwrap();
 
         let track = Track {
             uri: "netease:track:777".to_string(),

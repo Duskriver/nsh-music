@@ -273,6 +273,19 @@ function clearTrackPending(): void {
   if (kept.length !== pending().length) pending.set(kept);
 }
 
+function forgetSessionTracks(): void {
+  clearTrackPending();
+  lastBackendTrackUri = "";
+  lastPick.set(null);
+  shownTracks.clear();
+  shownVersion.update((v) => v + 1);
+}
+
+backend.onAuth(forgetSessionTracks);
+effect(() => {
+  if (backend.signedIn() === false) untracked(forgetSessionTracks);
+});
+
 /** Sends a control, showing `change` until the backend answers; a failure
  * drops `change` (where no later control replaced it) and says so. */
 function send(change: Partial<PlayerState>, action: () => Promise<void>, failure: MessageId = "playFailed"): void {

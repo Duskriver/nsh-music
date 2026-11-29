@@ -14,7 +14,7 @@ use std::{
 use log::warn;
 use rodio::{Decoder, DeviceSinkBuilder, MixerDeviceSink, Player as RodioPlayer, Source, source::SeekError};
 
-use super::client::{NetEaseClient, ProgressiveStreamReader, StreamCancelHandle, StreamResolution};
+use super::client::{AudioSelection, CancelLoad, NetEaseClient, ProgressiveStreamReader, StreamCancelHandle, StreamResolution};
 use crate::music::cache::CachedAudioFile;
 use crate::music::model::{AudioQuality, EngineError, ErrorCode, PlayMode, Player, Track};
 
@@ -366,14 +366,16 @@ fn open_cached_audio(cached: &CachedAudioFile) -> Result<PreparedAudio, EngineEr
 fn open_and_decode(
     client: &NetEaseClient,
     track_uri: &str,
-    quality: AudioQuality,
+    selection: AudioSelection,
     resolved: &StreamResolution,
+    is_cancelled: CancelLoad,
     on_download_done: Option<Box<dyn FnOnce(bool) + Send>>,
 ) -> Result<PreparedAudio, EngineError> {
     let stream = client.open_audio_stream_with_cache(
         &resolved.url,
         MAX_AUDIO_BYTES,
-        Some((track_uri, quality, &resolved.tier)),
+        (track_uri, selection, &resolved.tier),
+        is_cancelled,
         on_download_done,
     )?;
     let cancel = stream.cancel.clone();
@@ -410,15 +412,16 @@ pub fn prepare_track_audio(
     client: &NetEaseClient,
     track_uri: &str,
     need_audio: bool,
-    is_cancelled: &dyn Fn() -> bool,
+    is_cancelled: CancelLoad,
     on_download_done: Option<Arc<dyn Fn(bool) + Send + Sync>>,
 ) -> Result<PreparedAudio, EngineError> {
     if is_cancelled() {
         return Err(EngineError::new(ErrorCode::Internal, "音频加载已取消"));
     }
 
-    // 1. Offline disk cache hit at current quality skips both stream URL resolution and HTTP download.
-    if let Some(cached) = client.lookup_cached_audio(track_uri) {
+    let selection = client.audio_selection();
+    // A disk cache hit skips URL resolution and HTTP download.
+    if let Some(cached) = client.lookup_cached_audio(track_uri, selection.quality) {
         if !need_audio {
             return Ok(PreparedAudio {
                 source: None,
@@ -441,8 +444,7 @@ pub fn prepare_track_audio(
         return Err(EngineError::new(ErrorCode::Internal, "音频加载已取消"));
     }
 
-    let requested_quality = client.quality();
-    let resolved = client.stream_url_with_tier(track_uri)?;
+    let resolved = client.stream_url_with_tier(track_uri, selection)?;
     if !need_audio {
         return Ok(PreparedAudio {
             source: None,
@@ -463,19 +465,19 @@ pub fn prepare_track_audio(
         })
     };
 
-    match open_and_decode(client, track_uri, requested_quality, &resolved, make_cb()) {
+    match open_and_decode(client, track_uri, selection, &resolved, Arc::clone(&is_cancelled), make_cb()) {
         Ok(prepared) => Ok(prepared),
         Err(first_err) => {
             // If a cached CDN URL expired or failed, invalidate and resolve a fresh stream URL once.
-            client.invalidate_stream_cache(track_uri);
+            client.invalidate_stream_cache(track_uri, selection);
             if is_cancelled() {
                 return Err(first_err);
             }
-            let fresh = client.stream_url_with_tier(track_uri)?;
+            let fresh = client.stream_url_with_tier(track_uri, selection)?;
             if fresh.url == resolved.url || is_cancelled() {
                 return Err(first_err);
             }
-            open_and_decode(client, track_uri, requested_quality, &fresh, make_cb())
+            open_and_decode(client, track_uri, selection, &fresh, is_cancelled, make_cb())
         }
     }
 }
@@ -616,6 +618,22 @@ impl PlayerManager {
         self.loading = false;
         self.pending_seek_ms = None;
         self.load_seq.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    /// Forgets account-owned playback state while keeping the user's player settings.
+    pub fn clear_session_state(&mut self) {
+        self.cancel_pending_load();
+        self.queue.clear();
+        self.queue_index = 0;
+        self.next_shuffle_index = None;
+        self.shuffle_history.clear();
+        self.current_track = None;
+        self.context_uri.clear();
+        self.context_href.clear();
+        self.playing = false;
+        self.liked = false;
+        self.position_ms = 0.0;
+        self.play_started_at = None;
     }
 
     /// Prepares state for an asynchronous metadata + audio load (cold cache path).
@@ -919,7 +937,7 @@ impl PlayerManager {
             return Ok(());
         };
         let need_audio = self.has_audio_sink();
-        match prepare_track_audio(&self.client, &track.uri, need_audio, &|| false, None) {
+        match prepare_track_audio(&self.client, &track.uri, need_audio, Arc::new(|| false), None) {
             Ok(prepared) => {
                 self.finish_track_load(load_id, prepared);
                 Ok(())
@@ -945,7 +963,7 @@ impl PlayerManager {
         let need_audio = self.has_audio_sink();
         let mut active_id = load_id;
         loop {
-            match prepare_track_audio(&self.client, &track.uri, need_audio, &|| false, None) {
+            match prepare_track_audio(&self.client, &track.uri, need_audio, Arc::new(|| false), None) {
                 Ok(prepared) => {
                     self.finish_track_load(active_id, prepared);
                     return Ok(());
@@ -1189,9 +1207,9 @@ impl PlayerManager {
     }
 
     /// Marks the current track as liked / unliked.
-    pub fn set_liked(&mut self, on: bool) -> Result<(), EngineError> {
+    pub fn set_liked(&mut self, on: bool, generation: u64) -> Result<(), EngineError> {
         if let Some(ref t) = self.current_track {
-            self.client.set_liked(&t.uri, on)?;
+            self.client.set_liked(&t.uri, on, generation)?;
         }
         self.liked = on;
         Ok(())
@@ -1607,7 +1625,7 @@ mod tests {
             .unwrap();
 
         // Offline unauthenticated client must resolve and decode track 101 solely from disk.
-        let prepared = prepare_track_audio(&client, "netease:track:101", true, &|| false, None).unwrap();
+        let prepared = prepare_track_audio(&client, "netease:track:101", true, Arc::new(|| false), None).unwrap();
         assert!(prepared.download_finished);
         assert!(prepared.cancel.is_none());
         let mut src = prepared.source.unwrap();
@@ -1616,9 +1634,9 @@ mod tests {
 
         // Different requested quality does not match the cached Exhigh entry.
         assert!(client.set_quality(AudioQuality::Lossless));
-        assert!(client.lookup_cached_audio("netease:track:101").is_none());
+        assert!(client.lookup_cached_audio("netease:track:101", client.quality()).is_none());
         assert!(client.set_quality(active_quality));
-        assert!(client.lookup_cached_audio("netease:track:101").is_some());
+        assert!(client.lookup_cached_audio("netease:track:101", client.quality()).is_some());
 
         // Prefetch skips already-cached track 101 and honors RepeatOne.
         let mut manager = PlayerManager::new(Arc::clone(&client));

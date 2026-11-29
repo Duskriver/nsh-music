@@ -200,7 +200,6 @@ export function coverColorQuery(image: () => string): Accessor<string> {
  * scrubbing stays instant while updates invalidate cleanly. */
 const lyricsMemo = new Map<string, Lyrics>();
 const LYRICS_KEPT = 30;
-let forceLyricsUri: string | null = null;
 
 function rememberLyrics(uri: string, lyrics: Lyrics): void {
   lyricsMemo.delete(uri);
@@ -250,6 +249,7 @@ async function loadLyrics(uri: string, force: boolean): Promise<Lyrics> {
  * while loading the next, peeks SQLite synchronously on hit, and refreshes on
  * `CacheUpdate` or manual `refetch()`. */
 export function lyricsQuery(trackUri: () => string): Resource<{ uri: string; lyrics: Lyrics }> {
+  let forceLyricsUri: string | null = null;
   const res = resource(
     () => {
       const uri = trackUri();
@@ -262,6 +262,7 @@ export function lyricsQuery(trackUri: () => string): Resource<{ uri: string; lyr
       return { uri: s.uri, lyrics: await loadLyrics(s.uri, force) };
     },
   );
+  const refetch = res.refetch;
   return Object.assign(res, {
     refetch: () => {
       const uri = trackUri();
@@ -269,7 +270,7 @@ export function lyricsQuery(trackUri: () => string): Resource<{ uri: string; lyr
         forceLyricsUri = uri;
         lyricsMemo.delete(uri);
       }
-      res.refetch();
+      refetch();
     },
   });
 }

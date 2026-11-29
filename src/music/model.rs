@@ -314,7 +314,7 @@ impl PlayMode {
 }
 
 /// Preferred audio streaming quality.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, PropEnum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize, PropEnum)]
 #[serde(rename_all = "camelCase")]
 pub enum AudioQuality {
     /// Standard 128 kbps MP3.
