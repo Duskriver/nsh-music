@@ -1,9 +1,25 @@
-// The app's queries: each a cache-first load keyed by the account, loading
-// again with each new epoch (ready, signed in or out, a new token).
+// The app's queries: backed synchronously by Rust SQLite (or `DemoBackend`'s
+// in-memory store), with stale-while-revalidate refreshes pushed over
+// `CacheUpdate` and new epochs reloading cleanly on auth transitions.
 
 import { type Accessor, resource, type Resource, signal } from "nsh";
-import { type CachedQuery, cachedQuery } from "./cache";
-import { type Collection, type Home, type Item, kindOf, type Library, type Lyrics, type Me } from "../backend/types";
+import {
+  cacheRevision,
+  type CachedQuery,
+  nativeQuery,
+  onCacheEntryUpdated,
+  onMetadataCleared,
+} from "./cache";
+import {
+  type CacheEntryKind,
+  type Collection,
+  type Home,
+  type Item,
+  kindOf,
+  type Library,
+  type Lyrics,
+  type Me,
+} from "../backend/types";
 import { backend } from "../state/engine";
 import { cacheAccount, dataEpoch } from "../state/session";
 
@@ -52,9 +68,14 @@ function withDailyCoverHome(home: Home | undefined): Home | undefined {
   return changed ? { ...home, sections } : home;
 }
 
-/** Triggers a refetch of Liked Songs queries after liking or unliking a track. */
+/** Triggers a refresh of Liked Songs queries after liking or unliking a track. */
 export function invalidateLikedSongs(): void {
   likedEpoch.update((n) => n + 1);
+}
+
+/** Clears ephemeral query state (e.g. daily playlist cover override) on sign-out. */
+export function resetSessionQueryState(): void {
+  dailyCover.set(null);
 }
 
 function scoped(key: () => string | null, extraEpoch?: (key: string) => number) {
@@ -62,23 +83,41 @@ function scoped(key: () => string | null, extraEpoch?: (key: string) => number) 
     const account = cacheAccount();
     const k = key();
     if (account === null || k === null) return null;
-    return { account, key: k, epoch: dataEpoch() + (extraEpoch ? extraEpoch(k) : 0) };
+    return { key: k, epoch: dataEpoch() + (extraEpoch ? extraEpoch(k) : 0) };
   };
+}
+
+function collectionTarget(uri: string): { kind: CacheEntryKind; key: string } {
+  switch (kindOf(uri)) {
+    case "album":
+      return { kind: "album", key: uri };
+    case "artist":
+      return { kind: "artist", key: uri };
+    case "collection":
+      return { kind: "likedSongs", key: "" };
+    default:
+      return { kind: "playlist", key: uri };
+  }
 }
 
 /** The home page. */
 export function homeQuery(): CachedQuery<Home> {
-  const query = cachedQuery(scoped(() => "home"), async () => {
-    const account = cacheAccount();
-    const home = await backend.home();
-    for (const section of home.sections) {
-      const daily = section.items.find((item) => item.uri === DAILY_URI);
-      if (daily?.image) {
-        syncDailyCover(account, daily.image);
-        break;
+  const query = nativeQuery<Home>({
+    source: scoped(() => "home"),
+    peek: () => backend.peekHome(),
+    target: () => ({ kind: "home", key: "" }),
+    fetcher: async (_key, force) => {
+      const account = cacheAccount();
+      const home = await backend.home(force);
+      for (const section of home.sections) {
+        const daily = section.items.find((item) => item.uri === DAILY_URI);
+        if (daily?.image) {
+          syncDailyCover(account, daily.image);
+          break;
+        }
       }
-    }
-    return home;
+      return home;
+    },
   });
   return {
     ...query,
@@ -88,39 +127,43 @@ export function homeQuery(): CachedQuery<Home> {
 
 /** A playlist, album, artist or Liked Songs by URI. */
 export function collectionQuery(uri: () => string | null): CachedQuery<Collection> {
-  return cachedQuery(
-    scoped(uri, (k) => (kindOf(k) === "collection" ? likedEpoch() : 0)),
-    async (key) => {
+  return nativeQuery<Collection>({
+    source: scoped(uri, (k) => (kindOf(k) === "collection" ? likedEpoch() : 0)),
+    peek: (key) => backend.peekCollection(key),
+    target: collectionTarget,
+    fetcher: async (key, force) => {
       const account = cacheAccount();
       switch (kindOf(key)) {
         case "album":
-          return backend.album(key);
+          return backend.album(key, force);
         case "artist":
-          return backend.artist(key);
+          return backend.artist(key, force);
         case "collection":
-          return backend.likedSongs();
+          return backend.likedSongs(force);
         default: {
-          const collection = await backend.playlist(key);
+          const collection = await backend.playlist(key, force);
           if (key === DAILY_URI) syncDailyCover(account, collection.header.image);
           return collection;
         }
       }
     },
-  );
+  });
 }
 
 /** The signed-in user's library (nothing while signed out). */
 export function libraryQuery(): CachedQuery<Library> {
-  const query = cachedQuery(
-    scoped(() => (backend.signedIn() === true ? "library" : null)),
-    async () => {
+  const query = nativeQuery<Library>({
+    source: scoped(() => (backend.signedIn() === true ? "library" : null)),
+    peek: () => backend.peekLibrary(),
+    target: () => ({ kind: "library", key: "" }),
+    fetcher: async (_key, force) => {
       const account = cacheAccount();
-      const lib = await backend.library();
+      const lib = await backend.library(force);
       const daily = lib.items.find((item) => item.uri === DAILY_URI);
       syncDailyCover(account, daily?.image);
       return lib;
     },
-  );
+  });
   return {
     ...query,
     data: () => withDailyCoverLibrary(query.data()),
@@ -129,15 +172,16 @@ export function libraryQuery(): CachedQuery<Library> {
 
 /** The signed-in user (nothing while signed out). */
 export function meQuery(): CachedQuery<Me> {
-  return cachedQuery(
-    scoped(() => (backend.signedIn() === true ? "me" : null)),
-    () => backend.me(),
-  );
+  return nativeQuery<Me>({
+    source: scoped(() => (backend.signedIn() === true ? "me" : null)),
+    peek: () => backend.peekMe(),
+    target: () => ({ kind: "me", key: "" }),
+    fetcher: (_key, force) => backend.me(force),
+  });
 }
 
 /** A cover's colours (`#rrggbb`), most telling first, or [] while they
- * are not known or the cover has none. Not cached: the visuals fall back on
- * the theme. */
+ * are not known or the cover has none. */
 export function coverColorsQuery(image: () => string): Accessor<string[]> {
   const colors = resource(
     () => image() || null,
@@ -152,35 +196,80 @@ export function coverColorQuery(image: () => string): Accessor<string> {
   return () => colors()[0] ?? "";
 }
 
-/** Lyrics kept in memory, by track URI, most recent last: going back to a
- * song shows its lyrics at once. Not in the stored cache (its room is the
- * pages'), and not per account (lyrics are the same for everyone). */
+/** Short-lived in-memory LRU over SQLite's 30-day lyrics table so rapid track
+ * scrubbing stays instant while updates invalidate cleanly. */
 const lyricsMemo = new Map<string, Lyrics>();
 const LYRICS_KEPT = 30;
+let forceLyricsUri: string | null = null;
 
-async function loadLyrics(uri: string): Promise<Lyrics> {
-  const known = lyricsMemo.get(uri);
-  if (known) {
-    lyricsMemo.delete(uri);
-    lyricsMemo.set(uri, known);
-    return known;
-  }
-  const lyrics = await backend.lyrics(uri);
+function rememberLyrics(uri: string, lyrics: Lyrics): void {
+  lyricsMemo.delete(uri);
   lyricsMemo.set(uri, lyrics);
-  while (lyricsMemo.size > LYRICS_KEPT) lyricsMemo.delete(lyricsMemo.keys().next().value as string);
+  while (lyricsMemo.size > LYRICS_KEPT) {
+    lyricsMemo.delete(lyricsMemo.keys().next().value as string);
+  }
+}
+
+onCacheEntryUpdated((update) => {
+  if (update.kind === "lyrics" && update.key) {
+    lyricsMemo.delete(update.key);
+  }
+});
+
+onMetadataCleared(() => {
+  lyricsMemo.clear();
+  dailyCover.set(null);
+});
+
+async function loadLyrics(uri: string, force: boolean): Promise<Lyrics> {
+  if (!force) {
+    const known = lyricsMemo.get(uri);
+    if (known) {
+      rememberLyrics(uri, known);
+      const peek = backend.peekLyrics(uri);
+      if (peek && !peek.fresh) {
+        void backend.revalidate("lyrics", uri).catch(() => {});
+      }
+      return known;
+    }
+    const peek = backend.peekLyrics(uri);
+    if (peek) {
+      rememberLyrics(uri, peek.data);
+      if (!peek.fresh) {
+        void backend.revalidate("lyrics", uri).catch(() => {});
+      }
+      return peek.data;
+    }
+  }
+  const lyrics = await backend.lyrics(uri, force);
+  rememberLyrics(uri, lyrics);
   return lyrics;
 }
 
-/** A track's lyrics, with the URI they are of: a resource keeps its last
- * value while the next track's load runs, so readers compare it. Nothing
- * loads without a track; a failed load tries again with the next epoch (a
- * new token). */
+/** A track's lyrics, with the URI they are of: keeps the last track's value
+ * while loading the next, peeks SQLite synchronously on hit, and refreshes on
+ * `CacheUpdate` or manual `refetch()`. */
 export function lyricsQuery(trackUri: () => string): Resource<{ uri: string; lyrics: Lyrics }> {
-  return resource(
+  const res = resource(
     () => {
       const uri = trackUri();
-      return uri ? { uri, epoch: dataEpoch() } : null;
+      if (!uri) return null;
+      return { uri, epoch: dataEpoch(), rev: cacheRevision("lyrics", uri)() };
     },
-    async (s) => ({ uri: s.uri, lyrics: await loadLyrics(s.uri) }),
+    async (s) => {
+      const force = forceLyricsUri === s.uri;
+      forceLyricsUri = null;
+      return { uri: s.uri, lyrics: await loadLyrics(s.uri, force) };
+    },
   );
+  return Object.assign(res, {
+    refetch: () => {
+      const uri = trackUri();
+      if (uri) {
+        forceLyricsUri = uri;
+        lyricsMemo.delete(uri);
+      }
+      res.refetch();
+    },
+  });
 }

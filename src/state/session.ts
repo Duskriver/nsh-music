@@ -1,29 +1,22 @@
-// The session: who is signed in, and when data may load anew. The account
-// keys the cache (one account never sees another's); `epoch` goes up when
-// the player gets ready, the account changes or a new token is signed, so
-// pages that failed or are stale load again.
+// The session: who is signed in, and when data may load anew. SQLite (or
+// `DemoBackend`) owns account-scoped page storage; `epoch` goes up when the
+// player becomes ready, the account changes or a token refreshes.
 
-import { effect, signal, Storage, untracked } from "nsh";
-import { clearAccount, hydrate } from "../data/cache";
+import { effect, signal, untracked } from "nsh";
+import { cleanupLegacyCacheStorage } from "../data/cache";
+import { resetSessionQueryState } from "../data/queries";
 import { resetNav } from "../nav";
 import { backend } from "./engine";
 import { notify, report } from "./feedback";
 import { closeOverlays } from "./overlays";
 
-/** The last signed-in account, so its cache shows at once on launch. */
-const LAST_ACCOUNT = "session:account";
-/** The cache's account while signed out. */
+/** The cache scope name while signed out. */
 const SIGNED_OUT = "signed-out";
 
-const account = signal<string | null>(null);
+const account = signal<string | null>(backend.peekMe()?.data.id ?? null);
 const epoch = signal(0);
 
-void hydrate();
-Storage.getItem(LAST_ACCOUNT)
-  .then((id) => {
-    if (id && account() === null && backend.signedIn() !== false) account.set(id);
-  })
-  .catch(() => {});
+void cleanupLegacyCacheStorage();
 
 // A new epoch: the player became ready, or the account changed.
 let wasReady = false;
@@ -42,7 +35,13 @@ effect(() => {
     if (signedIn === lastSignedIn) return;
     const was = lastSignedIn;
     lastSignedIn = signedIn;
-    if (signedIn === false) account.set(null);
+    if (signedIn === false) {
+      account.set(null);
+      resetSessionQueryState();
+    } else if (signedIn === true) {
+      const peek = backend.peekMe();
+      if (peek?.data.id) account.set(peek.data.id);
+    }
     if (was !== null) epoch.update((e) => e + 1);
   });
 });
@@ -53,12 +52,16 @@ backend.onAuth(() => epoch.update((e) => e + 1));
 effect(() => {
   const e = epoch();
   if (backend.signedIn() !== true) return;
+  const cached = backend.peekMe();
+  if (cached?.data.id && account() !== cached.data.id) {
+    account.set(cached.data.id);
+  }
+  if (cached?.fresh) return;
   backend
     .me()
     .then((me) => {
       if (e !== untracked(epoch) || backend.signedIn() !== true || !me.id) return;
       if (account() !== me.id) account.set(me.id);
-      Storage.setItem(LAST_ACCOUNT, me.id).catch(() => {});
     })
     .catch((error) => console.warn("nsh-music: couldn't read the account:", String(error)));
 });
@@ -75,12 +78,12 @@ export const signedIn = () => backend.signedIn();
 /** The signed-in account's id, null until known (tracked). */
 export const accountId = () => account();
 
-/** What the cache keys this session's data by: the account, or the
- * signed-out space; null while the account is not known yet (tracked). */
+/** Cache scope identifier (`uid` or `"signed-out"`, or `null` while auth is unknown). */
 export function cacheAccount(): string | null {
   const s = backend.signedIn();
+  if (s === null) return null;
   if (s === false) return SIGNED_OUT;
-  return account();
+  return account() ?? backend.peekMe()?.data.id ?? "signed-in";
 }
 
 /** Goes up when data may load anew (tracked). */
@@ -96,15 +99,12 @@ export function cancelSignIn(): void {
   backend.cancelSignIn().catch((error) => console.warn("nsh-music: cancel sign-in:", String(error)));
 }
 
-/** Signs out: forgets the account's cache, goes back to Home and closes
- * what was open over the pages. */
+/** Signs out: clears the account's native/demo cache, resets nav and closes overlays. */
 export async function signOut(): Promise<void> {
-  const id = account();
   account.set(null);
+  resetSessionQueryState();
   closeOverlays();
   resetNav();
-  Storage.removeItem(LAST_ACCOUNT).catch(() => {});
-  if (id) await clearAccount(id);
   try {
     await backend.signOut();
   } catch (error) {

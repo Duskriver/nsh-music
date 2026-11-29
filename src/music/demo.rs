@@ -1,10 +1,11 @@
 //! An offline native session with sample data.
 
-use std::thread::JoinHandle;
+use std::{sync::Arc, thread::JoinHandle};
 
 use tokio::sync::watch;
 
 use super::{
+    cache::CacheStore,
     command::{Command, CommandOutput},
     model::{Collection, CoverColor, Header, Home, Item, Library, LyricLine, Lyrics, Me, PlayMode, Player, SearchResults, Track},
     session::{Answer, Session, Snapshot},
@@ -47,7 +48,7 @@ fn demo_lyrics() -> Lyrics {
 /// The sample response for `command`.
 pub fn answer(command: &Command) -> Answer {
     match command {
-        Command::Home => Ok(CommandOutput::Home(parse(HOME))),
+        Command::Home { .. } => Ok(CommandOutput::Home(parse(HOME))),
         Command::Search(term) => {
             let term = term.trim().to_lowercase();
             if term.is_empty() || term == "nothing at all" {
@@ -56,15 +57,15 @@ pub fn answer(command: &Command) -> Answer {
                 Ok(CommandOutput::Search(parse(SEARCH)))
             }
         }
-        Command::Me => Ok(CommandOutput::Me(Me {
+        Command::Me { .. } => Ok(CommandOutput::Me(Me {
             id: "demo".to_string(),
             name: "Demo Listener".to_string(),
             username: "demo".to_string(),
             image: String::new(),
         })),
         Command::Colors(_) => Ok(CommandOutput::Colors(CoverColor::default())),
-        Command::Lyrics(_) => Ok(CommandOutput::Lyrics(demo_lyrics())),
-        Command::Library => {
+        Command::Lyrics { .. } => Ok(CommandOutput::Lyrics(demo_lyrics())),
+        Command::Library { .. } => {
             let home: Home = parse(HOME);
             let mut items = vec![Item {
                 uri: "netease:collection:tracks".to_string(),
@@ -82,10 +83,10 @@ pub fn answer(command: &Command) -> Answer {
             }
             Ok(CommandOutput::Library(Library { items }))
         }
-        Command::Playlist(_) => Ok(CommandOutput::Collection(parse(PLAYLIST))),
-        Command::Album(_) => Ok(CommandOutput::Collection(parse(ALBUM))),
-        Command::Artist(_) => Ok(CommandOutput::Collection(parse(ARTIST))),
-        Command::LikedSongs => {
+        Command::Playlist { .. } => Ok(CommandOutput::Collection(parse(PLAYLIST))),
+        Command::Album { .. } => Ok(CommandOutput::Collection(parse(ALBUM))),
+        Command::Artist { .. } => Ok(CommandOutput::Collection(parse(ARTIST))),
+        Command::LikedSongs { .. } => {
             let mut album: Collection = parse(ALBUM);
             album.header = Header {
                 uri: "netease:collection:tracks".to_string(),
@@ -154,8 +155,31 @@ pub fn player() -> Player {
 }
 
 /// A session on the demo's data.
-pub fn session() -> (Session, watch::Receiver<Snapshot>, JoinHandle<()>) {
-    Session::fake(answer, control, player())
+pub fn session(cache: Arc<CacheStore>) -> (Session, watch::Receiver<Snapshot>, JoinHandle<()>) {
+    Session::fake(
+        move |command| match command {
+            Command::ClearAudioCache => {
+                cache.clear_audio();
+                Ok(CommandOutput::Unit)
+            }
+            Command::ClearMetadataCache => {
+                cache.clear_metadata_and_lyrics();
+                Ok(CommandOutput::Unit)
+            }
+            Command::SetAudioCacheLimit(limit_bytes) => {
+                let bytes = if limit_bytes.is_finite() && *limit_bytes > 0.0 {
+                    limit_bytes.round() as u64
+                } else {
+                    0
+                };
+                cache.set_audio_limit_bytes(bytes);
+                Ok(CommandOutput::Unit)
+            }
+            _ => answer(command),
+        },
+        control,
+        player(),
+    )
 }
 
 #[cfg(test)]
@@ -165,7 +189,8 @@ mod tests {
 
     #[test]
     fn every_answer_has_its_type() {
-        let home: Home = answer(&Command::Home).unwrap().into_home(&Command::Home).unwrap();
+        let home_cmd = Command::Home { force: false };
+        let home: Home = answer(&home_cmd).unwrap().into_home(&home_cmd).unwrap();
         assert!(!home.sections.is_empty());
         let found: SearchResults = answer(&Command::Search("kites".into()))
             .unwrap()
@@ -177,15 +202,17 @@ mod tests {
             .into_search(&Command::Search("nothing at all".into()))
             .unwrap();
         assert!(none.is_empty());
-        let me: Me = answer(&Command::Me).unwrap().into_me(&Command::Me).unwrap();
+        let me_cmd = Command::Me { force: false };
+        let me: Me = answer(&me_cmd).unwrap().into_me(&me_cmd).unwrap();
         assert_eq!(me.id, "demo");
-        let library: Library = answer(&Command::Library).unwrap().into_library(&Command::Library).unwrap();
+        let lib_cmd = Command::Library { force: false };
+        let library: Library = answer(&lib_cmd).unwrap().into_library(&lib_cmd).unwrap();
         assert!(library.items.len() > 1 && library.items[0].opens());
         for c in [
-            Command::Playlist("p".into()),
-            Command::Album("a".into()),
-            Command::Artist("a".into()),
-            Command::LikedSongs,
+            Command::Playlist { uri: "p".into(), force: false },
+            Command::Album { uri: "a".into(), force: false },
+            Command::Artist { uri: "a".into(), force: false },
+            Command::LikedSongs { force: false },
         ] {
             let page: Collection = answer(&c).unwrap().into_collection(&c).unwrap();
             assert!(!page.tracks.is_empty(), "{c:?}");

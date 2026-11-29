@@ -13,7 +13,12 @@ import {
   type AudioQuality,
   type Backend,
   backendError,
+  type CacheEntryKind,
+  type CacheStats,
+  type CacheUpdate,
+  type CachedValue,
   type Collection,
+  EMPTY_CACHE_STATS,
   EMPTY_PLAYER,
   errorOf,
   type Health,
@@ -65,6 +70,7 @@ function player(native: NativePlayer | null | undefined): PlayerState {
     trackUri: native.trackUri,
     contextUri: contextUriOf(native.contextHref),
     playing: native.playing,
+    buffering: native.buffering,
     positionMs: native.positionMs,
     durationMs: native.durationMs,
     at: native.at || Date.now(),
@@ -88,34 +94,56 @@ async function call<T>(run: () => Promise<T>): Promise<T> {
   }
 }
 
+function normalizeLyrics(l: Lyrics): Lyrics {
+  return {
+    synced: l.synced,
+    provider: l.provider,
+    lines: l.lines.map((line) => ({ startMs: line.startMs, words: line.words })),
+  };
+}
+
 export class EngineBackend implements Backend {
   readonly kind = "engine" as const;
   readonly player: Accessor<PlayerState>;
   readonly health: Accessor<Health>;
   readonly signedIn: Accessor<boolean | null>;
+  readonly cacheStats: Accessor<CacheStats>;
 
   #engine: MusicEngine;
   #stops: (() => void)[] = [];
   #player = signal<PlayerState>(EMPTY_PLAYER);
   #health = signal<Health>({ status: "starting", error: null });
   #signedIn = signal<boolean | null>(null);
+  #cacheStats = signal<CacheStats>(EMPTY_CACHE_STATS);
   #disposed = false;
 
   constructor(engine: MusicEngine) {
     this.#engine = engine;
+    this.#player.set(player(engine.player));
+    this.#health.set(health(engine.health));
+    this.#signedIn.set(engine.signedIn ?? null);
+    this.#cacheStats.set(engine.cacheStats);
     this.player = () => this.#player();
     this.health = () => this.#health();
     this.signedIn = () => this.#signedIn();
+    this.cacheStats = () => this.#cacheStats();
     // Each listener gets the current value on the next turn, then changes.
     this.#stops.push(
       engine.onPlayer((p) => this.#player.set(player(p))),
       engine.onHealth((h) => this.#health.set(health(h))),
       engine.onSignedIn((v) => this.#signedIn.set(v)),
+      engine.onCacheStats((s) => this.#cacheStats.set(s)),
     );
   }
 
   onAuth(listener: () => void): () => void {
     const stop = this.#engine.onAuth(listener);
+    this.#stops.push(stop);
+    return stop;
+  }
+
+  onCacheUpdate(listener: (update: CacheUpdate) => void): () => void {
+    const stop = this.#engine.onCacheUpdate(listener);
     this.#stops.push(stop);
     return stop;
   }
@@ -127,34 +155,60 @@ export class EngineBackend implements Backend {
     this.#engine.dispose();
   }
 
+  // ---- Synchronous cache peeks ----
+
+  peekHome(): CachedValue<Home> | null {
+    return this.#engine.peekHome();
+  }
+
+  peekCollection(uri: string): CachedValue<Collection> | null {
+    return this.#engine.peekCollection(uri);
+  }
+
+  peekLibrary(): CachedValue<Library> | null {
+    return this.#engine.peekLibrary();
+  }
+
+  peekMe(): CachedValue<Me> | null {
+    const hit = this.#engine.peekMe();
+    if (!hit) return null;
+    return { data: { id: hit.data.id, name: hit.data.name, image: hit.data.image }, fresh: hit.fresh };
+  }
+
+  peekLyrics(trackUri: string): CachedValue<Lyrics> | null {
+    const hit = this.#engine.peekLyrics(trackUri);
+    if (!hit) return null;
+    return { data: normalizeLyrics(hit.data), fresh: hit.fresh };
+  }
+
   // ---- Data ----
 
-  home(): Promise<Home> {
-    return call(() => this.#engine.home());
+  home(force?: boolean): Promise<Home> {
+    return call(() => this.#engine.home(force ?? false));
   }
 
   search(query: string): Promise<SearchResults> {
     return call(() => this.#engine.search(query));
   }
 
-  playlist(uri: string): Promise<Collection> {
-    return call(() => this.#engine.playlist(uri));
+  playlist(uri: string, force?: boolean): Promise<Collection> {
+    return call(() => this.#engine.playlist(uri, force ?? false));
   }
 
-  album(uri: string): Promise<Collection> {
-    return call(() => this.#engine.album(uri));
+  album(uri: string, force?: boolean): Promise<Collection> {
+    return call(() => this.#engine.album(uri, force ?? false));
   }
 
-  artist(uri: string): Promise<Collection> {
-    return call(() => this.#engine.artist(uri));
+  artist(uri: string, force?: boolean): Promise<Collection> {
+    return call(() => this.#engine.artist(uri, force ?? false));
   }
 
-  likedSongs(): Promise<Collection> {
-    return call(() => this.#engine.likedSongs());
+  likedSongs(force?: boolean): Promise<Collection> {
+    return call(() => this.#engine.likedSongs(force ?? false));
   }
 
-  library(): Promise<Library> {
-    return call(() => this.#engine.library());
+  library(force?: boolean): Promise<Library> {
+    return call(() => this.#engine.library(force ?? false));
   }
 
   async coverColors(imageUrl: string): Promise<string[]> {
@@ -163,14 +217,32 @@ export class EngineBackend implements Backend {
     return color.palette.length ? color.palette : color.hex ? [color.hex] : [];
   }
 
-  async lyrics(trackUri: string): Promise<Lyrics> {
-    const l = await call(() => this.#engine.lyrics(trackUri));
-    return { synced: l.synced, provider: l.provider, lines: l.lines.map((line) => ({ startMs: line.startMs, words: line.words })) };
+  async lyrics(trackUri: string, force?: boolean): Promise<Lyrics> {
+    const l = await call(() => this.#engine.lyrics(trackUri, force ?? false));
+    return normalizeLyrics(l);
   }
 
-  async me(): Promise<Me> {
-    const me = await call(() => this.#engine.me());
+  async me(force?: boolean): Promise<Me> {
+    const me = await call(() => this.#engine.me(force ?? false));
     return { id: me.id, name: me.name, image: me.image };
+  }
+
+  // ---- Cache management ----
+
+  revalidate(kind: CacheEntryKind, key?: string | null): Promise<void> {
+    return call(() => this.#engine.revalidate(kind, key ?? null));
+  }
+
+  clearAudioCache(): Promise<void> {
+    return call(() => this.#engine.clearAudioCache());
+  }
+
+  clearMetadataCache(): Promise<void> {
+    return call(() => this.#engine.clearMetadataCache());
+  }
+
+  setAudioCacheLimit(limitBytes: number): Promise<void> {
+    return call(() => this.#engine.setAudioCacheLimit(limitBytes));
   }
 
   // ---- Controls ----

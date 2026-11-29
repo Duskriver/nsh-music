@@ -24,6 +24,8 @@ rustfft = "6"
 # Platform data directories (XDG on Linux, Application Support on macOS,
 # %LOCALAPPDATA% on Windows).
 dirs = "6"
+# Unified SQLite cache database (bundled C library, WAL mode).
+rusqlite = { version = "0.38", features = ["bundled"] }
 # Shut down the native engine at process exit.
 libc = "0.2"
 

@@ -48,6 +48,8 @@ export interface PlayerState {
    * `netease:collection:tracks`; empty when unknown. */
   contextUri: string;
   playing: boolean;
+  /** Whether playback is loading or buffering audio before samples advance. */
+  buffering?: boolean;
   /** The position when the state was sampled. */
   positionMs: number;
   durationMs: number;
@@ -73,6 +75,7 @@ export const EMPTY_PLAYER: PlayerState = {
   trackUri: "",
   contextUri: "",
   playing: false,
+  buffering: false,
   positionMs: 0,
   durationMs: 0,
   at: 0,
@@ -201,6 +204,51 @@ export function lineAt(lyrics: Lyrics, ms: number): number {
   return found;
 }
 
+// ---- Cache ---------------------------------------------------------------
+
+export const GIB = 1024 * 1024 * 1024;
+export const DEFAULT_AUDIO_CACHE_LIMIT_BYTES = 1 * GIB;
+export const MAX_AUDIO_CACHE_LIMIT_BYTES = 8 * GIB;
+export const META_CACHE_LIMIT_BYTES = 64 * 1024 * 1024;
+
+export type CacheEntryKind =
+  | "home"
+  | "library"
+  | "me"
+  | "playlist"
+  | "album"
+  | "artist"
+  | "likedSongs"
+  | "lyrics";
+
+export interface CacheStats {
+  audioBytes: number;
+  audioCount: number;
+  audioLimitBytes: number;
+  metaBytes: number;
+  metaCount: number;
+  metaLimitBytes: number;
+}
+
+export const EMPTY_CACHE_STATS: CacheStats = {
+  audioBytes: 0,
+  audioCount: 0,
+  audioLimitBytes: DEFAULT_AUDIO_CACHE_LIMIT_BYTES,
+  metaBytes: 0,
+  metaCount: 0,
+  metaLimitBytes: META_CACHE_LIMIT_BYTES,
+};
+
+export interface CacheUpdate {
+  kind: CacheEntryKind;
+  key: string;
+}
+
+export interface CachedValue<T> {
+  data: T;
+  fresh: boolean;
+}
+
 // ---- The contract --------------------------------------------------------
 
 /** What plays the music. Every method that does something returns a
@@ -215,24 +263,41 @@ export interface Backend {
   readonly health: Accessor<Health>;
   /** Whether an account is signed in; null while unknown. */
   readonly signedIn: Accessor<boolean | null>;
+  /** Usage and configured limits of the disk/SQLite cache. */
+  readonly cacheStats: Accessor<CacheStats>;
   /** Calls `listener` when the session gets a new token (data that failed
    * may load now). Returns a function that stops listening. */
   onAuth(listener: () => void): () => void;
+  /** Calls `listener` when a background revalidation saves updated data. */
+  onCacheUpdate(listener: (update: CacheUpdate) => void): () => void;
+
+  // Synchronous cache peeks.
+  peekHome(): CachedValue<Home> | null;
+  peekCollection(uri: string): CachedValue<Collection> | null;
+  peekLibrary(): CachedValue<Library> | null;
+  peekMe(): CachedValue<Me> | null;
+  peekLyrics(trackUri: string): CachedValue<Lyrics> | null;
 
   // Data.
-  home(): Promise<Home>;
+  home(force?: boolean): Promise<Home>;
   search(query: string): Promise<SearchResults>;
-  playlist(uri: string): Promise<Collection>;
-  album(uri: string): Promise<Collection>;
-  artist(uri: string): Promise<Collection>;
-  likedSongs(): Promise<Collection>;
-  library(): Promise<Library>;
-  me(): Promise<Me>;
+  playlist(uri: string, force?: boolean): Promise<Collection>;
+  album(uri: string, force?: boolean): Promise<Collection>;
+  artist(uri: string, force?: boolean): Promise<Collection>;
+  likedSongs(force?: boolean): Promise<Collection>;
+  library(force?: boolean): Promise<Library>;
+  me(force?: boolean): Promise<Me>;
   /** A cover image's colours (`#rrggbb`), most telling first; empty when
    * unknown. */
   coverColors(imageUrl: string): Promise<string[]>;
   /** A track's lyrics by URI (no lines when it has none). */
-  lyrics(trackUri: string): Promise<Lyrics>;
+  lyrics(trackUri: string, force?: boolean): Promise<Lyrics>;
+
+  // Cache management.
+  revalidate(kind: CacheEntryKind, key?: string | null): Promise<void>;
+  clearAudioCache(): Promise<void>;
+  clearMetadataCache(): Promise<void>;
+  setAudioCacheLimit(limitBytes: number): Promise<void>;
 
   // Controls: each sets a target state.
   toggle(): Promise<void>;
@@ -291,7 +356,7 @@ export function opens(item: Item): boolean {
 /** Where `p` is at the time `t`: moved on from when it was sampled while it
  * plays, never past its end. */
 export function positionAt(p: PlayerState, t: number): number {
-  const elapsed = p.playing ? Math.max(0, t - p.at) : 0;
+  const elapsed = p.playing && !p.buffering ? Math.max(0, t - p.at) : 0;
   const position = p.positionMs + elapsed;
   return p.durationMs > 0 ? Math.min(position, p.durationMs) : position;
 }

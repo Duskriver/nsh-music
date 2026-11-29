@@ -118,7 +118,7 @@ function LyricLines(props: { lyrics: Lyrics; large?: boolean }) {
       const index = lineAt(lyrics, at);
       current.set(index);
       const next = lyrics.lines[index + 1];
-      if (!lyrics.synced || !p.playing || !next) return;
+      if (!lyrics.synced || !p.playing || p.buffering || !next) return;
       timer = setTimeout(step, Math.max(16, next.startMs - at + 10));
     };
     step();

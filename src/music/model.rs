@@ -59,6 +59,107 @@ pub struct Track {
     pub release_date: String,
 }
 
+/// Which kind of cached entry was updated in the background.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize, PropEnum)]
+#[serde(rename_all = "camelCase")]
+pub enum CacheEntryKind {
+    /// Home page (`key` is empty).
+    #[default]
+    Home,
+    /// Signed-in user's library (`key` is empty).
+    Library,
+    /// Signed-in user's profile (`key` is empty).
+    Me,
+    /// A playlist (`key` is its `netease:playlist:…` URI).
+    Playlist,
+    /// An album (`key` is its `netease:album:…` URI).
+    Album,
+    /// An artist (`key` is its `netease:artist:…` URI).
+    Artist,
+    /// Liked Songs collection (`key` is empty or `netease:collection:tracks`).
+    LikedSongs,
+    /// A track's lyrics (`key` is its `netease:track:…` URI).
+    Lyrics,
+}
+
+/// Event emitted when a background refresh saves updated data in the cache.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, JsObject)]
+#[serde(default, rename_all = "camelCase")]
+pub struct CacheUpdate {
+    /// Which kind of cached entry changed.
+    pub kind: CacheEntryKind,
+    /// The entry's URI or key (empty for singleton entries).
+    pub key: String,
+}
+
+/// Usage and configured limits of the native SQLite and audio disk cache.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize, JsObject)]
+#[serde(default, rename_all = "camelCase")]
+pub struct CacheStats {
+    /// Total bytes used by cached audio files on disk.
+    pub audio_bytes: f64,
+    /// Number of cached audio tracks on disk.
+    pub audio_count: f64,
+    /// Configured audio disk cache limit in bytes (`0` disables audio caching).
+    pub audio_limit_bytes: f64,
+    /// Total bytes used by cached page metadata and lyrics in SQLite.
+    pub meta_bytes: f64,
+    /// Number of cached page metadata and lyrics entries in SQLite.
+    pub meta_count: f64,
+    /// Built-in metadata and lyrics cache limit in bytes.
+    pub meta_limit_bytes: f64,
+}
+
+/// Synchronously peeked cached home page alongside its freshness flag.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize, JsObject)]
+#[serde(default, rename_all = "camelCase")]
+pub struct CachedHome {
+    /// The cached home page data.
+    pub data: Home,
+    /// Whether the cached value is still within its freshness window.
+    pub fresh: bool,
+}
+
+/// Synchronously peeked cached collection alongside its freshness flag.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize, JsObject)]
+#[serde(default, rename_all = "camelCase")]
+pub struct CachedCollection {
+    /// The cached playlist, album, artist, or Liked Songs collection.
+    pub data: Collection,
+    /// Whether the cached value is still within its freshness window.
+    pub fresh: bool,
+}
+
+/// Synchronously peeked cached user library alongside its freshness flag.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize, JsObject)]
+#[serde(default, rename_all = "camelCase")]
+pub struct CachedLibrary {
+    /// The cached user library data.
+    pub data: Library,
+    /// Whether the cached value is still within its freshness window.
+    pub fresh: bool,
+}
+
+/// Synchronously peeked cached user profile alongside its freshness flag.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize, JsObject)]
+#[serde(default, rename_all = "camelCase")]
+pub struct CachedMe {
+    /// The cached user profile.
+    pub data: Me,
+    /// Whether the cached value is still within its freshness window.
+    pub fresh: bool,
+}
+
+/// Synchronously peeked cached lyrics alongside its freshness flag.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize, JsObject)]
+#[serde(default, rename_all = "camelCase")]
+pub struct CachedLyrics {
+    /// The cached lyrics data.
+    pub data: Lyrics,
+    /// Whether the cached value is still within its freshness window.
+    pub fresh: bool,
+}
+
 /// The header of a collection's page.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize, JsObject)]
 #[serde(default, rename_all = "camelCase")]
@@ -277,6 +378,9 @@ pub struct Player {
     pub context_href: String,
     /// Whether it is playing.
     pub playing: bool,
+    /// Whether playback is currently loading or buffering audio before samples
+    /// advance (UI keeps the playing state, while holding the progress clock).
+    pub buffering: bool,
     /// Whether the player can play at all.
     pub can_play: bool,
     /// The playback position when it was sampled, in milliseconds.

@@ -2,7 +2,7 @@
 // desktop tray behavior, local cache, account and updates.
 
 import { fpsEnabled, Scroll, setFpsEnabled, signal, Text, untracked, View } from "nsh";
-import { Button, Menu, MenuItem, MenuSeparator } from "nsh/base";
+import { Button, Menu, MenuItem, MenuSeparator, Slider } from "nsh/base";
 import { t } from "../i18n";
 import { Version } from "nsh-music/native";
 import type { AudioQuality, PlayMode } from "../backend/types";
@@ -27,7 +27,19 @@ import { menuPopupHidden, menuPopupLeaving, menuPopupStyle } from "../components
 import { enter } from "../components/ui/motion";
 import { confirmSignOut } from "../components/ui/overlays";
 import { TOOLBAR_EFFECTS } from "../components/ui/toolbar-fx";
-import { cacheSize, clearAccount } from "../data/cache";
+import {
+  AUDIO_CACHE_MAX_GIB,
+  AUDIO_CACHE_STEP_GIB,
+  audioCacheBytes,
+  audioCacheCount,
+  audioCacheLimitGiB,
+  clearAudioCache,
+  clearMetadataCache,
+  formatCacheBytes,
+  metaCacheBytes,
+  metaCacheCount,
+  setAudioCacheLimitGiB,
+} from "../data/cache";
 import { meQuery } from "../data/queries";
 import { currentRoute } from "../nav";
 import { hasAppWindow } from "../platform/desktop";
@@ -37,7 +49,7 @@ import { isDemo } from "../state/engine";
 import { announce } from "../state/feedback";
 import { lyricsShown, setAboutOpen, setLyricsShown, setShortcutsOpen } from "../state/overlays";
 import { player, setPlayMode, setQuality } from "../state/player";
-import { cacheAccount, ready, signedIn, signIn } from "../state/session";
+import { ready, signedIn, signIn } from "../state/session";
 import {
   appearancePreference,
   type AppearancePreference,
@@ -160,7 +172,10 @@ function MusicLightSelect() {
 
 export function SettingsPage() {
   const me = meQuery();
-  const clearing = signal(false);
+  const clearingAudio = signal(false);
+  const clearingMeta = signal(false);
+  const audioLimitDraft = signal<number | null>(null);
+  const displayedAudioLimit = () => audioLimitDraft() ?? audioCacheLimitGiB();
   const checkingUpdate = signal(false);
   const compactLayout = () => layout() !== "desktop" || terminal;
   const groupIn = (index: number) => untracked(() => (terminal ? undefined : enter("fadeInUp", index * 55)));
@@ -172,15 +187,25 @@ export function SettingsPage() {
   const storageIn = groupIn(4);
   const accountIn = groupIn(5);
 
-  const clearCache = async () => {
-    if (clearing()) return;
-    clearing.set(true);
+  const runClearAudio = async () => {
+    if (clearingAudio()) return;
+    clearingAudio.set(true);
     try {
-      const account = cacheAccount();
-      if (account) await clearAccount(account);
-      announce(t("settings.cache.cleared"));
+      await clearAudioCache();
+      announce(t("settings.cache.audioCleared"));
     } finally {
-      clearing.set(false);
+      clearingAudio.set(false);
+    }
+  };
+
+  const runClearMeta = async () => {
+    if (clearingMeta()) return;
+    clearingMeta.set(true);
+    try {
+      await clearMetadataCache();
+      announce(t("settings.cache.metaCleared"));
+    } finally {
+      clearingMeta.set(false);
     }
   };
 
@@ -197,12 +222,29 @@ export function SettingsPage() {
     }
   };
 
-  const cacheCount = () => cacheSize();
-  const cacheDescription = () => {
-    const count = cacheCount();
-    if (count === 0) return t("settings.cache.empty");
-    if (count === 1) return t("settings.cache.one");
-    return t("settings.cache.other", { count });
+  const audioDescription = () => {
+    const count = audioCacheCount();
+    const used = formatCacheBytes(audioCacheBytes());
+    if (count === 0) return t("settings.cache.audioEmpty");
+    if (count === 1) return t("settings.cache.audioOne", { used });
+    return t("settings.cache.audioOther", { count, used });
+  };
+
+  const limitUsageText = () => {
+    const limit = displayedAudioLimit();
+    if (limit <= 0) return t("settings.cache.limitDisabled");
+    return t("settings.cache.limitUsage", {
+      used: formatCacheBytes(audioCacheBytes()),
+      limit,
+    });
+  };
+
+  const metaDescription = () => {
+    const count = metaCacheCount();
+    const used = formatCacheBytes(metaCacheBytes());
+    if (count === 0) return t("settings.cache.metaEmpty");
+    if (count === 1) return t("settings.cache.metaOne", { used });
+    return t("settings.cache.metaOther", { count, used });
   };
 
   return (
@@ -345,13 +387,49 @@ export function SettingsPage() {
         <SettingGroup title={t("settings.sections.storage")} style={storageIn}>
           <SettingRow
             first
-            title={t("settings.cache.title")}
-            description={cacheDescription()}
+            title={t("settings.cache.audioTitle")}
+            description={audioDescription()}
           >
             <ActionButton
-              label={t("settings.cache.clear")}
-              disabled={cacheCount() === 0 || clearing()}
-              onPress={() => void clearCache()}
+              label={t("settings.cache.audioClear")}
+              disabled={(audioCacheCount() === 0 && audioCacheBytes() === 0) || clearingAudio()}
+              onPress={() => void runClearAudio()}
+            />
+          </SettingRow>
+          <SettingRow
+            stacked
+            title={t("settings.cache.limit")}
+            description={t("settings.cache.limitDescription")}
+          >
+            <Slider
+              accessibilityLabel={t("settings.cache.limit")}
+              value={displayedAudioLimit()}
+              min={0}
+              max={AUDIO_CACHE_MAX_GIB}
+              step={AUDIO_CACHE_STEP_GIB}
+              trackClass="h-8 justify-center"
+              indicatorClass="h-2 rounded-full bg-foreground/12"
+              rangeClass="h-full rounded-full bg-foreground/55"
+              thumbClass={`size-4 rounded-full border border-border bg-foreground ${focusRing}`}
+              onChange={({ value }) => {
+                if (typeof value === "number") audioLimitDraft.set(value);
+              }}
+              onChangeEnd={({ value }) => {
+                if (typeof value === "number") void setAudioCacheLimitGiB(value);
+                audioLimitDraft.set(null);
+              }}
+            >
+              <Text class="text-xs text-muted-foreground">{limitUsageText()}</Text>
+            </Slider>
+          </SettingRow>
+          <SettingRow
+            title={t("settings.cache.metaTitle")}
+            description={metaDescription()}
+          >
+            <ActionButton
+              label={t("settings.cache.metaClear")}
+              disabled={(metaCacheCount() === 0 && metaCacheBytes() === 0) || clearingMeta()}
+              onPress={() => void runClearMeta()}
             />
           </SettingRow>
         </SettingGroup>

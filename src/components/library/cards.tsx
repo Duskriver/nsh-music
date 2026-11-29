@@ -1,7 +1,7 @@
 // Cards: playlists, albums, artists and tracks as tiles, in rows that
 // scroll sideways or in a wrapping grid.
 
-import { List, signal, Text, untracked, View } from "nsh";
+import { computed, List, signal, Text, untracked, View } from "nsh";
 import { type Item, opens } from "../../backend/types";
 import { open } from "../../nav";
 import { isPlayingContext, playItem, toggleCollection } from "../../state/player";
@@ -52,13 +52,14 @@ export function Card(props: {
   keys?: ListKeys;
 }) {
   const width = () => props.width ?? CARD_WIDTH;
-  const playing = () => isPlayingContext(props.item.uri);
+  const playing = computed(() => isPlayingContext(props.item.uri));
+  const keyed = computed(() => props.keys?.isActive(() => props.index ?? 0) ?? false);
   const play = () => (opens(props.item) ? toggleCollection(props.item.uri) : playItem(props.item));
   // Made once, here: inside the Button's style it would be made (and
   // played) again whenever the Button's props re-run. Its cover flips open
   // (one of four ways) and its words rise, each a little after the card
   // starts to rise, on timelines of their own.
-  const { style: rise, cover: coverIn, text: textIn } = untracked(() =>
+  const entrance = untracked(() =>
     listItemEntrance({
       wave: props.wave,
       key: () => props.item?.uri ?? "",
@@ -76,18 +77,24 @@ export function Card(props: {
         props.keys?.pressed(props.index ?? 0);
         activate(props.item);
       }}
-      style={terminal || props.fill ? rise : { ...rise, width: width() }}
+      style={
+        terminal || props.fill
+          ? entrance.style
+          : entrance.style
+            ? { ...entrance.style, width: width() }
+            : { width: width() }
+      }
       class={`${
         terminal
           ? "px-1 focus:bg-muted"
-          : `group shrink-0 gap-2 rounded-(--radius-card) p-2.5 transition duration-200 ease-out hover:bg-row-hover active:scale-[0.98] motion-reduce:transition-none motion-reduce:active:scale-100 ${focusRing}`
-      } ${props.keys?.isActive(props.index ?? 0) ? keyRing : ""}`}
+          : `group shrink-0 gap-2 rounded-(--radius-card) p-2.5 transition-colors duration-200 ease-out hover:bg-row-hover active:scale-[0.98] motion-reduce:transition-none motion-reduce:active:scale-100 ${focusRing}`
+      } ${keyed() ? keyRing : ""}`}
     >
       <View class="relative">
         {/* Layered on hover, and steady: the card doesn't move; a wash comes
             in, the cover grows a hair (1%), the play button rises over it. */}
         <View class="transition duration-300 ease-out group-hover:scale-[1.01] motion-reduce:transition-none motion-reduce:group-hover:scale-100">
-          <View style={coverIn}>
+          <View style={entrance.cover}>
             <Cover
               src={props.item.image}
               round={props.item.kind === "artist"}
@@ -108,7 +115,7 @@ export function Card(props: {
           </View>
         </If>
       </View>
-      <View class={terminal ? "flex-row gap-1" : "gap-1"} style={textIn}>
+      <View class={terminal ? "flex-row gap-1" : "gap-1"} style={entrance.text}>
         <Text class="line-clamp-1 text-sm font-semibold text-foreground">{props.item.name}</Text>
         <Text class="line-clamp-2 text-xs text-muted-foreground">{props.item.subtitle}</Text>
       </View>
@@ -182,7 +189,11 @@ export function CardRow(props: {
           focusable={keys.focusable()}
           onFocus={keys.onFocus}
           onBlur={keys.onBlur}
-          onViewableItemsChange={keys.onViewableItemsChange}
+          onScrollDragStart={() => wave?.cancel()}
+          onViewableItemsChange={(info) => {
+            keys.onViewableItemsChange(info);
+            wave?.onViewableItemsChange(info);
+          }}
           viewabilityConfig={KEYS_VIEWABILITY}
         >
           {(item, index) => (

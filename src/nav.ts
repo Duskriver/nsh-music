@@ -29,18 +29,73 @@ export const nav = createNavStack<Route>([HOME]);
 const motion = signal<"slide" | "fade">("slide");
 export const pageAnimation = () => motion();
 let settle: ReturnType<typeof setTimeout> | null = null;
+let pendingSwitch: ReturnType<typeof setTimeout> | null = null;
+let fadeCommitted = false;
+
+/** How many times a non-root page was switched to from the sidebar
+ * (tracked). A collection kept in the stack is entered anew then (its
+ * header and rows animate in again, matching a freshly pushed page);
+ * going back to it with Back does not increment this. */
+const sidebarOpenCount = signal(0);
+export const sidebarOpens = () => sidebarOpenCount();
+
+function cancelPendingSwitch(): void {
+  if (pendingSwitch !== null) {
+    clearTimeout(pendingSwitch);
+    pendingSwitch = null;
+    fadeCommitted = false;
+    motion.set("slide");
+  }
+}
+
+/** Whether opening `route` will pop back to a page already in the stack. */
+function willPop(route: Route): boolean {
+  const routes = nav.routes();
+  if (routes.length <= 1) return false;
+  if (route.name === "home" || route.name === "search") {
+    const root = route.name === "home" ? HOME : SEARCH;
+    return routes[0] === root;
+  }
+  for (let i = routes.length - 2; i >= 0; i--) {
+    if (same(routes[i], route)) return true;
+  }
+  return false;
+}
 
 /** Opens `route` from the sidebar: a switch, not a step through the stack. */
 export function switchTo(route: Route): void {
+  cancelPendingSwitch();
   if (settle !== null) clearTimeout(settle);
+  const run = () => {
+    batch(() => {
+      if (route.name !== "home" && route.name !== "search" && !same(currentRoute(), route)) {
+        sidebarOpenCount.update((n) => n + 1);
+      }
+      navigate(route);
+    });
+    // Back to the stack's own motion once this change is under way, for the
+    // system's back (Escape, the mouse's back button) and the rest.
+    settle = setTimeout(() => {
+      settle = null;
+      fadeCommitted = false;
+      motion.set("slide");
+    }, 400);
+  };
+  if (willPop(route) && !fadeCommitted) {
+    // Commit `animation: "fade"` on the leaving screen before popping it;
+    // popping in the same turn drops its ScreenConfig update with Delete
+    // and leaves the native stack reading its settled `"slide"` animation.
+    motion.set("fade");
+    pendingSwitch = setTimeout(() => {
+      pendingSwitch = null;
+      fadeCommitted = true;
+      run();
+    }, 0);
+    return;
+  }
   motion.set("fade");
-  open(route);
-  // Back to the stack's own motion once this change is under way, for the
-  // system's back (Escape, the mouse's back button) and the rest.
-  settle = setTimeout(() => {
-    settle = null;
-    motion.set("slide");
-  }, 400);
+  fadeCommitted = true;
+  run();
 }
 
 /** The most pages kept above the root. Each page in the stack stays alive
@@ -112,10 +167,7 @@ export function currentRoot(): Route {
   return nav.routes()[0];
 }
 
-/** Opens `route`: a root replaces the stack. A collection already in the
- * stack is gone back to (Back's motion, its page as it was); the next one
- * ahead is gone forward to; any other is pushed (Forward's motion). */
-export function open(route: Route): void {
+function navigate(route: Route): void {
   if (route.name === "home" || route.name === "search") {
     openRoot(route.name === "home" ? HOME : SEARCH);
     return;
@@ -137,6 +189,14 @@ export function open(route: Route): void {
   trimSoon();
 }
 
+/** Opens `route`: a root replaces the stack. A collection already in the
+ * stack is gone back to (Back's motion, its page as it was); the next one
+ * ahead is gone forward to; any other is pushed (Forward's motion). */
+export function open(route: Route): void {
+  cancelPendingSwitch();
+  navigate(route);
+}
+
 /** How many times a root has been opened (tracked): from the sidebar or a
  * tab, even the one shown. A root's page kept in the stack is entered anew
  * then (its lists come in again: `createListWave`'s `reenter`); gone back to
@@ -147,6 +207,7 @@ export const rootOpens = () => rootOpenCount();
 /** Makes `root` (`HOME`, `SEARCH`, `LIKED`) the stack's root: back to it
  * when it is already, else the stack replaced; nothing ahead. */
 export function openRoot(root: Route): void {
+  cancelPendingSwitch();
   batch(() => {
     rootOpenCount.update((n) => n + 1);
     if (nav.routes().length === 1 && nav.routes()[0] === root) return;
@@ -163,10 +224,12 @@ export const canBack = () => nav.routes().length > 1;
 export const canForward = () => ahead().length > 0;
 
 export function back(): void {
+  cancelPendingSwitch();
   if (nav.routes().length > 1) nav.pop();
 }
 
 export function forward(): void {
+  cancelPendingSwitch();
   const next = ahead()[ahead().length - 1];
   if (!next) return;
   ahead.update((a) => a.slice(0, -1));
@@ -177,6 +240,7 @@ export function forward(): void {
 
 /** Back to Home, with nothing ahead (signing out). */
 export function resetNav(): void {
+  cancelPendingSwitch();
   batch(() => {
     const routes = nav.routes();
     if (routes.length !== 1 || routes[0] !== HOME) {

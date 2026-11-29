@@ -3,7 +3,7 @@
 // state of its own.
 
 import { Digits } from "../ui/digits";
-import { Text, untracked, View } from "nsh";
+import { computed, Text, untracked, View } from "nsh";
 import { t } from "../../i18n";
 import { clock, type Track } from "../../backend/types";
 import { isCurrentTrack, isPlaying } from "../../state/player";
@@ -64,7 +64,7 @@ export function TrackRow(props: {
   // re-reads its style whenever any of its props changes (`selected` follows
   // every player update), and a motion made in that binding would play
   // again each time.
-  const { style: entrance, cover: coverIn, text: textIn } = untracked(() =>
+  const entrance = untracked(() =>
     listItemEntrance({
       wave: props.wave,
       key: () => (props.track ? props.track.uid + props.track.uri : ""),
@@ -73,10 +73,12 @@ export function TrackRow(props: {
       turns: WAVE.rows,
     }),
   );
-  const current = () => isCurrentTrack(props.track?.uri ?? "");
-  const playing = () => current() && isPlaying();
+  const current = computed(() => isCurrentTrack(props.track?.uri ?? ""));
+  const playing = computed(() => current() && isPlaying());
   const label = () => (props.track ? `${props.track.name}, ${props.track.artists}` : "");
-  const keyed = () => props.keys?.isActive(props.number) ?? false;
+  const keyed = computed(() => props.keys?.isActive(() => props.number) ?? false);
+  const unplayable = computed(() => !!props.track && !props.track.playable);
+  const explicit = computed(() => !!props.track?.explicit && !terminal);
   return (
     <Pressable
       focusable={!props.keys}
@@ -90,10 +92,10 @@ export function TrackRow(props: {
       class={`${
         terminal
           ? "flex-row gap-2 px-1 focus:bg-muted selected:bg-muted"
-          : `group mx-3 ${props.compact ? "h-9" : "h-12"} flex-row items-center gap-3 rounded-(--radius) px-3 transition duration-150 ease-out hover:bg-row-hover active:bg-muted selected:bg-row-hover disabled:opacity-50 motion-reduce:transition-none ${focusRing}`
+          : `group mx-3 ${props.compact ? "h-9" : "h-12"} flex-row items-center gap-3 rounded-(--radius) px-3 transition-colors duration-150 ease-out hover:bg-row-hover active:bg-muted selected:bg-row-hover disabled:opacity-50 motion-reduce:transition-none ${focusRing}`
       } ${keyed() ? keyRing : ""}`}
-      classList={{ "opacity-45": !!props.track && !props.track.playable }}
-      style={entrance}
+      classList={{ "opacity-45": unplayable() }}
+      style={entrance.style}
     >
       <View class="w-6 items-end">
         <If
@@ -115,14 +117,14 @@ export function TrackRow(props: {
         </If>
       </View>
       <If when={!props.compact}>
-        <View style={coverIn}>
+        <View style={entrance.cover}>
           <Cover src={props.track?.image ?? ""} size={36} fallback="music" class="rounded-sm" />
         </View>
       </If>
-      <View class={terminal || props.compact ? "min-w-0 flex-1 flex-row items-center gap-3" : "min-w-0 flex-1 gap-0.5"} style={textIn}>
+      <View class={terminal || props.compact ? "min-w-0 flex-1 flex-row items-center gap-3" : "min-w-0 flex-1 gap-0.5"} style={entrance.text}>
         <Text class={`line-clamp-1 text-sm text-foreground ${props.compact ? "flex-1" : ""} ${current() ? "font-semibold" : "font-medium"}`}>{props.track?.name ?? ""}</Text>
         <View class={`flex-row items-center gap-1.5 ${props.compact ? "flex-1" : ""}`}>
-          <If when={!!props.track?.explicit && !terminal}>
+          <If when={explicit()}>
             <Text accessibilityLabel={t("collection.explicit")} class="rounded-sm bg-muted-foreground px-1 text-[9px] font-bold text-background">
               E
             </Text>

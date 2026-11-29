@@ -1,7 +1,8 @@
 //! Native audio player for NetEase Cloud Music using rodio and audio sample tapping.
 
 use std::{
-    io::{Read, Seek},
+    fs::File,
+    io::{BufReader, Read, Seek, SeekFrom},
     num::{NonZeroU16, NonZeroU32},
     sync::{
         Arc, OnceLock,
@@ -13,7 +14,8 @@ use std::{
 use log::warn;
 use rodio::{Decoder, DeviceSinkBuilder, MixerDeviceSink, Player as RodioPlayer, Source, source::SeekError};
 
-use super::client::{NetEaseClient, StreamCancelHandle};
+use super::client::{NetEaseClient, ProgressiveStreamReader, StreamCancelHandle, StreamResolution};
+use crate::music::cache::CachedAudioFile;
 use crate::music::model::{AudioQuality, EngineError, ErrorCode, PlayMode, Player, Track};
 
 /// Number of mono PCM samples per audio-tap broadcast batch (aligned with
@@ -48,7 +50,50 @@ fn now_millis() -> f64 {
         .as_millis() as f64
 }
 
-/// A wrapper around a rodio Source that copies batched mono samples to the audio tap.
+/// Number of decoded samples between atomic position updates (~5.3 ms at 48 kHz stereo).
+const POSITION_SYNC_SAMPLES: u64 = 512;
+
+/// Maximum discrepancy (ms) between the audio decoder's real position and the
+/// UI's wall-clock extrapolation before `tick()` publishes a resync snapshot.
+const POSITION_DRIFT_MS: f64 = 350.0;
+
+/// Lock-free playback position tracker owned by a single decoded audio source.
+///
+/// Counts only samples actually yielded by this track's decoder, so:
+/// - a previous track's final position can never bleed into a new track;
+/// - paused time and network buffering stalls do not advance the clock;
+/// - seeks update the position atomically only when the decoder seek succeeds.
+pub struct PositionTracker {
+    pos_us: AtomicU64,
+}
+
+impl PositionTracker {
+    /// Creates a new tracker initialized at `0`.
+    pub fn new() -> Self {
+        Self {
+            pos_us: AtomicU64::new(0),
+        }
+    }
+
+    /// Returns the tracked position in milliseconds.
+    pub fn ms(&self) -> f64 {
+        self.pos_us.load(Ordering::Acquire) as f64 / 1000.0
+    }
+
+    /// Sets the tracked position in microseconds.
+    pub fn set_us(&self, us: u64) {
+        self.pos_us.store(us, Ordering::Release);
+    }
+}
+
+impl Default for PositionTracker {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// A wrapper around a rodio Source that copies batched mono samples to the audio tap
+/// and tracks the source's exact decoded playback position.
 pub struct MeteredSource<S> {
     inner: S,
     channels: NonZeroU16,
@@ -58,6 +103,9 @@ pub struct MeteredSource<S> {
     tap: &'static tokio::sync::broadcast::Sender<AudioChunk>,
     tap_buf: [f32; AUDIO_TAP_CHUNK],
     tap_len: usize,
+    position: Arc<PositionTracker>,
+    base_us: f64,
+    samples_since_base: u64,
 }
 
 fn decode_stream<R: Read + Seek + Send + Sync + 'static>(
@@ -88,6 +136,9 @@ fn decode_stream<R: Read + Seek + Send + Sync + 'static>(
         tap: get_audio_tap(),
         tap_buf: [0.0; AUDIO_TAP_CHUNK],
         tap_len: 0,
+        position: Arc::new(PositionTracker::new()),
+        base_us: 0.0,
+        samples_since_base: 0,
     })
 }
 
@@ -113,6 +164,14 @@ impl<S: Source<Item = f32>> Source for MeteredSource<S> {
 
     fn try_seek(&mut self, position: Duration) -> Result<(), SeekError> {
         self.inner.try_seek(position)?;
+        let clamped = self
+            .inner
+            .total_duration()
+            .map_or(position, |total| position.min(total));
+        let us = clamped.as_micros().min(u64::MAX as u128) as u64;
+        self.base_us = us as f64;
+        self.samples_since_base = 0;
+        self.position.set_us(us);
         // The decoder preserves the active channel. Discard any half-frame
         // and buffered samples from before the jump.
         self.left_sample = None;
@@ -123,6 +182,18 @@ impl<S: Source<Item = f32>> Source for MeteredSource<S> {
 }
 
 impl<S: Source<Item = f32>> MeteredSource<S> {
+    /// Returns a shared handle to this source's live playback position tracker.
+    pub fn position_tracker(&self) -> Arc<PositionTracker> {
+        Arc::clone(&self.position)
+    }
+
+    #[inline]
+    fn current_pos_us(&self) -> u64 {
+        let denom = self.sample_rate.get() as f64 * self.channels.get() as f64;
+        let us = self.base_us + (self.samples_since_base as f64 * 1_000_000.0) / denom;
+        us.max(0.0).min(u64::MAX as f64) as u64
+    }
+
     #[inline]
     fn push_mono(&mut self, mono: f32) {
         self.tap_buf[self.tap_len] = mono;
@@ -139,6 +210,21 @@ impl<S: Source<Item = f32>> Iterator for MeteredSource<S> {
 
     fn next(&mut self) -> Option<f32> {
         let sample = self.inner.next()?;
+        let cur_rate = self.inner.sample_rate();
+        let cur_ch = self.inner.channels();
+        if cur_rate != self.sample_rate || cur_ch != self.channels {
+            self.base_us = self.current_pos_us() as f64;
+            self.samples_since_base = 0;
+            self.sample_rate = cur_rate;
+            self.channels = cur_ch;
+            self.channel_idx = 0;
+            self.left_sample = None;
+        }
+        self.samples_since_base += 1;
+        if self.samples_since_base == 1 || self.samples_since_base % POSITION_SYNC_SAMPLES == 0 {
+            self.position.set_us(self.current_pos_us());
+        }
+
         let ch = self.channels.get();
         // Fast path: skip mixing and broadcast locking when no visualizer is listening.
         if self.tap.receiver_count() == 0 {
@@ -173,12 +259,44 @@ struct StreamState {
     player: RodioPlayer,
 }
 
-/// Prepared progressive audio source ready to be appended to `rodio::Player`.
+/// Audio byte reader backed either by a verified disk cache file or a progressive HTTP stream.
+pub enum AudioStreamReader {
+    /// Progressive HTTP stream reader (network streaming + `.part` caching).
+    Progressive(ProgressiveStreamReader),
+    /// Buffered reader over an already verified disk-cached audio file.
+    CachedFile(BufReader<File>),
+}
+
+impl Read for AudioStreamReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            Self::Progressive(r) => r.read(buf),
+            Self::CachedFile(r) => r.read(buf),
+        }
+    }
+}
+
+impl Seek for AudioStreamReader {
+    fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+        match self {
+            Self::Progressive(r) => r.seek(pos),
+            Self::CachedFile(r) => r.seek(pos),
+        }
+    }
+}
+
+/// Prepared audio source ready to be appended to `rodio::Player`.
 pub struct PreparedAudio {
     /// Decoded and metered audio stream.
-    pub source: Option<MeteredSource<Decoder<super::client::ProgressiveStreamReader>>>,
+    pub source: Option<MeteredSource<Decoder<AudioStreamReader>>>,
+    /// Per-source playback position tracker.
+    pub position: Option<Arc<PositionTracker>>,
+    /// Decoded total duration in milliseconds when reported by the decoder.
+    pub duration_ms: Option<f64>,
     /// Handle to abort background download on track switch or stop.
     pub cancel: Option<StreamCancelHandle>,
+    /// True when the track is already cached on disk or no download is in flight.
+    pub download_finished: bool,
 }
 
 /// Result of a periodic player tick.
@@ -224,19 +342,61 @@ pub fn context_href_of(context_uri: &str) -> String {
     }
 }
 
-fn open_and_decode(client: &NetEaseClient, url: &str) -> Result<PreparedAudio, EngineError> {
-    let stream = client.open_audio_stream(url, MAX_AUDIO_BYTES)?;
+fn open_cached_audio(cached: &CachedAudioFile) -> Result<PreparedAudio, EngineError> {
+    let file = File::open(&cached.path)
+        .map_err(|e| EngineError::new(ErrorCode::Internal, format!("打开缓存音频失败: {e}")))?;
+    let reader = AudioStreamReader::CachedFile(BufReader::new(file));
+    let hint = (!cached.ext.is_empty()).then_some(cached.ext.as_str());
+    let mime = (!cached.mime_type.is_empty()).then_some(cached.mime_type.as_str());
+    let source = decode_stream(reader, Some(cached.byte_len), hint, mime)?;
+    let position = source.position_tracker();
+    let duration_ms = source
+        .total_duration()
+        .map(|d| d.as_secs_f64() * 1000.0)
+        .filter(|d| d.is_finite() && *d > 0.0);
+    Ok(PreparedAudio {
+        source: Some(source),
+        position: Some(position),
+        duration_ms,
+        cancel: None,
+        download_finished: true,
+    })
+}
+
+fn open_and_decode(
+    client: &NetEaseClient,
+    track_uri: &str,
+    quality: AudioQuality,
+    resolved: &StreamResolution,
+    on_download_done: Option<Box<dyn FnOnce(bool) + Send>>,
+) -> Result<PreparedAudio, EngineError> {
+    let stream = client.open_audio_stream_with_cache(
+        &resolved.url,
+        MAX_AUDIO_BYTES,
+        Some((track_uri, quality, &resolved.tier)),
+        on_download_done,
+    )?;
     let cancel = stream.cancel.clone();
     match decode_stream(
-        stream.reader,
+        AudioStreamReader::Progressive(stream.reader),
         stream.byte_len,
         stream.hint.as_deref(),
         stream.mime_type.as_deref(),
     ) {
-        Ok(source) => Ok(PreparedAudio {
-            source: Some(source),
-            cancel: Some(cancel),
-        }),
+        Ok(source) => {
+            let position = source.position_tracker();
+            let duration_ms = source
+                .total_duration()
+                .map(|d| d.as_secs_f64() * 1000.0)
+                .filter(|d| d.is_finite() && *d > 0.0);
+            Ok(PreparedAudio {
+                source: Some(source),
+                position: Some(position),
+                duration_ms,
+                cancel: Some(cancel),
+                download_finished: false,
+            })
+        }
         Err(e) => {
             cancel.cancel();
             Err(e)
@@ -244,27 +404,66 @@ fn open_and_decode(client: &NetEaseClient, url: &str) -> Result<PreparedAudio, E
     }
 }
 
-/// Resolves the track stream URL and opens a progressive decoder, retrying once if a cached CDN URL failed.
+/// Checks the disk audio cache first, then resolves the stream URL and opens a progressive decoder,
+/// retrying once if a cached CDN URL failed.
 pub fn prepare_track_audio(
     client: &NetEaseClient,
     track_uri: &str,
     need_audio: bool,
     is_cancelled: &dyn Fn() -> bool,
+    on_download_done: Option<Arc<dyn Fn(bool) + Send + Sync>>,
 ) -> Result<PreparedAudio, EngineError> {
     if is_cancelled() {
         return Err(EngineError::new(ErrorCode::Internal, "音频加载已取消"));
     }
-    let stream_url = client.stream_url(track_uri)?;
+
+    // 1. Offline disk cache hit at current quality skips both stream URL resolution and HTTP download.
+    if let Some(cached) = client.lookup_cached_audio(track_uri) {
+        if !need_audio {
+            return Ok(PreparedAudio {
+                source: None,
+                position: None,
+                duration_ms: None,
+                cancel: None,
+                download_finished: true,
+            });
+        }
+        match open_cached_audio(&cached) {
+            Ok(prepared) => return Ok(prepared),
+            Err(err) => {
+                warn!("cached audio decode failed for {track_uri}, falling back to stream: {err}");
+                client.invalidate_audio_cache(track_uri);
+            }
+        }
+    }
+
+    if is_cancelled() {
+        return Err(EngineError::new(ErrorCode::Internal, "音频加载已取消"));
+    }
+
+    let requested_quality = client.quality();
+    let resolved = client.stream_url_with_tier(track_uri)?;
     if !need_audio {
         return Ok(PreparedAudio {
             source: None,
+            position: None,
+            duration_ms: None,
             cancel: None,
+            download_finished: true,
         });
     }
     if is_cancelled() {
         return Err(EngineError::new(ErrorCode::Internal, "音频加载已取消"));
     }
-    match open_and_decode(client, &stream_url) {
+
+    let make_cb = || -> Option<Box<dyn FnOnce(bool) + Send>> {
+        on_download_done.as_ref().map(|cb| {
+            let cb = Arc::clone(cb);
+            Box::new(move |clean: bool| cb(clean)) as Box<dyn FnOnce(bool) + Send>
+        })
+    };
+
+    match open_and_decode(client, track_uri, requested_quality, &resolved, make_cb()) {
         Ok(prepared) => Ok(prepared),
         Err(first_err) => {
             // If a cached CDN URL expired or failed, invalidate and resolve a fresh stream URL once.
@@ -272,13 +471,21 @@ pub fn prepare_track_audio(
             if is_cancelled() {
                 return Err(first_err);
             }
-            let fresh_url = client.stream_url(track_uri)?;
-            if fresh_url == stream_url || is_cancelled() {
+            let fresh = client.stream_url_with_tier(track_uri)?;
+            if fresh.url == resolved.url || is_cancelled() {
                 return Err(first_err);
             }
-            open_and_decode(client, &fresh_url)
+            open_and_decode(client, track_uri, requested_quality, &fresh, make_cb())
         }
     }
+}
+
+struct PublishedSync {
+    position_ms: f64,
+    wall_ms: f64,
+    playing: bool,
+    buffering: bool,
+    can_previous: bool,
 }
 
 /// Native player manager.
@@ -286,6 +493,8 @@ pub struct PlayerManager {
     client: Arc<NetEaseClient>,
     stream_state: Option<StreamState>,
     active_stream_cancel: Option<StreamCancelHandle>,
+    active_pos: Option<Arc<PositionTracker>>,
+    last_sync: Option<PublishedSync>,
     queue: Vec<Track>,
     queue_index: usize,
     next_shuffle_index: Option<usize>,
@@ -326,6 +535,8 @@ impl PlayerManager {
             client,
             stream_state,
             active_stream_cancel: None,
+            active_pos: None,
+            last_sync: None,
             queue: Vec::new(),
             queue_index: 0,
             next_shuffle_index: None,
@@ -398,6 +609,7 @@ impl PlayerManager {
     /// Cancels any in-flight track load or active audio stream and stops playback.
     pub fn cancel_pending_load(&mut self) -> u64 {
         self.cancel_active_stream();
+        self.active_pos = None;
         if let Some(ref st) = self.stream_state {
             st.player.stop();
         }
@@ -422,21 +634,48 @@ impl PlayerManager {
         load_id
     }
 
+    /// Returns whether playback is currently waiting for track loading or network buffering.
+    pub fn is_buffering(&self) -> bool {
+        self.loading
+            || (self.playing
+                && self
+                    .active_stream_cancel
+                    .as_ref()
+                    .is_some_and(StreamCancelHandle::is_buffering))
+    }
+
     /// Current playback position in milliseconds.
     pub fn position_ms(&self) -> f64 {
         if self.loading {
             return self.pending_seek_ms.unwrap_or(0.0);
         }
+        if let Some(ref tracker) = self.active_pos {
+            return tracker.ms();
+        }
         if self.playing {
-            if let Some(ref st) = self.stream_state {
-                return st.player.get_pos().as_millis() as f64;
-            }
             if let Some(started) = self.play_started_at {
                 let elapsed = started.elapsed().as_millis() as f64;
                 return self.position_ms + elapsed;
             }
         }
         self.position_ms
+    }
+
+    fn clamped_position_ms(&self) -> f64 {
+        let pos = self.position_ms().max(0.0);
+        let duration = self.current_track.as_ref().map_or(0.0, |t| t.duration_ms);
+        if duration > 0.0 { pos.min(duration) } else { pos }
+    }
+
+    /// Records the last player snapshot published to the UI so `tick()` can detect drift.
+    pub fn record_published(&mut self, state: &Player) {
+        self.last_sync = Some(PublishedSync {
+            position_ms: state.position_ms,
+            wall_ms: state.at,
+            playing: state.playing,
+            buffering: state.buffering,
+            can_previous: state.can_previous,
+        });
     }
 
     /// Builds the `Player` state object.
@@ -455,8 +694,9 @@ impl PlayerManager {
                 (String::new(), String::new(), String::new(), String::new(), String::new(), 0.0)
             };
 
+        let position_ms = self.clamped_position_ms();
         let can_next = self.queue.len() > 1;
-        let can_previous = self.queue.len() > 1 || self.position_ms() > 3000.0;
+        let can_previous = self.queue.len() > 1 || position_ms > 3000.0;
 
         Player {
             title,
@@ -466,8 +706,9 @@ impl PlayerManager {
             track_uri,
             context_href: self.context_href.clone(),
             playing: self.playing,
+            buffering: self.is_buffering(),
             can_play: true,
-            position_ms: self.position_ms().min(duration_ms),
+            position_ms,
             duration_ms,
             at: now_millis(),
             play_mode: self.play_mode,
@@ -536,31 +777,41 @@ impl PlayerManager {
             return false;
         }
         self.loading = false;
+        if let (Some(track), Some(decoded_ms)) = (self.current_track.as_mut(), prepared.duration_ms) {
+            if track.duration_ms <= 0.0 && decoded_ms > 0.0 {
+                track.duration_ms = decoded_ms;
+            }
+        }
         let seek_ms = self.pending_seek_ms.take();
         if let Some(ref mut st) = self.stream_state {
             st.player.stop();
-            if let Some(source) = prepared.source {
-                st.player.append(source);
-            }
             st.player.set_volume(if self.muted { 0.0 } else { self.volume as f32 });
-            if let Some(ms) = seek_ms {
-                let dur = Duration::from_millis(ms as u64);
-                let _ = st.player.try_seek(dur);
-                self.position_ms = ms;
-            }
             if self.playing {
                 st.player.play();
             } else {
                 st.player.pause();
             }
+            self.active_pos = prepared.position;
+            if let Some(source) = prepared.source {
+                st.player.append(source);
+                if let Some(ms) = seek_ms {
+                    let dur = Duration::from_millis(ms as u64);
+                    if let Err(e) = st.player.try_seek(dur) {
+                        warn!("deferred seek to {ms}ms failed: {e}");
+                    }
+                }
+            }
             self.active_stream_cancel = prepared.cancel;
+            self.position_ms = self
+                .active_pos
+                .as_ref()
+                .map_or(seek_ms.unwrap_or(0.0), |pos| pos.ms());
         } else {
             if let Some(cancel) = prepared.cancel {
                 cancel.cancel();
             }
-            if let Some(ms) = seek_ms {
-                self.position_ms = ms;
-            }
+            self.active_pos = None;
+            self.position_ms = seek_ms.unwrap_or(0.0);
         }
         self.play_started_at = if self.playing { Some(Instant::now()) } else { None };
         true
@@ -585,10 +836,13 @@ impl PlayerManager {
         (self.queue_index + 1 + (now_millis() as usize % (len - 1))) % len
     }
 
-    /// Computes and returns the URI of the next likely playable track for background URL prefetch.
+    /// Computes and returns the URI of the next likely playable track for background audio prefetch.
     pub fn peek_upcoming_track_uri(&mut self) -> Option<String> {
         let len = self.queue.len();
-        if len <= 1 {
+        if len <= 1
+            || self.play_mode == PlayMode::RepeatOne
+            || self.client.cache().audio_limit_bytes() == 0
+        {
             return None;
         }
         let has_marked_playable = self.queue.iter().any(|t| t.playable);
@@ -608,7 +862,7 @@ impl PlayerManager {
         let mut idx = candidate;
         for _ in 0..len {
             if !has_marked_playable || self.queue[idx].playable {
-                if !self.client.has_fresh_stream_url(&self.queue[idx].uri) {
+                if !self.client.is_audio_cached(&self.queue[idx].uri) {
                     return Some(self.queue[idx].uri.clone());
                 }
                 return None;
@@ -665,7 +919,7 @@ impl PlayerManager {
             return Ok(());
         };
         let need_audio = self.has_audio_sink();
-        match prepare_track_audio(&self.client, &track.uri, need_audio, &|| false) {
+        match prepare_track_audio(&self.client, &track.uri, need_audio, &|| false, None) {
             Ok(prepared) => {
                 self.finish_track_load(load_id, prepared);
                 Ok(())
@@ -691,7 +945,7 @@ impl PlayerManager {
         let need_audio = self.has_audio_sink();
         let mut active_id = load_id;
         loop {
-            match prepare_track_audio(&self.client, &track.uri, need_audio, &|| false) {
+            match prepare_track_audio(&self.client, &track.uri, need_audio, &|| false, None) {
                 Ok(prepared) => {
                     self.finish_track_load(active_id, prepared);
                     return Ok(());
@@ -862,7 +1116,11 @@ impl PlayerManager {
         if !ms.is_finite() {
             return Err(EngineError::new(ErrorCode::Shape, "无效的播放位置"));
         }
-        let ms = ms.clamp(0.0, track.duration_ms.max(0.0));
+        let ms = if track.duration_ms > 0.0 {
+            ms.clamp(0.0, track.duration_ms)
+        } else {
+            ms.max(0.0)
+        };
         if self.loading {
             self.pending_seek_ms = Some(ms);
             self.position_ms = ms;
@@ -870,11 +1128,13 @@ impl PlayerManager {
         }
         let dur = Duration::from_millis(ms as u64);
         if let Some(ref st) = self.stream_state {
-            st.player
-                .try_seek(dur)
-                .map_err(|e| EngineError::new(ErrorCode::Internal, format!("无法调整播放进度: {e}")))?;
+            if self.active_pos.is_some() && !st.player.empty() {
+                st.player
+                    .try_seek(dur)
+                    .map_err(|e| EngineError::new(ErrorCode::Internal, format!("无法调整播放进度: {e}")))?;
+            }
         }
-        self.position_ms = ms;
+        self.position_ms = self.active_pos.as_ref().map_or(ms, |pos| pos.ms());
         if self.playing {
             self.play_started_at = Some(Instant::now());
         }
@@ -937,13 +1197,19 @@ impl PlayerManager {
         Ok(())
     }
 
-    /// Ticks the player state, reporting whether playback ended or repeated.
+    /// Ticks the player state, reporting whether playback ended, repeated, or drifted.
     pub fn tick(&mut self) -> TickAction {
         if !self.playing || self.loading {
             return TickAction::None;
         }
         let ended = if let Some(ref st) = self.stream_state {
-            st.player.empty()
+            if self.active_pos.is_some() {
+                st.player.empty()
+            } else if let Some(ref t) = self.current_track {
+                self.position_ms() >= t.duration_ms && t.duration_ms > 0.0
+            } else {
+                false
+            }
         } else if let Some(ref t) = self.current_track {
             self.position_ms() >= t.duration_ms && t.duration_ms > 0.0
         } else {
@@ -955,6 +1221,26 @@ impl PlayerManager {
                 return TickAction::ReplayCurrent;
             }
             return TickAction::Ended;
+        }
+
+        let buffering = self.is_buffering();
+        let actual = self.clamped_position_ms();
+        let can_previous = self.queue.len() > 1 || actual > 3000.0;
+        if let Some(ref sync) = self.last_sync {
+            if sync.buffering != buffering || sync.can_previous != can_previous {
+                return TickAction::Changed;
+            }
+            let duration = self.current_track.as_ref().map_or(0.0, |t| t.duration_ms);
+            let expected = if sync.playing && !sync.buffering {
+                let elapsed = (now_millis() - sync.wall_ms).max(0.0);
+                let raw = sync.position_ms + elapsed;
+                if duration > 0.0 { raw.min(duration) } else { raw }
+            } else {
+                sync.position_ms
+            };
+            if (actual - expected).abs() >= POSITION_DRIFT_MS {
+                return TickAction::Changed;
+            }
         }
         TickAction::None
     }
@@ -974,12 +1260,27 @@ mod tests {
             }
         }
         let mut source = decode_audio(wav).unwrap();
+        let tracker = source.position_tracker();
+        assert_eq!(tracker.ms(), 0.0);
 
+        // Consume 512 samples (64 ms at 8 kHz mono) and verify tracked position advances.
         assert!(source.next().unwrap() > 0.0);
+        for _ in 1..512 {
+            source.next().unwrap();
+        }
+        assert!((tracker.ms() - 64.0).abs() < 1.0, "expected ~64ms, got {}", tracker.ms());
+
         source.try_seek(Duration::from_millis(750)).unwrap();
+        assert!((tracker.ms() - 750.0).abs() < 1.0, "expected ~750ms, got {}", tracker.ms());
         assert!(source.next().unwrap() < 0.0);
+
         source.try_seek(Duration::from_millis(250)).unwrap();
+        assert!((tracker.ms() - 250.0).abs() < 1.0, "expected ~250ms, got {}", tracker.ms());
         assert!(source.next().unwrap() > 0.0);
+
+        // Seeking past the track's total duration clamps tracked position to the end.
+        source.try_seek(Duration::from_millis(5_000)).unwrap();
+        assert!((tracker.ms() - 1_000.0).abs() < 1.0, "expected ~1000ms, got {}", tracker.ms());
     }
 
     #[test]
@@ -1061,7 +1362,10 @@ mod tests {
             load_id,
             PreparedAudio {
                 source: None,
+                position: None,
+                duration_ms: None,
                 cancel: None,
+                download_finished: true,
             }
         ));
         assert!(!manager.loading);
@@ -1102,13 +1406,21 @@ mod tests {
             })
             .collect();
 
+        let empty_audio = || PreparedAudio {
+            source: None,
+            position: None,
+            duration_ms: None,
+            cancel: None,
+            download_finished: true,
+        };
+
         let SwitchPlan::Load { load_id, .. } = manager
             .prepare_context("netease:playlist:1", Some("netease:track:4"), tracks)
             .unwrap()
         else {
             panic!("expected SwitchPlan::Load");
         };
-        manager.finish_track_load(load_id, PreparedAudio { source: None, cancel: None });
+        manager.finish_track_load(load_id, empty_audio());
         assert_eq!(manager.state().play_mode, PlayMode::RepeatAll);
         assert!(manager.state().can_next);
         assert!(manager.state().can_previous);
@@ -1118,12 +1430,12 @@ mod tests {
             panic!("expected wrap to first track");
         };
         assert_eq!(track.uri, "netease:track:1");
-        manager.finish_track_load(load_id, PreparedAudio { source: None, cancel: None });
+        manager.finish_track_load(load_id, empty_audio());
         let SwitchPlan::Load { load_id, track, .. } = manager.prepare_previous().unwrap() else {
             panic!("expected wrap to last track");
         };
         assert_eq!(track.uri, "netease:track:4");
-        manager.finish_track_load(load_id, PreparedAudio { source: None, cancel: None });
+        manager.finish_track_load(load_id, empty_audio());
 
         // RepeatOne replays on tick() end, while manual Next still advances.
         manager.set_play_mode(PlayMode::RepeatOne).unwrap();
@@ -1134,7 +1446,7 @@ mod tests {
             panic!("expected manual next in RepeatOne");
         };
         assert_eq!(track.uri, "netease:track:1");
-        manager.finish_track_load(load_id, PreparedAudio { source: None, cancel: None });
+        manager.finish_track_load(load_id, empty_audio());
 
         // Shuffle records history so Previous returns to the previous track.
         manager.set_play_mode(PlayMode::Shuffle).unwrap();
@@ -1142,7 +1454,7 @@ mod tests {
             panic!("expected shuffled next");
         };
         assert_ne!(shuffled.uri, "netease:track:1");
-        manager.finish_track_load(load_id, PreparedAudio { source: None, cancel: None });
+        manager.finish_track_load(load_id, empty_audio());
         let SwitchPlan::Load { track: back, .. } = manager.prepare_previous().unwrap() else {
             panic!("expected previous from shuffle history");
         };
@@ -1153,5 +1465,193 @@ mod tests {
         assert!(manager.shuffle_history.is_empty());
 
         let _ = std::fs::remove_dir_all(data);
+    }
+
+    #[test]
+    fn track_switch_resets_position_populates_missing_duration_and_detects_drift() {
+        let data = std::env::temp_dir().join(format!("nsh-music-progress-sync-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&data);
+        std::fs::create_dir_all(&data).unwrap();
+        let client = Arc::new(NetEaseClient::new(&data));
+        let mut manager = PlayerManager::new(client);
+        manager.stream_state = None;
+
+        let tracks = vec![
+            Track {
+                uri: "netease:track:10".to_string(),
+                name: "First".to_string(),
+                duration_ms: 180_000.0,
+                playable: true,
+                ..Track::default()
+            },
+            Track {
+                uri: "netease:track:20".to_string(),
+                name: "Second".to_string(),
+                duration_ms: 0.0,
+                playable: true,
+                ..Track::default()
+            },
+        ];
+
+        // While loading track 1, buffering is true and position stays at 0.
+        let SwitchPlan::Load { load_id, .. } = manager
+            .prepare_context("netease:playlist:7", Some("netease:track:10"), tracks)
+            .unwrap()
+        else {
+            panic!("expected SwitchPlan::Load");
+        };
+        let loading_state = manager.state();
+        assert!(loading_state.playing);
+        assert!(loading_state.buffering);
+        assert_eq!(loading_state.position_ms, 0.0);
+
+        // Simulate track 1 reaching the end (180s).
+        let tracker1 = Arc::new(PositionTracker::new());
+        manager.finish_track_load(
+            load_id,
+            PreparedAudio {
+                source: None,
+                position: Some(Arc::clone(&tracker1)),
+                duration_ms: Some(180_000.0),
+                cancel: None,
+                download_finished: true,
+            },
+        );
+        manager.active_pos = Some(Arc::clone(&tracker1));
+        tracker1.set_us(180_000_000);
+        assert_eq!(manager.position_ms(), 180_000.0);
+
+        // Advance to track 2 (which has missing metadata duration): new tracker starts at 0,
+        // never inheriting track 1's 180s position, and decoder duration fills in the 0 metadata.
+        let SwitchPlan::Load { load_id: load2, .. } = manager.prepare_next().unwrap() else {
+            panic!("expected second track load");
+        };
+        assert!(manager.state().buffering);
+        assert_eq!(manager.state().position_ms, 0.0);
+
+        let tracker2 = Arc::new(PositionTracker::new());
+        manager.finish_track_load(
+            load2,
+            PreparedAudio {
+                source: None,
+                position: Some(Arc::clone(&tracker2)),
+                duration_ms: Some(210_000.0),
+                cancel: None,
+                download_finished: true,
+            },
+        );
+        manager.active_pos = Some(Arc::clone(&tracker2));
+        let started = manager.state();
+        assert!(!started.buffering);
+        assert_eq!(started.position_ms, 0.0);
+        assert_eq!(started.duration_ms, 210_000.0);
+        manager.record_published(&started);
+
+        // Without drift, tick() stays quiet.
+        assert_eq!(manager.tick(), TickAction::None);
+
+        // Simulate wall clock moving 2s ahead while decoder stayed at 0 (stall / wake from sleep).
+        if let Some(ref mut sync) = manager.last_sync {
+            sync.wall_ms -= 2_000.0;
+        }
+        assert_eq!(manager.tick(), TickAction::Changed);
+
+        // Publishing the resynced snapshot clears the drift condition.
+        let resynced = manager.state();
+        manager.record_published(&resynced);
+        assert_eq!(manager.tick(), TickAction::None);
+
+        let _ = std::fs::remove_dir_all(data);
+    }
+
+    #[test]
+    fn cached_audio_plays_offline_and_respects_prefetch_rules() {
+        use crate::music::cache::{CacheStore, CommitAudioRequest};
+
+        let base = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target/agents/tmp")
+            .join(format!("player-audio-cache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let data = base.join("data");
+        let cache_dir = base.join("cache");
+        std::fs::create_dir_all(&data).unwrap();
+
+        let cache = CacheStore::open(&cache_dir);
+        let client = Arc::new(NetEaseClient::new_with_cache(&data, Arc::clone(&cache)));
+        let active_quality = client.quality();
+
+        let mut wav = Vec::from(&b"RIFF\xA4\x3E\x00\x00WAVEfmt \x10\x00\x00\x00\x01\x00\x01\x00\x40\x1F\x00\x00\x80\x3E\x00\x00\x02\x00\x10\x00data\x80\x3E\x00\x00"[..]);
+        for sample in [4_096_i16, -4_096] {
+            for _ in 0..4_000 {
+                wav.extend_from_slice(&sample.to_le_bytes());
+            }
+        }
+        let part = cache.begin_audio_part("101", active_quality, "test").unwrap();
+        let part_path = part.path().to_path_buf();
+        std::fs::write(&part_path, &wav).unwrap();
+        cache
+            .commit_audio(
+                part,
+                CommitAudioRequest {
+                    track_id: "101".to_string(),
+                    requested_quality: active_quality,
+                    actual_tier: "exhigh".to_string(),
+                    ext: "wav".to_string(),
+                    mime_type: "audio/wav".to_string(),
+                    part_path,
+                    byte_len: wav.len() as u64,
+                    clear_gen: cache.audio_clear_gen(),
+                },
+            )
+            .unwrap();
+
+        // Offline unauthenticated client must resolve and decode track 101 solely from disk.
+        let prepared = prepare_track_audio(&client, "netease:track:101", true, &|| false, None).unwrap();
+        assert!(prepared.download_finished);
+        assert!(prepared.cancel.is_none());
+        let mut src = prepared.source.unwrap();
+        assert!((prepared.duration_ms.unwrap() - 1000.0).abs() < 5.0);
+        src.try_seek(Duration::from_millis(500)).unwrap();
+
+        // Different requested quality does not match the cached Exhigh entry.
+        assert!(client.set_quality(AudioQuality::Lossless));
+        assert!(client.lookup_cached_audio("netease:track:101").is_none());
+        assert!(client.set_quality(active_quality));
+        assert!(client.lookup_cached_audio("netease:track:101").is_some());
+
+        // Prefetch skips already-cached track 101 and honors RepeatOne.
+        let mut manager = PlayerManager::new(Arc::clone(&client));
+        let tracks = vec![
+            Track {
+                uri: "netease:track:100".to_string(),
+                name: "Start".to_string(),
+                playable: true,
+                ..Track::default()
+            },
+            Track {
+                uri: "netease:track:101".to_string(),
+                name: "Cached".to_string(),
+                playable: true,
+                ..Track::default()
+            },
+            Track {
+                uri: "netease:track:102".to_string(),
+                name: "Uncached".to_string(),
+                playable: true,
+                ..Track::default()
+            },
+        ];
+        let _ = manager
+            .prepare_context("netease:playlist:9", Some("netease:track:100"), tracks)
+            .unwrap();
+        assert_eq!(manager.peek_upcoming_track_uri(), None);
+
+        let _ = manager.prepare_next().unwrap();
+        assert_eq!(manager.peek_upcoming_track_uri(), Some("netease:track:102".to_string()));
+        manager.set_play_mode(PlayMode::RepeatOne).unwrap();
+        assert_eq!(manager.peek_upcoming_track_uri(), None);
+
+        let _ = std::fs::remove_dir_all(base);
     }
 }

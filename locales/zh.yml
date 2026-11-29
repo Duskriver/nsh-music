@@ -203,12 +203,22 @@ settings:
     title: 显示 FPS 监视器
     description: 显示界面帧率与渲染耗时统计。
   cache:
-    title: 本地页面缓存
-    empty: 缓存为空。
-    one: 本地已缓存 1 条记录。
-    other: "本地已缓存 %{count} 条记录。"
-    clear: 清除缓存
-    cleared: 本地缓存已清除。
+    audioTitle: 音频文件缓存
+    audioEmpty: 暂无已缓存的音频文件。
+    audioOne: "本地已缓存 1 首音频（%{used}）。"
+    audioOther: "本地已缓存 %{count} 首音频（%{used}）。"
+    audioClear: 清除音频
+    audioCleared: 音频缓存已清除。
+    limit: 音频缓存上限
+    limitDescription: 限制音频磁盘缓存与下一首预下载空间（0–8 GB）。设为 0 可关闭。
+    limitUsage: "已用 %{used} · 上限 %{limit} GB"
+    limitDisabled: 已关闭（0 GB 上限）
+    metaTitle: 页面与歌词缓存
+    metaEmpty: 暂无页面与歌词缓存。
+    metaOne: "本地已缓存 1 条数据（%{used} / 64 MB）。"
+    metaOther: "本地已缓存 %{count} 条数据（%{used} / 64 MB）。"
+    metaClear: 清除数据
+    metaCleared: 页面与歌词缓存已清除。
   account:
     notSignedIn: 未登录
     signedInDesc: 已登录网易云音乐账号。

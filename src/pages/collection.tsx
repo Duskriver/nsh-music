@@ -3,7 +3,7 @@
 // Each opened collection is a page of its own in the stack, with its own
 // list and scroll position.
 
-import { effect, List, type ListRef, reduceMotion, Text, untracked, View } from "nsh";
+import { computed, effect, List, type ListRef, reduceMotion, Text, untracked, View } from "nsh";
 import { t } from "../i18n";
 import { type Collection, kindOf } from "../backend/types";
 import { AppPage } from "../components/page";
@@ -19,9 +19,9 @@ import {
   SectionTitle,
   terminal,
 } from "../components/ui/controls";
-import { AFTER_REVEAL, createListWave, enter } from "../components/ui/motion";
+import { AFTER_REVEAL, createListWave, enterOn, type ListWave } from "../components/ui/motion";
 import { createListGroup, createListKeys, KEYS_VIEWABILITY, type ListGroup } from "../components/ui/list-keys";
-import { currentRoute, rootOpens } from "../nav";
+import { currentRoute, rootOpens, sidebarOpens } from "../nav";
 import {
   EmptyState,
   ErrorState,
@@ -45,12 +45,13 @@ function kindLabel(kind: string): string {
   }
 }
 
-function Header(props: { uri: string; data: Collection; entrance: boolean; group: ListGroup; reveal: () => void }) {
+function Header(props: { uri: string; data: Collection; entrance: boolean; wave: ListWave; group: ListGroup; reveal: () => void }) {
   // Its layers come in one after another: at once when the page shows
-  // straight away (cached), else as the skeleton gives way. Made once.
+  // straight away (cached) or is re-entered from the sidebar, else as the
+  // skeleton gives way. Made once.
   const start = untracked(() => (props.entrance ? 0 : AFTER_REVEAL));
   const intro = (preset: "zoomIn" | "fadeInUp", delay = 0) =>
-    untracked(() => (terminal ? undefined : enter(preset, start + delay)));
+    untracked(() => (terminal ? undefined : enterOn(preset, props.wave, delay, start + delay)));
   const coverIn = intro("zoomIn");
   // The words, each line on its own beat: the kind, then the name, then the
   // quieter lines under it.
@@ -139,16 +140,16 @@ function Header(props: { uri: string; data: Collection; entrance: boolean; group
 function Tracks(props: { uri: string; data: Collection; instant: boolean }) {
   // What plays is found among these when the player can't name it.
   effect(() => rememberTracks(props.uri, props.data.tracks));
-  const artist = () => props.data.header.kind === "artist";
+  const artist = computed(() => props.data.header.kind === "artist");
   // A playlist and Liked Songs can be sorted and shown compact; an album
   // and an artist's page keep their own order and look.
-  const sortable = () => props.data.header.kind === "playlist" || props.data.header.kind === "collection";
-  // The tracks in the chosen order; every row index below counts in it.
-  const tracks = () => (sortable() ? sortTracks(props.data.tracks, trackSort(), trackReversed()) : props.data.tracks);
-  const compact = () => sortable() && trackView() === "compact" && !terminal;
+  const sortable = computed(() => props.data.header.kind === "playlist" || props.data.header.kind === "collection");
+  // The tracks in the chosen order; memoized so List reads never re-sort on scroll.
+  const tracks = computed(() => (sortable() ? sortTracks(props.data.tracks, trackSort(), trackReversed()) : props.data.tracks));
+  const compact = computed(() => sortable() && trackView() === "compact" && !terminal);
   // A row's height, which the list's estimate and the keyboard's scroll use.
-  const rowSize = () => (compact() ? 36 : 48);
-  const showAlbum = () => wideTracks() && !artist();
+  const rowSize = computed(() => (compact() ? 36 : 48));
+  const showAlbum = computed(() => wideTracks() && !artist());
   // The rows wave in, top to bottom, when this page opens (not when it is
   // gone back to): at once when cached, as the skeleton fades when they
   // loaded. Rows scrolled to come in on their own.
@@ -158,9 +159,9 @@ function Tracks(props: { uri: string; data: Collection; instant: boolean }) {
         const route = currentRoute();
         return route.name === "collection" && route.uri === props.uri;
       },
-      // Liked Songs is a root on the phone: its tab chosen again enters it
-      // anew.
-      reenter: rootOpens,
+      // Liked Songs is a root on the phone, and sidebar switches re-enter
+      // collections already kept in the stack; going back with Back does not.
+      reenter: () => rootOpens() + sidebarOpens(),
       afterReveal: !props.instant,
     }),
   );
@@ -187,8 +188,8 @@ function Tracks(props: { uri: string; data: Collection; instant: boolean }) {
     group,
     order: () => 1,
     activate: play,
-    // Rows are 48pt; the player floats over the bottom of the page.
-    cover: { inset: playerOverlap, itemSize: 48 },
+    // The player floats over the bottom of the page.
+    cover: { inset: playerOverlap, itemSize: rowSize },
     start: () => tracks().findIndex((t) => isCurrentTrack(t.uri)),
   });
   return (
@@ -203,11 +204,15 @@ function Tracks(props: { uri: string; data: Collection; instant: boolean }) {
       focusable={keys.focusable()}
       onFocus={keys.onFocus}
       onBlur={keys.onBlur}
-      onViewableItemsChange={keys.onViewableItemsChange}
+      onScrollDragStart={() => wave.cancel()}
+      onViewableItemsChange={(info) => {
+        keys.onViewableItemsChange(info);
+        wave.onViewableItemsChange(info);
+      }}
       viewabilityConfig={KEYS_VIEWABILITY}
       header={() => (
         <View>
-          <Header uri={props.uri} data={props.data} entrance={props.instant} group={group} reveal={toTop} />
+          <Header uri={props.uri} data={props.data} entrance={props.instant} wave={wave} group={group} reveal={toTop} />
           <If when={sortable()}>
             <TrackSortMenu />
           </If>

@@ -11,7 +11,10 @@ test("typed t resolves English, Chinese, and interpolated placeholders", () => {
   expect(t("nav.home")).toBe("Home");
   expect(t("nav.home", { locale: "zh" })).toBe("首页");
   expect(t("account.userMenu", { name: "Ada" })).toBe("User menu: Ada");
-  expect(t("settings.cache.other", { count: 3, locale: "zh" })).toBe("本地已缓存 3 条记录。");
+  expect(t("settings.cache.metaOther", { count: 3, used: "1.2 MB", locale: "zh" })).toBe(
+    "本地已缓存 3 条数据（1.2 MB / 64 MB）。",
+  );
+  expect(t("settings.cache.audioOther", { count: 2, used: "18.0 MB" })).toBe("2 tracks cached (18.0 MB).");
 
   setLocale("zh-CN");
   expect(t("settings.title")).toBe("设置");

@@ -16,6 +16,11 @@ test("while paused, the position holds", () => {
   expect(positionAt(p, 1_009_000)).toBe(10_000);
 });
 
+test("while buffering, the position holds even though playing is true", () => {
+  const p = { ...sampled, playing: true, buffering: true };
+  expect(positionAt(p, 1_009_000)).toBe(10_000);
+});
+
 test("the position never passes the end, nor goes back before the sample", () => {
   const p = { ...sampled, playing: true };
   expect(positionAt(p, 1_000_000 + 120_000)).toBe(60_000);

@@ -69,19 +69,30 @@ function time(iso: string | undefined): number {
   return Number.isNaN(ms) ? -Infinity : ms;
 }
 
-/** Words in order, ignoring case, with a run of digits read as one number
- * ("c9" before "c10"). Done by hand: the engine's `localeCompare` takes no
- * options. */
-function words(a: string, b: string): number {
-  const parts = (text: string) => text.toLowerCase().match(/\d+|\D+/g) ?? [];
-  const left = parts(a);
-  const right = parts(b);
-  for (let i = 0; i < Math.min(left.length, right.length); i++) {
+type SortToken = string | number;
+
+/** Splits `text` once into lowercase non-digit runs and numeric runs for
+ * natural sorting (`"c9"` before `"c10"`). Done by hand: the engine's
+ * `localeCompare` takes no options. */
+function tokenize(text: string): SortToken[] {
+  const parts = text.toLowerCase().match(/\d+|\D+/g);
+  if (!parts) return [];
+  return parts.map((part) => (/^\d/.test(part) ? Number(part) : part));
+}
+
+function compareTokens(left: SortToken[], right: SortToken[]): number {
+  const len = Math.min(left.length, right.length);
+  for (let i = 0; i < len; i++) {
     const x = left[i];
     const y = right[i];
-    const bothNumbers = /^\d/.test(x) && /^\d/.test(y);
-    const order = bothNumbers ? Number(x) - Number(y) : x < y ? -1 : x > y ? 1 : 0;
-    if (order !== 0) return order;
+    if (typeof x === "number" && typeof y === "number") {
+      if (x !== y) return x - y;
+      continue;
+    }
+    const sx = String(x);
+    const sy = String(y);
+    if (sx < sy) return -1;
+    if (sx > sy) return 1;
   }
   return left.length - right.length;
 }
@@ -92,31 +103,30 @@ function words(a: string, b: string): number {
 export function sortTracks(tracks: Track[], order: TrackSort, reversed = false): Track[] {
   if (order === "custom") return tracks;
   const sign = reversed ? -1 : 1;
-  // Newest first by default; undated last whichever way it runs.
-  const byTime = (a: number, b: number): number => {
-    if (a === b) return 0;
-    if (a === -Infinity) return 1;
-    if (b === -Infinity) return -1;
-    return (b - a) * sign;
-  };
-  const compare = (a: Track, b: Track): number => {
-    switch (order) {
-      case "title":
-        return words(a.name, b.name) * sign;
-      case "artist":
-        return words(a.artists, b.artists) * sign;
-      case "album":
-        return words(a.album, b.album) * sign;
-      case "added":
-        return byTime(time(a.addedAt), time(b.addedAt));
-      case "release":
-        return byTime(time(a.releaseDate), time(b.releaseDate));
-      case "duration":
-        return (a.durationMs - b.durationMs) * sign;
-    }
-  };
+  // Pre-compute keys O(N) once before sorting (Schwartzian transform).
+  if (order === "added" || order === "release") {
+    const field = order === "added" ? "addedAt" : "releaseDate";
+    return tracks
+      .map((track, index) => ({ track, index, ms: time(track[field]) }))
+      .sort((a, b) => {
+        if (a.ms !== b.ms) {
+          if (a.ms === -Infinity) return 1;
+          if (b.ms === -Infinity) return -1;
+          return (b.ms - a.ms) * sign;
+        }
+        return a.index - b.index;
+      })
+      .map((entry) => entry.track);
+  }
+  if (order === "duration") {
+    return tracks
+      .map((track, index) => ({ track, index }))
+      .sort((a, b) => (a.track.durationMs - b.track.durationMs) * sign || a.index - b.index)
+      .map((entry) => entry.track);
+  }
+  const field = order === "title" ? "name" : order === "artist" ? "artists" : "album";
   return tracks
-    .map((track, index) => ({ track, index }))
-    .sort((a, b) => compare(a.track, b.track) || a.index - b.index)
+    .map((track, index) => ({ track, index, tokens: tokenize(track[field]) }))
+    .sort((a, b) => compareTokens(a.tokens, b.tokens) * sign || a.index - b.index)
     .map((entry) => entry.track);
 }

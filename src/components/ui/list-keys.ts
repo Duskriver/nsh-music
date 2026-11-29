@@ -29,7 +29,7 @@ const PAGE = 8;
  * covers the list's end (the floating player), its height and the size of
  * an item, so the items under it count as out of view and one brought to
  * the end lands clear of it. */
-function createViewport(cover?: { inset: () => number; itemSize: number }) {
+function createViewport(cover?: { inset: () => number; itemSize: number | (() => number) }) {
   let list: ListRef | null = null;
   let first = -1;
   let last = -1;
@@ -56,7 +56,8 @@ function createViewport(cover?: { inset: () => number; itemSize: number }) {
     },
     reveal(i: number) {
       const inset = cover ? untracked(cover.inset) : 0;
-      const covered = cover && inset > 0 ? Math.ceil(inset / cover.itemSize) : 0;
+      const itemSize = cover ? (typeof cover.itemSize === "function" ? untracked(cover.itemSize) : cover.itemSize) : 1;
+      const covered = cover && inset > 0 ? Math.ceil(inset / itemSize) : 0;
       if (!list || (first >= 0 && i >= first && i <= last - covered)) return;
       const before = first >= 0 && i < first;
       list.scrollToIndex({
@@ -178,8 +179,8 @@ export function createListGroup(
  * `pressed` when it is pressed. */
 export interface ListKeys {
   /** Whether item `index` has the keyboard's highlight (tracked): only while
-   * the list has the focus. */
-  isActive(index: number): boolean;
+   * the list has the focus (and skips reading `index` when blurred). */
+  isActive(index: number | (() => number)): boolean;
   /** Whether the list is a stop of Tab (tracked): bind it as `focusable`. In
    * a group, only the group's stop is. */
   focusable(): boolean;
@@ -217,7 +218,7 @@ export function createListKeys(options: {
   reveal?: () => void;
   /** What covers the list's end (the floating player): its height and an
    * item's size, so items under it are scrolled clear of it. */
-  cover?: { inset: () => number; itemSize: number };
+  cover?: { inset: () => number; itemSize: number | (() => number) };
 }): ListKeys {
   const vertical = (options.axis ?? "vertical") === "vertical";
   const focused = signal(false);
@@ -315,7 +316,7 @@ export function createListKeys(options: {
   }
 
   return {
-    isActive: (index) => focused() && active() === index,
+    isActive: (index) => focused() && active() === (typeof index === "function" ? index() : index),
     focusable: () => (options.group ? options.group.isStop(options.order?.() ?? 0) : true),
     ref(n) {
       node = n;

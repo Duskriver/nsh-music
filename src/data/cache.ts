@@ -1,275 +1,217 @@
-// A cache-first data layer: a query shows what was cached for its key at
-// once, loads it again, and keeps the cached value when loading fails.
-// Entries belong to one account (one account never sees another's), are
-// kept in `Storage` across launches (`{ savedAt, v }`, under a schema
-// version), are written only when they change, and the least recently used
-// go once there are more than `CAPACITY`.
+// Client cache facade over the native SQLite + disk audio store (and
+// `DemoBackend`'s in-memory equivalent): synchronous peeks eliminate skeleton
+// flashes on cached pages, stale entries revalidate silently in background via
+// `CacheUpdate` notifications, and `Storage` holds no cached pages.
 
-import { type Accessor, batch, resource, type Signal, signal, Storage } from "nsh";
+import { type Accessor, resource, type Signal, signal, Storage, untracked } from "nsh";
+import type { Backend, CacheEntryKind, CacheStats, CacheUpdate, CachedValue } from "../backend/types";
+import { backend } from "../state/engine";
 
-/** The version of the stored entries' shape; others are dropped. */
-export const SCHEMA = 1;
-/** The most entries kept, over every account. */
-export const CAPACITY = 60;
+export const GIB = 1024 * 1024 * 1024;
+export const MIB = 1024 * 1024;
+export const KIB = 1024;
 
-const ROOT = "cache:";
-const PREFIX = `${ROOT}v${SCHEMA}:`;
+export const AUDIO_CACHE_DEFAULT_GIB = 1;
+export const AUDIO_CACHE_MAX_GIB = 8;
+export const AUDIO_CACHE_STEP_GIB = 0.5;
+export const META_CACHE_LIMIT_BYTES = 64 * MIB;
 
-interface Entry {
-  savedAt: number;
-  v: unknown;
-  /** `v` as JSON, to tell whether a new value changed anything. */
-  json: string;
+const updateSignals = new Map<string, Signal<number>>();
+const updateHooks = new Set<(update: CacheUpdate) => void>();
+const metadataClearHooks = new Set<() => void>();
+
+function normalizeUpdateKey(kind: CacheEntryKind, key: string): string {
+  if (kind === "home" || kind === "library" || kind === "me" || kind === "likedSongs") return "";
+  return key;
 }
 
-/** Entries by storage key, least recently used first. */
-const entries = new Map<string, Entry>();
-/** Per-key reactive version signals so updating one entry never wakes unrelated queries. */
-const keyVersions = new Map<string, Signal<number>>();
-/** Tracks entry count changes for `cacheSize()`. */
-const sizeVersion = signal(0);
-const hydrated = signal(false);
-let hydration: Promise<void> | null = null;
+function updateMapKey(kind: CacheEntryKind, key: string): string {
+  return `${kind}\0${normalizeUpdateKey(kind, key)}`;
+}
 
-function keySignal(k: string): Signal<number> {
-  let s = keyVersions.get(k);
-  if (!s) {
-    s = signal(0);
-    keyVersions.set(k, s);
+/** Reactive revision counter bumped whenever `backend` reports an updated entry for `(kind, key)`. */
+export function cacheRevision(kind: CacheEntryKind, key = ""): Accessor<number> {
+  const k = updateMapKey(kind, key);
+  let sig = updateSignals.get(k);
+  if (!sig) {
+    sig = signal(0);
+    updateSignals.set(k, sig);
   }
-  return s;
+  return () => sig();
 }
 
-function bumpKey(k: string) {
-  keyVersions.get(k)?.update((v) => v + 1);
+/** Dispatches a `CacheUpdate` notification to any subscribers (exported for tests). */
+export function dispatchCacheUpdate(update: CacheUpdate): void {
+  const normalized: CacheUpdate = {
+    kind: update.kind,
+    key: normalizeUpdateKey(update.kind, update.key),
+  };
+  for (const hook of updateHooks) hook(normalized);
+  updateSignals.get(updateMapKey(normalized.kind, normalized.key))?.update((v) => v + 1);
 }
 
-function bumpAll(keys?: Iterable<string>) {
-  batch(() => {
-    if (keys) {
-      for (const k of keys) keyVersions.get(k)?.update((v) => v + 1);
-    } else {
-      for (const s of keyVersions.values()) s.update((v) => v + 1);
-    }
-    sizeVersion.update((v) => v + 1);
-  });
+backend.onCacheUpdate(dispatchCacheUpdate);
+
+/** Registers a hook invoked before revision signals bump on `CacheUpdate`. */
+export function onCacheEntryUpdated(hook: (update: CacheUpdate) => void): () => void {
+  updateHooks.add(hook);
+  return () => updateHooks.delete(hook);
 }
 
-function accountPrefix(account: string): string {
-  return `${PREFIX}${encodeURIComponent(account)}:`;
+/** Registers a hook invoked after `clearMetadataCache()` empties metadata/lyrics. */
+export function onMetadataCleared(hook: () => void): () => void {
+  metadataClearHooks.add(hook);
+  return () => metadataClearHooks.delete(hook);
 }
 
-function storageKey(account: string, key: string): string {
-  return accountPrefix(account) + key;
+/** Live usage and configured limits of the disk/SQLite cache (tracked). */
+export const cacheStats = (): CacheStats => backend.cacheStats();
+
+/** Total cached audio bytes on disk (tracked). */
+export const audioCacheBytes = (): number => backend.cacheStats().audioBytes;
+
+/** Number of cached audio tracks on disk (tracked). */
+export const audioCacheCount = (): number => backend.cacheStats().audioCount;
+
+/** Configured audio cache limit in GiB, snapped to 0.5 GiB steps (tracked). */
+export const audioCacheLimitGiB = (): number => {
+  const gib = backend.cacheStats().audioLimitBytes / GIB;
+  return Math.max(0, Math.min(AUDIO_CACHE_MAX_GIB, Math.round(gib / AUDIO_CACHE_STEP_GIB) * AUDIO_CACHE_STEP_GIB));
+};
+
+/** Total bytes used by cached pages and lyrics in SQLite (tracked). */
+export const metaCacheBytes = (): number => backend.cacheStats().metaBytes;
+
+/** Number of cached page metadata and lyrics entries in SQLite (tracked). */
+export const metaCacheCount = (): number => backend.cacheStats().metaCount;
+
+/** Deletes all cached audio files on disk. */
+export const clearAudioCache = (): Promise<void> => backend.clearAudioCache();
+
+/** Deletes all cached pages and lyrics in SQLite and in-memory mirrors. */
+export async function clearMetadataCache(): Promise<void> {
+  await backend.clearMetadataCache();
+  for (const hook of metadataClearHooks) hook();
 }
 
-/** An entry as Storage keeps it: `JSON.stringify({ savedAt, v })`, written
- * from the JSON the entry already has rather than serializing `v` again. */
-function stored(entry: Entry): string {
-  return `${storedHead(entry.savedAt)}${entry.json}}`;
+/** Updates and persists the audio disk cache limit in GiB (`0` disables audio caching and clears cached audio). */
+export function setAudioCacheLimitGiB(gib: number): Promise<void> {
+  const snapped = Math.max(0, Math.min(AUDIO_CACHE_MAX_GIB, Math.round(gib / AUDIO_CACHE_STEP_GIB) * AUDIO_CACHE_STEP_GIB));
+  return backend.setAudioCacheLimit(snapped * GIB);
 }
 
-/** What a stored entry starts with, up to `v`'s JSON. */
-function storedHead(savedAt: number): string {
-  return `{"savedAt":${JSON.stringify(savedAt)},"v":`;
+/** Formats a byte count cleanly for storage UI (`B`, `KB`, `MB`, `GB`). */
+export function formatCacheBytes(bytes: number): string {
+  const safe = Number.isFinite(bytes) && bytes > 0 ? bytes : 0;
+  if (safe < KIB) return `${Math.round(safe)} B`;
+  if (safe < MIB) return `${(safe / KIB).toFixed(1)} KB`;
+  if (safe < GIB) return `${(safe / MIB).toFixed(1)} MB`;
+  return `${(safe / GIB).toFixed(2)} GB`;
 }
 
-function persist(k: string, entry: Entry) {
-  Storage.setItem(k, stored(entry)).catch((error) =>
-    console.warn("nsh-music: the cache could not save an entry:", String(error)),
-  );
-}
-
-function forget(k: string) {
-  Storage.removeItem(k).catch(() => {});
-}
-
-function evict(): string[] {
-  const evicted: string[] = [];
-  while (entries.size > CAPACITY) {
-    const oldest = entries.keys().next().value as string;
-    entries.delete(oldest);
-    forget(oldest);
-    evicted.push(oldest);
-  }
-  return evicted;
-}
-
-/** Loads the stored entries once (later calls wait for the same load), and
- * drops entries of other schema versions. Queries wait for it: they read
- * nothing until it ends. Reads keys in parallel to minimize startup latency. */
-export function hydrate(): Promise<void> {
-  hydration ??= (async () => {
-    try {
-      const keys = await Storage.keys();
-      const validKeys: string[] = [];
-      for (const k of keys) {
-        if (!k.startsWith(ROOT)) continue;
-        if (!k.startsWith(PREFIX)) {
-          forget(k);
-          continue;
-        }
-        validKeys.push(k);
-      }
-      const rawPairs = await Promise.all(
-        validKeys.map(async (k) => [k, await Storage.getItem(k)] as const),
-      );
-      const loaded: [string, Entry][] = [];
-      for (const [k, raw] of rawPairs) {
-        try {
-          const parsed = raw ? (JSON.parse(raw) as { savedAt?: unknown; v?: unknown }) : null;
-          if (!parsed || typeof parsed.savedAt !== "number" || parsed.v === undefined) throw new Error("bad entry");
-          if (
-            k.endsWith(":library") &&
-            Array.isArray((parsed.v as { items?: unknown[] })?.items) &&
-            (parsed.v as { items: unknown[] }).items.length === 0
-          ) {
-            throw new Error("empty library entry");
-          }
-          // `v`'s JSON is the stored text after the head (as `stored` writes
-          // it): taken as it is, not serialized again (a large playlist
-          // costs QuickJS a stringify per entry at every launch).
-          const head = storedHead(parsed.savedAt);
-          const json = raw!.startsWith(head) && raw!.endsWith("}") ? raw!.slice(head.length, -1) : JSON.stringify(parsed.v);
-          loaded.push([k, { savedAt: parsed.savedAt, v: parsed.v, json }]);
-        } catch {
-          forget(k);
-        }
-      }
-      loaded.sort((a, b) => a[1].savedAt - b[1].savedAt);
-      // What loaded while hydrating is newer: keep it, after the stored ones.
-      const fresh = [...entries];
-      entries.clear();
-      for (const [k, entry] of loaded) entries.set(k, entry);
-      for (const [k, entry] of fresh) {
-        entries.delete(k);
-        entries.set(k, entry);
-      }
-      evict();
-    } catch (error) {
-      console.warn("nsh-music: the cache could not load:", String(error));
-    }
-    batch(() => {
-      hydrated.set(true);
-      for (const s of keyVersions.values()) s.update((v) => v + 1);
-      sizeVersion.update((v) => v + 1);
-    });
-  })();
-  return hydration;
-}
-
-/** Whether the stored entries are loaded (tracked where it is read). */
-export const cacheReady: Accessor<boolean> = () => hydrated();
-
-/** The cached value of `key` for `account` (tracked where it is read). */
-export function readCache<T>(account: string, key: string): T | undefined {
-  const k = storageKey(account, key);
-  keySignal(k)();
-  return entries.get(k)?.v as T | undefined;
-}
-
-/** Caches `value` for `key` of `account`: the most recently used entry. It
- * is saved only when it differs from the one cached. */
-export function writeCache(account: string, key: string, value: unknown): void {
-  const k = storageKey(account, key);
-  const json = JSON.stringify(value);
-  const existing = entries.get(k);
-  entries.delete(k);
-  if (existing && existing.json === json) {
-    entries.set(k, existing);
-    return;
-  }
-  const entry = { savedAt: Date.now(), v: value, json };
-  entries.set(k, entry);
-  persist(k, entry);
-  const evicted = evict();
-  batch(() => {
-    bumpKey(k);
-    for (const old of evicted) bumpKey(old);
-    if (!existing || evicted.length > 0) sizeVersion.update((v) => v + 1);
-  });
-}
-
-/** Forgets everything cached for `account`, in memory and in Storage. */
-export async function clearAccount(account: string): Promise<void> {
-  const prefix = accountPrefix(account);
-  const removed: string[] = [];
-  for (const k of [...entries.keys()]) {
-    if (k.startsWith(prefix)) {
-      entries.delete(k);
-      removed.push(k);
-    }
-  }
-  if (removed.length > 0) bumpAll(removed);
+/** Removes obsolete NSH `Storage` cache keys left over from earlier versions. */
+export async function cleanupLegacyCacheStorage(): Promise<void> {
   try {
     const keys = await Storage.keys();
-    await Promise.all(keys.filter((k) => k.startsWith(prefix)).map((k) => Storage.removeItem(k)));
-  } catch (error) {
-    console.warn("nsh-music: the cache could not clear an account:", String(error));
+    const stale = keys.filter(
+      (k) => k.startsWith("cache:") || k === "cacheLimitMiB" || k === "session:account",
+    );
+    await Promise.all(stale.map((k) => Storage.removeItem(k).catch(() => {})));
+  } catch {
+    // Best-effort cleanup only.
   }
 }
 
-/** Forgets every entry in memory (Storage keeps them); for tests. */
-export function clearMemory(): void {
-  entries.clear();
-  bumpAll();
-}
-
-/** The number of entries in memory (tracked where it is read). */
-export function cacheSize(): number {
-  sizeVersion();
-  return entries.size;
-}
-
-/** What a query loads: a key of an account, at an epoch (a new epoch loads
- * again, as after signing in or a new token). */
-export interface CacheSource {
-  account: string;
+/** Source passed into `nativeQuery`. */
+export interface QuerySource {
   key: string;
   epoch: number;
 }
 
-/** The state of a cache-first query. */
+/** The state of a cache-backed query. */
 export interface CachedQuery<T> {
-  /** The value for the current source: the loaded one, else the cached one. */
+  /** The value for the current source: loaded result or synchronous SQLite peek. */
   data: Accessor<T | undefined>;
-  /** Loading with nothing to show yet. */
+  /** Loading with nothing cached to show yet. */
   loading: Accessor<boolean>;
-  /** Loading again behind a value that shows. */
+  /** Re-fetching behind a value that is already shown. */
   refreshing: Accessor<boolean>;
-  /** Why the last load failed (any cached value still shows). */
+  /** Error from the last foreground fetch when any. */
   error: Accessor<unknown>;
-  /** Loads the current source again. */
+  /** Forces a fresh foreground fetch from the backend. */
   refetch(): void;
 }
 
-/** A cache-first query of `source()` (null: nothing to load). */
-export function cachedQuery<T>(
-  source: () => CacheSource | null,
-  fetcher: (key: string) => Promise<T>,
-): CachedQuery<T> {
-  const live = () => (hydrated() ? source() : null);
-  const loaded = resource(live, async (s) => {
-    const v = await fetcher(s.key);
-    writeCache(s.account, s.key, v);
-    return { account: s.account, key: s.key, v };
-  });
+/** Options to create a cache-backed query over SQLite / `DemoBackend`. */
+export interface NativeQueryOptions<T> {
+  source: () => QuerySource | null;
+  peek: (key: string) => CachedValue<T> | null;
+  fetcher: (key: string, force: boolean) => Promise<T>;
+  target: (key: string) => { kind: CacheEntryKind; key: string };
+  revalidator?: Pick<Backend, "revalidate">;
+  revision?: (kind: CacheEntryKind, key: string) => Accessor<number>;
+}
+
+/** A synchronous-peek + background-SWR query backed by Rust/Demo cache. */
+export function nativeQuery<T>(options: NativeQueryOptions<T>): CachedQuery<T> {
+  const { source, peek, fetcher, target } = options;
+  const revalidator = options.revalidator ?? backend;
+  const revOf = options.revision ?? cacheRevision;
+  let forceNextKey: string | null = null;
+
+  const loaded = resource(
+    () => {
+      const s = source();
+      if (!s) return null;
+      const ek = target(s.key);
+      return { key: s.key, epoch: s.epoch, rev: revOf(ek.kind, ek.key)() };
+    },
+    async (s) => {
+      const force = forceNextKey === s.key;
+      forceNextKey = null;
+      if (!force) {
+        const hit = peek(s.key);
+        if (hit) {
+          if (!hit.fresh) {
+            const ek = target(s.key);
+            void revalidator.revalidate(ek.kind, ek.key || null).catch((error) => {
+              console.warn("nsh-music: background revalidate failed:", String(error));
+            });
+          }
+          return { key: s.key, epoch: s.epoch, rev: s.rev, v: hit.data };
+        }
+      }
+      const v = await fetcher(s.key, force);
+      return { key: s.key, epoch: s.epoch, rev: s.rev, v };
+    },
+  );
+
   const data = (): T | undefined => {
     const s = source();
     if (!s) return undefined;
+    const ek = target(s.key);
+    const rev = revOf(ek.kind, ek.key)();
     const fresh = loaded();
-    if (fresh && fresh.account === s.account && fresh.key === s.key) return fresh.v;
-    return readCache<T>(s.account, s.key);
+    if (fresh && fresh.key === s.key && fresh.epoch === s.epoch && fresh.rev === rev) {
+      return fresh.v;
+    }
+    return peek(s.key)?.data;
   };
+
   const busy = () => {
     const state = loaded.state();
     return state === "pending" || state === "refreshing";
   };
+
   return {
     data,
-    loading: () => source() !== null && data() === undefined && (!hydrated() || busy() || loaded.state() === "unresolved"),
+    loading: () => source() !== null && data() === undefined && (busy() || loaded.state() === "unresolved"),
     refreshing: () => data() !== undefined && busy(),
     error: () => (loaded.state() === "errored" ? loaded.error() : undefined),
-    refetch: () => loaded.refetch(),
+    refetch: () => {
+      const cur = untracked(source);
+      if (cur) forceNextKey = cur.key;
+      loaded.refetch();
+    },
   };
 }

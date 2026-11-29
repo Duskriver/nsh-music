@@ -334,6 +334,9 @@ cards with hairline separators (`SettingGroup`, `SettingRow`) and controls from
 `src/components/ui/controls.tsx` (`SettingSwitch`, `SegmentedControl`,
 `ActionButton`, and the music light `Menu`).
 
+The Storage group shows native audio cache usage, a 0–8 GB audio cache limit slider (default 1 GB, covering downloaded tracks and next-track preload), and SQLite pages & lyrics cache usage (64 MB built-in limit).
+The chosen limit takes effect when the slider change ends.
+
 Motion inventory:
 - Page arrival / dismissal: cross-fade (`switchTo`) or stack slide (`open`), `base`.
 - Sections: staggered `fadeInUp` (55ms per group), disabled under reduced motion.
@@ -538,21 +541,22 @@ unliking dips the heart (0.95, 180ms). Nothing plays on a track change.
 - Skeletons pulse (each shape to half opacity and back, 1s ease-in-out),
   then fade out as the content fades in over them, 360ms ease-in-out (the
   reference's cross-blur is left out).
-- Rows (tracks, the library) enter in an irregular wave, top to bottom: each
-  fades in from the right (12–20pt), passing its place by 1pt before it
-  settles, over 405–475ms on `SMOOTH_OUT`. Turns are 55ms apart for the first
-  12 rows; each adds a fixed lag of up to 90ms, so neighbours can trade places
-  while the wave still flows. Cards rise the same way, left to right, the
-  first 8 taking turns; Home's sections start 55ms apart. The scatter is a
-  hash of the item's place: the same on every render.
+- Rows (tracks, the library) enter in an irregular wave, top to bottom, during
+  page opening: each fades in from the right (12–20pt), passing its place by
+  1pt before it settles, over 405–475ms on `SMOOTH_OUT`. Turns are 55ms apart
+  for the first 12 rows; each adds a fixed lag of up to 90ms, so neighbours
+  can trade places while the wave still flows. Cards rise the same way, left
+  to right, the first 8 taking turns; Home's sections start 55ms apart. The
+  scatter is a hash of the item's place: the same on every render.
 - Each cover flips open (`flipInY`, from −90° past 8° to rest, under a 600pt
   perspective), 120–220ms after its row or card, over 330–550ms.
-- The wave plays every time a page is entered (opened, returned to, shown
-  from cache); loaded content starts as the skeleton is half gone. Items
-  scrolled into view later come in on their own with up to 60ms jitter. Each
-  item comes in once per entry; a recycled cell, a re-render or a playback
-  tick plays nothing. Shared code: `WAVE`, `createListWave`,
-  `listItemEntrance` in `src/components/ui/motion.ts`.
+- The opening wave plays when a page is entered (opened, returned to, shown
+  from cache) or new search results arrive; loaded content starts as the
+  skeleton is half gone. Items scrolled into view later appear immediately at
+  rest, and settled cells detach their entrance transform styles so scrolling
+  long lists stays smooth; a recycled cell, a re-render or a playback tick
+  plays nothing. Shared code: `WAVE`, `createListWave`, `listItemEntrance` in
+  `src/components/ui/motion.ts`.
 
 ### Surfaces
 

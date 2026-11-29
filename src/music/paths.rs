@@ -1,4 +1,4 @@
-//! The platform data directory for the native music session.
+//! The platform data and cache directories for the native music session.
 
 use std::{
     fs,
@@ -7,19 +7,28 @@ use std::{
 
 pub const SESSION_FILE: &str = "netease-session.json";
 
-/// The app's data directory.
+/// The app's data and cache directories.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Paths {
     /// Where the native login session is stored.
     pub data: PathBuf,
+    /// Where cached pages, lyrics, and audio files are stored.
+    pub cache: PathBuf,
 }
 
 impl Paths {
-    /// Resolves the app's data directory and moves any earlier NetEase session into it.
+    /// Creates isolated data and cache directories under `root` (for tests).
+    pub fn with_root(root: impl Into<PathBuf>) -> Self {
+        let data = root.into();
+        let cache = data.join("cache");
+        Self { data, cache }
+    }
+
+    /// Resolves the app's data and cache directories and moves any earlier NetEase session into it.
     pub fn platform() -> Self {
         for key in ["NSH_MUSIC_DATA_DIR", "SPOTISH_DATA_DIR"] {
             if let Some(dir) = std::env::var_os(key).filter(|d| !d.is_empty()) {
-                return Self { data: dir.into() };
+                return Self::with_root(dir);
             }
         }
 
@@ -28,7 +37,9 @@ impl Paths {
         } else {
             (PathBuf::from(".nsh-music"), PathBuf::from(".spotish"))
         };
-        Self { data: migrate_session(current, &previous) }
+        let data = migrate_session(current, &previous);
+        let cache = default_cache_dir().unwrap_or_else(|| data.join("cache"));
+        Self { data, cache }
     }
 }
 
@@ -46,6 +57,22 @@ const DATA_DIR: &str = "nsh-music";
 
 fn data_root() -> Option<PathBuf> {
     if cfg!(target_os = "windows") { dirs::data_local_dir() } else { dirs::data_dir() }
+}
+
+fn default_cache_dir() -> Option<PathBuf> {
+    let base = dirs::cache_dir()?;
+    #[cfg(target_os = "macos")]
+    {
+        Some(base.join(DATA_DIR))
+    }
+    #[cfg(target_os = "windows")]
+    {
+        Some(base.join(DATA_DIR).join("cache"))
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        Some(base.join(DATA_DIR))
+    }
 }
 
 fn migrate_session(current: PathBuf, previous: &Path) -> PathBuf {

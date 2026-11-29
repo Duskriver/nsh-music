@@ -1,7 +1,8 @@
 //! Commands shared by the native session and the offline demo.
 
 use super::model::{
-    AudioQuality, Collection, CoverColor, EngineError, ErrorCode, Home, Library, Lyrics, Me, PlayMode, SearchResults,
+    AudioQuality, CacheEntryKind, Collection, CoverColor, EngineError, ErrorCode, Home, Library,
+    Lyrics, Me, PlayMode, SearchResults,
 };
 
 /// Typed result of an engine command, transferred directly without JSON round-trips.
@@ -93,14 +94,18 @@ impl CommandOutput {
 /// A request to the music engine.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Command {
-    Home,
+    Home { force: bool },
     Search(String),
-    Playlist(String),
-    Album(String),
-    Artist(String),
-    LikedSongs,
-    Library,
-    Me,
+    Playlist { uri: String, force: bool },
+    Album { uri: String, force: bool },
+    Artist { uri: String, force: bool },
+    LikedSongs { force: bool },
+    Library { force: bool },
+    Me { force: bool },
+    Revalidate { kind: CacheEntryKind, key: Option<String> },
+    ClearAudioCache,
+    ClearMetadataCache,
+    SetAudioCacheLimit(f64),
     Toggle,
     Play,
     Pause,
@@ -123,21 +128,25 @@ pub enum Command {
     /// The extracted color of a cover image.
     Colors(String),
     /// A track's lyrics, by its URI.
-    Lyrics(String),
+    Lyrics { uri: String, force: bool },
 }
 
 impl Command {
     /// The command name used in diagnostics.
     pub fn name(&self) -> &'static str {
         match self {
-            Command::Home => "home",
+            Command::Home { .. } => "home",
             Command::Search(_) => "search",
-            Command::Playlist(_) => "playlist",
-            Command::Album(_) => "album",
-            Command::Artist(_) => "artist",
-            Command::LikedSongs => "likedSongs",
-            Command::Library => "library",
-            Command::Me => "me",
+            Command::Playlist { .. } => "playlist",
+            Command::Album { .. } => "album",
+            Command::Artist { .. } => "artist",
+            Command::LikedSongs { .. } => "likedSongs",
+            Command::Library { .. } => "library",
+            Command::Me { .. } => "me",
+            Command::Revalidate { .. } => "revalidate",
+            Command::ClearAudioCache => "clearAudioCache",
+            Command::ClearMetadataCache => "clearMetadataCache",
+            Command::SetAudioCacheLimit(_) => "setAudioCacheLimit",
             Command::Toggle => "toggle",
             Command::Play => "play",
             Command::Pause => "pause",
@@ -152,7 +161,7 @@ impl Command {
             Command::PlayContext { .. } => "playContext",
             Command::PlayTrack(_) => "playTrack",
             Command::Colors(_) => "colors",
-            Command::Lyrics(_) => "lyrics",
+            Command::Lyrics { .. } => "lyrics",
         }
     }
 

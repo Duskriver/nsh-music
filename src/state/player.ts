@@ -18,6 +18,8 @@ import { askToSignIn, ready, signedIn } from "./session";
  * moment after its request is done (the backend wins), or a time limit. */
 interface Pending {
   change: Partial<PlayerState>;
+  /** The track this change targets (empty for track-independent settings). */
+  trackUri: string;
   started: number;
   settled: number | null;
 }
@@ -29,12 +31,43 @@ const SETTLE_GRACE = 1500;
 const PENDING_LIMIT = 8000;
 
 const pending = signal<Pending[]>([]);
+const seekDraft = signal<number | null>(null);
+const volumeDraft = signal<number | null>(null);
+
+/** Keys that belong to the currently loaded track and must be dropped on track switch. */
+const TRACK_KEYS = new Set<keyof PlayerState>([
+  "trackUri",
+  "contextUri",
+  "title",
+  "artist",
+  "album",
+  "artwork",
+  "durationMs",
+  "playing",
+  "buffering",
+  "positionMs",
+  "at",
+  "liked",
+]);
+
+function isTrackChange(change: Partial<PlayerState>): boolean {
+  return (Object.keys(change) as (keyof PlayerState)[]).some((k) => TRACK_KEYS.has(k));
+}
+
+function isPureSeek(change: Partial<PlayerState>): boolean {
+  const keys = Object.keys(change) as (keyof PlayerState)[];
+  return keys.length > 0 && keys.every((k) => k === "positionMs" || k === "at");
+}
 
 function agrees(state: PlayerState, change: Partial<PlayerState>): boolean {
+  const t = Date.now();
   for (const key of Object.keys(change) as (keyof PlayerState)[]) {
-    if (key === "at") continue;
+    if (key === "at" || key === "buffering") continue;
     if (key === "positionMs") {
-      if (Math.abs(positionAt(state, Date.now()) - (change.positionMs ?? 0)) > 2000) return false;
+      const actual = positionAt(state, t);
+      const expected = positionAt({ ...state, ...change }, t);
+      const raw = change.positionMs ?? 0;
+      if (Math.abs(actual - expected) > 2000 && Math.abs(actual - raw) > 2000) return false;
       continue;
     }
     if (state[key] !== change[key]) return false;
@@ -42,15 +75,23 @@ function agrees(state: PlayerState, change: Partial<PlayerState>): boolean {
   return true;
 }
 
+let lastBackendTrackUri = "";
+
 /** Drops the changes the backend has caught up with, or that are over. */
 function prune(): void {
-  const state = backend.player();
-  const now = Date.now();
+  const raw = backend.player();
+  const state = { ...EMPTY_PLAYER, ...raw };
+  const t = Date.now();
+  if (raw.trackUri && lastBackendTrackUri && raw.trackUri !== lastBackendTrackUri) {
+    seekDraft.set(null);
+  }
+  if (raw.trackUri) lastBackendTrackUri = raw.trackUri;
   const kept = pending().filter(
     (p) =>
-      !agrees({ ...EMPTY_PLAYER, ...state }, p.change) &&
-      now - p.started < PENDING_LIMIT &&
-      (p.settled === null || now - p.settled < SETTLE_GRACE),
+      !(p.trackUri && state.trackUri && p.trackUri !== state.trackUri) &&
+      !agrees(state, p.change) &&
+      t - p.started < PENDING_LIMIT &&
+      (p.settled === null || t - p.settled < SETTLE_GRACE),
   );
   if (kept.length !== pending().length) pending.set(kept);
 }
@@ -103,12 +144,12 @@ export const player = computed<PlayerState>(() => named({ ...EMPTY_PLAYER, ...ba
 
 const now = signal(Date.now());
 
-// While playing, the clock ticks so the position moves on: once a second,
-// just as the shown second changes (the times show whole seconds; the bar
-// moves natively, `positionFill`).
+// While playing (and not buffering), the clock ticks so the position moves on:
+// once a second, just as the shown second changes (the times show whole seconds;
+// the bar moves natively, `positionFill`).
 effect(() => {
   const p = player();
-  if (!p.playing) return;
+  if (!p.playing || p.buffering) return;
   let timer: ReturnType<typeof setTimeout> | null = null;
   const tick = () => {
     const t = Date.now();
@@ -123,9 +164,6 @@ effect(() => {
     if (timer !== null) clearTimeout(timer);
   });
 });
-
-const seekDraft = signal<number | null>(null);
-const volumeDraft = signal<number | null>(null);
 
 /** The position to show: the drag in progress, else the player's (tracked).
  * While it plays it changes once a second (the shown second). */
@@ -146,8 +184,9 @@ effect(() => {
   const draft = seekDraft();
   const p = player();
   const duration = p.durationMs;
+  const buffering = Boolean(p.buffering);
   // Nothing about where it is changed (a heartbeat): it moves on as it is.
-  const anchor = `${draft}|${p.positionMs}|${p.at}|${p.playing}|${duration}`;
+  const anchor = `${draft}|${p.trackUri}|${p.positionMs}|${p.at}|${p.playing}|${buffering}|${duration}`;
   if (anchor === fillAnchor) return;
   fillAnchor = anchor;
   // As the slider shows `position()` over `max(1, duration)`: held to 0..1.
@@ -157,13 +196,13 @@ effect(() => {
   fillRun?.stop();
   fillRun = null;
   positionFill.set(from);
-  if (draft === null && p.playing && duration > 0 && from < 1) {
+  if (draft === null && p.playing && !buffering && duration > 0 && from < 1) {
     // To the end, then held there, as one animation that does not end by
     // itself (as a spinner's): what waits for animations to finish (a
     // test's step) does not wait for the song to end.
     fillRun = Animated.loop(
       Animated.sequence([
-        Animated.timing(positionFill, { toValue: 1, duration: duration - at, easing: Easing.linear }),
+        Animated.timing(positionFill, { toValue: 1, duration: Math.max(1, duration - at), easing: Easing.linear }),
         Animated.delay(HOLD_MS),
       ]),
       { resetBeforeIteration: false },
@@ -227,14 +266,25 @@ function allowed(): boolean {
   return true;
 }
 
+/** Drops track-scoped pending edits (such as seeks or play/pause) before switching tracks. */
+function clearTrackPending(): void {
+  seekDraft.set(null);
+  const kept = pending().filter((p) => !isTrackChange(p.change));
+  if (kept.length !== pending().length) pending.set(kept);
+}
+
 /** Sends a control, showing `change` until the backend answers; a failure
  * drops `change` (where no later control replaced it) and says so. */
 function send(change: Partial<PlayerState>, action: () => Promise<void>, failure: MessageId = "playFailed"): void {
   if (!allowed()) return;
   // On screen first, in the same frame as the press; the request goes out
   // at once alongside.
-  const entry: Pending | null = Object.keys(change).length > 0 ? { change, started: Date.now(), settled: null } : null;
-  if (entry) pending.update((list) => [...list, entry]);
+  const trackUri = change.trackUri ?? (isTrackChange(change) ? untracked(() => player().trackUri) : "");
+  const entry: Pending | null = Object.keys(change).length > 0 ? { change, trackUri, started: Date.now(), settled: null } : null;
+  if (entry) {
+    const replaceSeek = isPureSeek(change);
+    pending.update((list) => [...(replaceSeek ? list.filter((p) => !isPureSeek(p.change)) : list), entry]);
+  }
   action().then(
     () => {
       if (!entry) return;
@@ -268,10 +318,12 @@ export function pause(): void {
 }
 
 export function next(): void {
+  clearTrackPending();
   send({}, () => backend.next());
 }
 
 export function previous(): void {
+  clearTrackPending();
   send({}, () => backend.previous());
 }
 
@@ -282,8 +334,10 @@ export function dragSeek(ms: number): void {
 
 /** Seeks to `ms` (the drag ended there). */
 export function seek(ms: number): void {
-  seekDraft.set(null);
+  // Record the optimistic position before clearing the drag draft so `positionFill`
+  // never flashes back to the pre-drag position between the two updates.
   send({ positionMs: ms, at: Date.now() }, () => backend.seek(ms));
+  seekDraft.set(null);
 }
 
 /** The volume drag moved: shown, not sent. */
@@ -343,7 +397,7 @@ function persistSetting<K extends keyof PlayerState>(
   action: () => Promise<void>,
 ): void {
   if (!ready()) return;
-  const entry: Pending = { change, started: Date.now(), settled: null };
+  const entry: Pending = { change, trackUri: "", started: Date.now(), settled: null };
   pending.update((list) => [...list, entry]);
   Storage.setItem(storageKey, value).catch(() => {});
   action().then(
@@ -397,25 +451,36 @@ export function toggleLike(): void {
  * actually plays. */
 function picked(trackUri: string, contextUri: string, track?: Track): Partial<PlayerState> {
   lastPick.set({ trackUri, contextUri, title: track?.name ?? "" });
-  const change: Partial<PlayerState> = { trackUri, contextUri, playing: true, positionMs: 0, at: Date.now() };
+  const change: Partial<PlayerState> = {
+    trackUri,
+    contextUri,
+    playing: true,
+    buffering: backend.kind === "engine",
+    positionMs: 0,
+    at: Date.now(),
+  };
   if (track) Object.assign(change, { title: track.name, artist: track.artists, album: track.album, artwork: track.image, durationMs: track.durationMs });
   return change;
 }
 
 /** Plays a whole collection. */
 export function playCollection(uri: string): void {
+  clearTrackPending();
   lastPick.set({ trackUri: "", contextUri: uri, title: "" });
-  send({ contextUri: uri, playing: true }, () => backend.playContext(uri, null));
+  send({ contextUri: uri, playing: true, buffering: backend.kind === "engine", positionMs: 0, at: Date.now() }, () => backend.playContext(uri, null));
 }
 
 /** Plays `trackUri` within the collection `contextUri`. */
 export function playFrom(contextUri: string, trackUri: string, track?: Track): void {
   if (!allowed()) return;
+  clearTrackPending();
   send(picked(trackUri, contextUri, track), () => backend.playContext(contextUri, trackUri));
 }
 
 /** Plays a track found outside a collection. */
 export function playTrack(track: { uri: string } & Partial<Track>): void {
+  if (!allowed()) return;
+  clearTrackPending();
   const full = "name" in track && track.name ? (track as Track) : undefined;
   send(picked(track.uri, "", full), () => backend.playTrack(track.uri));
 }

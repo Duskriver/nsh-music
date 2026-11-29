@@ -3,7 +3,7 @@
 // with a tooltip); the phone's drawer shows it in full.
 
 import { hasAppWindow, quitApp } from "../../platform/desktop";
-import { type AnimatedValue, createAnimatedValue, createMotion, effect, fpsEnabled, List, reduceMotion, setFpsEnabled, signal, Text, untracked, View } from "nsh";
+import { type AnimatedValue, computed, createAnimatedValue, createMotion, effect, fpsEnabled, List, reduceMotion, setFpsEnabled, signal, Text, untracked, View } from "nsh";
 import { Button, Menu, MenuItem, MenuSeparator } from "nsh/base";
 import { t } from "../../i18n";
 import type { Item } from "../../backend/types";
@@ -139,7 +139,7 @@ function LibraryRow(props: { item: Item | undefined; compact: boolean; index: nu
   // its own (its cover flipping open and its name sliding in just after). Made once, here: the
   // Button re-reads its style with its other props, and a motion made there
   // would play again.
-  const { style: entrance, cover: coverIn, text: textIn } = untracked(() =>
+  const entrance = untracked(() =>
     listItemEntrance({
       wave: props.wave,
       key: () => props.item?.uri ?? "",
@@ -150,12 +150,13 @@ function LibraryRow(props: { item: Item | undefined; compact: boolean; index: nu
   );
   const uri = () => props.item?.uri ?? "";
   const kind = () => props.item?.kind ?? "";
-  const selected = () => {
+  const selected = computed(() => {
     const route = currentRoute();
     return route.name === "collection" && route.uri === uri();
-  };
-  const playingHere = () => isPlayingContext(uri());
-  const current = () => isCurrentContext(uri());
+  });
+  const playingHere = computed(() => isPlayingContext(uri()));
+  const current = computed(() => isCurrentContext(uri()));
+  const keyed = computed(() => props.keys?.isActive(() => props.index) ?? false);
   return (
     <Pressable
       focusable={!props.keys}
@@ -166,16 +167,16 @@ function LibraryRow(props: { item: Item | undefined; compact: boolean; index: nu
         if (uri()) go({ name: "collection", uri: uri() });
       }}
       tooltip={props.compact ? <Hint label={props.item?.name ?? ""} /> : undefined}
-      style={entrance}
+      style={entrance.style}
       class={
         terminal
           ? "flex-row gap-1 px-1 focus:bg-muted selected:bg-muted"
-          : `group h-11 flex-row items-center gap-3 rounded-(--radius-inset) px-2 transition duration-200 ease-out hover:bg-row-hover active:scale-[0.98] active:bg-muted motion-reduce:transition-none ${focusRing} ${
+          : `group h-11 flex-row items-center gap-3 rounded-(--radius-inset) px-2 transition-colors duration-200 ease-out hover:bg-row-hover active:scale-[0.98] active:bg-muted motion-reduce:transition-none ${focusRing} ${
               props.compact ? "justify-center" : ""
-            } ${props.keys?.isActive(props.index) ? keyRing : ""}`
+            } ${keyed() ? keyRing : ""}`
       }
     >
-      <View style={coverIn}>
+      <View style={entrance.cover}>
         <Cover
           src={props.item?.image ?? ""}
           size={props.compact ? 36 : 30}
@@ -186,7 +187,7 @@ function LibraryRow(props: { item: Item | undefined; compact: boolean; index: nu
         />
       </View>
       <If when={!props.compact || terminal}>
-        <View class="min-w-0 flex-1" style={textIn}>
+        <View class="min-w-0 flex-1" style={entrance.text}>
           <Text class={`line-clamp-1 text-sm font-medium ${current() ? "text-primary" : "text-foreground"}`}>
             {props.item?.name ?? ""}
           </Text>
@@ -246,7 +247,11 @@ function LibraryPanel(props: { compact: boolean; group?: ListGroup }) {
                 focusable={keys.focusable()}
                 onFocus={keys.onFocus}
                 onBlur={keys.onBlur}
-                onViewableItemsChange={keys.onViewableItemsChange}
+                onScrollDragStart={() => wave.cancel()}
+                onViewableItemsChange={(info) => {
+                  keys.onViewableItemsChange(info);
+                  wave.onViewableItemsChange(info);
+                }}
                 viewabilityConfig={KEYS_VIEWABILITY}
                 each={lib().items}
                 keyExtractor={(i) => i.uri}

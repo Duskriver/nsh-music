@@ -15,12 +15,12 @@ pub struct Version;
 
 /// Raise by one with every release that adds or changes an export
 /// (`MusicEngine`, `MediaControls`, `SystemTheme`, `Version`); never lower it.
-pub const API: u32 = 2;
+pub const API: u32 = 3;
 
 #[module]
 impl Version {
-    /// The API version of the installed app's Rust exports: 2 has `MusicEngine`,
-    /// `MediaControls`, `SystemTheme` and `Version`.
+    /// The API version of the installed app's Rust exports: 3 adds unified
+    /// SQLite/disk cache stats, update events, synchronous peeks, and cache controls.
     pub fn api() -> u32 {
         API
     }

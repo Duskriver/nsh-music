@@ -1,10 +1,11 @@
 //! The request channel and observable state shared by the native and demo sessions.
 
-use std::{sync::mpsc, thread::JoinHandle, time::Duration};
+use std::{sync::{Arc, mpsc}, thread::JoinHandle, time::Duration};
 
 use tokio::sync::{oneshot, watch};
 
 use super::{
+    cache::CacheStore,
     command::{Command, CommandOutput},
     model::{EngineError, ErrorCode, Health, Player},
     paths::Paths,
@@ -52,9 +53,9 @@ pub struct Session {
 }
 
 impl Session {
-    /// Starts the session.
-    pub fn start(paths: Paths) -> (Session, watch::Receiver<Snapshot>, JoinHandle<()>) {
-        super::netease::start(paths)
+    /// Starts the session backed by `cache`.
+    pub fn start(paths: Paths, cache: Arc<CacheStore>) -> (Session, watch::Receiver<Snapshot>, JoinHandle<()>) {
+        super::netease::start(paths, cache)
     }
 
     /// Creates a session from a request sender.

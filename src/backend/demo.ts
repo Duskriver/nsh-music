@@ -9,13 +9,20 @@ import {
   type AudioQuality,
   type Backend,
   backendError,
+  type CacheEntryKind,
+  type CacheStats,
+  type CacheUpdate,
+  type CachedValue,
   type Collection,
+  DEFAULT_AUDIO_CACHE_LIMIT_BYTES,
+  EMPTY_CACHE_STATS,
   EMPTY_PLAYER,
   type Health,
   type Home,
   type Library,
   type Lyrics,
   type Me,
+  META_CACHE_LIMIT_BYTES,
   type PlayerState,
   type PlayMode,
   type SearchResults,
@@ -39,16 +46,40 @@ const ACCOUNTS: Me[] = [
   { id: "demo-sam", name: "Sam", image: "" },
 ];
 
+interface DemoMetaEntry {
+  scope: string;
+  kind: CacheEntryKind;
+  key: string;
+  json: string;
+  data: unknown;
+  bytes: number;
+  fresh: boolean;
+  lastAccess: number;
+}
+
+interface DemoAudioEntry {
+  trackId: string;
+  quality: AudioQuality;
+  bytes: number;
+  lastAccess: number;
+}
+
+const SIGNED_OUT_SCOPE = "signed-out";
+const GLOBAL_SCOPE = "";
+
 export class DemoBackend implements Backend {
   readonly kind = "demo" as const;
   readonly player: Accessor<PlayerState>;
   readonly health: Accessor<Health>;
   readonly signedIn: Accessor<boolean | null>;
+  readonly cacheStats: Accessor<CacheStats>;
 
   #player = signal<PlayerState>({ ...EMPTY_PLAYER });
   #health = signal<Health>({ status: "starting", error: null });
   #signedIn = signal<boolean | null>(null);
+  #cacheStats = signal<CacheStats>({ ...EMPTY_CACHE_STATS });
   #auth = new Set<() => void>();
+  #cacheUpdates = new Set<(update: CacheUpdate) => void>();
   #options: Required<DemoOptions>;
   #account = 0;
   #queue: Track[] = [];
@@ -56,12 +87,17 @@ export class DemoBackend implements Backend {
   #shuffleHistory: number[] = [];
   #timers = new Set<ReturnType<typeof setTimeout>>();
   #ending: ReturnType<typeof setTimeout> | undefined;
+  #metaCache = new Map<string, DemoMetaEntry>();
+  #audioCache = new Map<string, DemoAudioEntry>();
+  #audioLimitBytes = DEFAULT_AUDIO_CACHE_LIMIT_BYTES;
+  #accessSeq = 0;
 
   constructor(options: DemoOptions = {}) {
     this.#options = { signedIn: true, readyAfter: 30, latency: 0, ...options };
     this.player = () => this.#player();
     this.health = () => this.#health();
     this.signedIn = () => this.#signedIn();
+    this.cacheStats = () => this.#cacheStats();
     this.#later(this.#options.readyAfter, () => {
       this.#signedIn.set(this.#options.signedIn);
       this.#health.set({ status: "ready", error: null });
@@ -73,41 +109,78 @@ export class DemoBackend implements Backend {
     return () => this.#auth.delete(listener);
   }
 
+  onCacheUpdate(listener: (update: CacheUpdate) => void): () => void {
+    this.#cacheUpdates.add(listener);
+    return () => this.#cacheUpdates.delete(listener);
+  }
+
   dispose(): void {
     for (const t of this.#timers) clearTimeout(t);
     this.#timers.clear();
     if (this.#ending) clearTimeout(this.#ending);
     this.#auth.clear();
+    this.#cacheUpdates.clear();
+  }
+
+  // ---- Synchronous cache peeks ----
+
+  peekHome(): CachedValue<Home> | null {
+    return this.#peekMeta<Home>("home", "");
+  }
+
+  peekCollection(uri: string): CachedValue<Collection> | null {
+    const kind = collectionKindFor(uri);
+    if (!kind) return null;
+    const key = kind === "likedSongs" ? "" : uri;
+    return this.#peekMeta<Collection>(kind, key);
+  }
+
+  peekLibrary(): CachedValue<Library> | null {
+    return this.#peekMeta<Library>("library", "");
+  }
+
+  peekMe(): CachedValue<Me> | null {
+    return this.#peekMeta<Me>("me", "");
+  }
+
+  peekLyrics(trackUri: string): CachedValue<Lyrics> | null {
+    return this.#peekMeta<Lyrics>("lyrics", trackUri);
   }
 
   // ---- Data ----
 
-  home(): Promise<Home> {
-    return this.#data(() => fixtures.homeFor(this.#signedIn() ? ACCOUNTS[this.#account].name : "there"), false);
+  home(force = false): Promise<Home> {
+    return this.#cachedData(
+      "home",
+      "",
+      () => fixtures.homeFor(this.#signedIn() ? ACCOUNTS[this.#account].name : "there"),
+      false,
+      force,
+    );
   }
 
   search(query: string): Promise<SearchResults> {
     return this.#data(() => fixtures.search(query), false);
   }
 
-  playlist(uri: string): Promise<Collection> {
-    return this.#collection(uri);
+  playlist(uri: string, force = false): Promise<Collection> {
+    return this.#collection("playlist", uri, false, force);
   }
 
-  album(uri: string): Promise<Collection> {
-    return this.#collection(uri);
+  album(uri: string, force = false): Promise<Collection> {
+    return this.#collection("album", uri, false, force);
   }
 
-  artist(uri: string): Promise<Collection> {
-    return this.#collection(uri);
+  artist(uri: string, force = false): Promise<Collection> {
+    return this.#collection("artist", uri, false, force);
   }
 
-  likedSongs(): Promise<Collection> {
-    return this.#collection(fixtures.LIKED_URI, true);
+  likedSongs(force = false): Promise<Collection> {
+    return this.#collection("likedSongs", fixtures.LIKED_URI, true, force);
   }
 
-  library(): Promise<Library> {
-    return this.#data(() => fixtures.library(), true);
+  library(force = false): Promise<Library> {
+    return this.#cachedData("library", "", () => fixtures.library(), true, force);
   }
 
   /** Fixtures have no images; the backdrops fall back to the theme. */
@@ -115,20 +188,211 @@ export class DemoBackend implements Backend {
     return [];
   }
 
-  lyrics(trackUri: string): Promise<Lyrics> {
-    return this.#data(() => fixtures.lyrics(trackUri), false);
+  lyrics(trackUri: string, force = false): Promise<Lyrics> {
+    return this.#cachedData("lyrics", trackUri, () => fixtures.lyrics(trackUri), false, force);
   }
 
-  me(): Promise<Me> {
-    return this.#data(() => ({ ...ACCOUNTS[this.#account] }), true);
+  me(force = false): Promise<Me> {
+    return this.#cachedData("me", "", () => ({ ...ACCOUNTS[this.#account] }), true, force);
   }
 
-  #collection(uri: string, signedInOnly = false): Promise<Collection> {
+  // ---- Cache management ----
+
+  revalidate(kind: CacheEntryKind, key?: string | null): Promise<void> {
     return this.#data(() => {
-      const found = fixtures.collection(uri);
-      if (!found) throw backendError("E_NOT_FOUND", `no demo collection ${uri}`);
-      return found;
+      const targetKey = normalizeCacheKey(kind, key ?? "");
+      const scope = this.#scopeFor(kind);
+      if (scope === null) return;
+      const freshData = this.#produceData(kind, targetKey);
+      const changed = this.#putMeta(scope, kind, targetKey, freshData, true);
+      if (changed) {
+        const update = { kind, key: targetKey };
+        for (const listener of this.#cacheUpdates) listener(update);
+      }
+    }, false);
+  }
+
+  async clearAudioCache(): Promise<void> {
+    this.#audioCache.clear();
+    this.#syncCacheStats();
+  }
+
+  async clearMetadataCache(): Promise<void> {
+    this.#metaCache.clear();
+    this.#syncCacheStats();
+  }
+
+  async setAudioCacheLimit(limitBytes: number): Promise<void> {
+    this.#audioLimitBytes = Math.max(0, Math.round(limitBytes));
+    if (this.#audioLimitBytes === 0) {
+      this.#audioCache.clear();
+    } else {
+      this.#evictAudioToLimit();
+    }
+    this.#syncCacheStats();
+  }
+
+  #collection(kind: CacheEntryKind, uri: string, signedInOnly = false, force = false): Promise<Collection> {
+    const key = kind === "likedSongs" ? "" : uri;
+    return this.#cachedData(
+      kind,
+      key,
+      () => {
+        const target = kind === "likedSongs" ? fixtures.LIKED_URI : uri;
+        const found = fixtures.collection(target);
+        if (!found) throw backendError("E_NOT_FOUND", `no demo collection ${uri}`);
+        return found;
+      },
+      signedInOnly,
+      force,
+    );
+  }
+
+  #cachedData<T>(
+    kind: CacheEntryKind,
+    key: string,
+    make: () => T,
+    signedInOnly: boolean,
+    force: boolean,
+  ): Promise<T> {
+    if (!force && (!signedInOnly || this.#signedIn() === true)) {
+      const hit = this.#peekMeta<T>(kind, key);
+      if (hit) return Promise.resolve(hit.data);
+    }
+    return this.#data(() => {
+      const value = make();
+      const scope = this.#scopeFor(kind);
+      if (scope !== null) this.#putMeta(scope, kind, key, value, true);
+      return value;
     }, signedInOnly);
+  }
+
+  #scopeFor(kind: CacheEntryKind): string | null {
+    if (kind === "lyrics") return GLOBAL_SCOPE;
+    const signed = this.#signedIn();
+    if (signed === null) return null;
+    return signed ? ACCOUNTS[this.#account].id : SIGNED_OUT_SCOPE;
+  }
+
+  #peekMeta<T>(kind: CacheEntryKind, key: string): CachedValue<T> | null {
+    const scope = this.#scopeFor(kind);
+    if (scope === null) return null;
+    const entry = this.#metaCache.get(`${scope}\0${kind}\0${key}`);
+    if (!entry) return null;
+    entry.lastAccess = ++this.#accessSeq;
+    return { data: structuredCloneData(entry.data) as T, fresh: entry.fresh };
+  }
+
+  #putMeta(scope: string, kind: CacheEntryKind, key: string, data: unknown, fresh: boolean): boolean {
+    const cloned = structuredCloneData(data);
+    const json = JSON.stringify(cloned);
+    const bytes = json.length;
+    if (bytes > META_CACHE_LIMIT_BYTES) return false;
+    const mapKey = `${scope}\0${kind}\0${key}`;
+    const prev = this.#metaCache.get(mapKey);
+    const changed = prev !== undefined && prev.json !== json;
+    this.#metaCache.set(mapKey, {
+      scope,
+      kind,
+      key,
+      json,
+      data: cloned,
+      bytes,
+      fresh,
+      lastAccess: ++this.#accessSeq,
+    });
+    this.#evictMetaToLimit(mapKey);
+    this.#syncCacheStats();
+    return changed;
+  }
+
+  #evictMetaToLimit(protectKey?: string): void {
+    let total = 0;
+    for (const e of this.#metaCache.values()) total += e.bytes;
+    if (total <= META_CACHE_LIMIT_BYTES) return;
+    const sorted = [...this.#metaCache.entries()].sort((a, b) => a[1].lastAccess - b[1].lastAccess);
+    for (const [k, entry] of sorted) {
+      if (total <= META_CACHE_LIMIT_BYTES) break;
+      if (k === protectKey) continue;
+      this.#metaCache.delete(k);
+      total -= entry.bytes;
+    }
+  }
+
+  #recordAudioTrack(track: Track, quality: AudioQuality): void {
+    if (this.#audioLimitBytes <= 0) return;
+    const trackId = track.uri.replace(/^netease:track:/, "");
+    const bytes = Math.max(256 * 1024, Math.round((track.durationMs || 180_000) * 32));
+    if (bytes > this.#audioLimitBytes) return;
+    this.#audioCache.set(trackId, {
+      trackId,
+      quality,
+      bytes,
+      lastAccess: ++this.#accessSeq,
+    });
+    this.#evictAudioToLimit(trackId);
+    this.#syncCacheStats();
+  }
+
+  #evictAudioToLimit(protectTrackId?: string): void {
+    let total = 0;
+    for (const e of this.#audioCache.values()) total += e.bytes;
+    if (total <= this.#audioLimitBytes) return;
+    const sorted = [...this.#audioCache.entries()].sort((a, b) => a[1].lastAccess - b[1].lastAccess);
+    for (const [id, entry] of sorted) {
+      if (total <= this.#audioLimitBytes) break;
+      if (id === protectTrackId) continue;
+      this.#audioCache.delete(id);
+      total -= entry.bytes;
+    }
+  }
+
+  #syncCacheStats(): void {
+    let audioBytes = 0;
+    for (const a of this.#audioCache.values()) audioBytes += a.bytes;
+    let metaBytes = 0;
+    for (const m of this.#metaCache.values()) metaBytes += m.bytes;
+    this.#cacheStats.set({
+      audioBytes,
+      audioCount: this.#audioCache.size,
+      audioLimitBytes: this.#audioLimitBytes,
+      metaBytes,
+      metaCount: this.#metaCache.size,
+      metaLimitBytes: META_CACHE_LIMIT_BYTES,
+    });
+  }
+
+  #produceData(kind: CacheEntryKind, key: string): unknown {
+    switch (kind) {
+      case "home":
+        return fixtures.homeFor(this.#signedIn() ? ACCOUNTS[this.#account].name : "there");
+      case "library":
+        return fixtures.library();
+      case "me":
+        return { ...ACCOUNTS[this.#account] };
+      case "lyrics":
+        return fixtures.lyrics(key);
+      case "likedSongs": {
+        const col = fixtures.collection(fixtures.LIKED_URI);
+        if (!col) throw backendError("E_NOT_FOUND", "no demo liked songs");
+        return col;
+      }
+      case "playlist":
+      case "album":
+      case "artist": {
+        const col = fixtures.collection(key);
+        if (!col) throw backendError("E_NOT_FOUND", `no demo collection ${key}`);
+        return col;
+      }
+    }
+  }
+
+  /** Marks an account-scoped entry stale (test helper / internal mutation hook). */
+  markEntryStaleForTest(kind: CacheEntryKind, key = ""): void {
+    const scope = this.#scopeFor(kind);
+    if (scope === null) return;
+    const entry = this.#metaCache.get(`${scope}\0${kind}\0${normalizeCacheKey(kind, key)}`);
+    if (entry) entry.fresh = false;
   }
 
   #data<T>(make: () => T, signedInOnly: boolean): Promise<T> {
@@ -247,11 +511,18 @@ export class DemoBackend implements Backend {
 
   async signOut(): Promise<void> {
     if (this.#ending) clearTimeout(this.#ending);
+    const outgoingScope = this.#signedIn() === true ? ACCOUNTS[this.#account].id : null;
+    if (outgoingScope) {
+      for (const [mapKey, entry] of this.#metaCache.entries()) {
+        if (entry.scope === outgoingScope) this.#metaCache.delete(mapKey);
+      }
+    }
     this.#account = (this.#account + 1) % ACCOUNTS.length;
     this.#queue = [];
     this.#shuffleHistory = [];
     this.#signedIn.set(false);
     this.#player.set({ ...EMPTY_PLAYER, at: Date.now() });
+    this.#syncCacheStats();
   }
 
   async retry(): Promise<void> {
@@ -313,6 +584,8 @@ export class DemoBackend implements Backend {
 
   #load(contextUri: string, change: Partial<PlayerState>): void {
     const track = this.#queue[this.#index];
+    const nextQuality = change.quality ?? this.#player().quality;
+    this.#recordAudioTrack(track, nextQuality);
     this.#update({
       title: track.name,
       artist: track.artists,
@@ -345,4 +618,21 @@ function findTrack(uri: string): Track | undefined {
     if (found) return found;
   }
   return undefined;
+}
+
+function collectionKindFor(uri: string): CacheEntryKind | null {
+  if (uri === fixtures.LIKED_URI) return "likedSongs";
+  if (uri.startsWith("netease:playlist:")) return "playlist";
+  if (uri.startsWith("netease:album:")) return "album";
+  if (uri.startsWith("netease:artist:")) return "artist";
+  return null;
+}
+
+function normalizeCacheKey(kind: CacheEntryKind, key: string): string {
+  if (kind === "home" || kind === "library" || kind === "me" || kind === "likedSongs") return "";
+  return key;
+}
+
+function structuredCloneData<T>(value: T): T {
+  return JSON.parse(JSON.stringify(value)) as T;
 }

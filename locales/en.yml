@@ -203,12 +203,22 @@ settings:
     title: Show FPS monitor
     description: Display frame rate and render timings.
   cache:
-    title: Cached pages
-    empty: Cache is empty.
-    one: 1 cached entry stored locally.
-    other: "%{count} cached entries stored locally."
-    clear: Clear cache
-    cleared: Cached pages cleared.
+    audioTitle: Audio cache
+    audioEmpty: Audio cache is empty.
+    audioOne: "1 track cached (%{used})."
+    audioOther: "%{count} tracks cached (%{used})."
+    audioClear: Clear audio
+    audioCleared: Cached audio cleared.
+    limit: Audio cache limit
+    limitDescription: Applies to cached tracks and next-track preload (0–8 GB). Set to 0 to disable.
+    limitUsage: "%{used} used · %{limit} GB limit"
+    limitDisabled: Disabled (0 GB limit)
+    metaTitle: Pages & lyrics cache
+    metaEmpty: No cached pages or lyrics.
+    metaOne: "1 entry cached (%{used} / 64 MB)."
+    metaOther: "%{count} entries cached (%{used} / 64 MB)."
+    metaClear: Clear data
+    metaCleared: Pages and lyrics cache cleared.
   account:
     notSignedIn: Not signed in
     signedInDesc: Signed in to NetEase Cloud Music.

@@ -4,7 +4,7 @@ use std::{
     collections::VecDeque,
     sync::{
         Arc, Condvar, Mutex, mpsc,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     thread::JoinHandle,
     time::{Duration, Instant},
@@ -18,8 +18,9 @@ use super::{
     player::{PlayerManager, PreparedAudio, SwitchPlan, TickAction, context_href_of, prepare_track_audio},
 };
 use crate::music::{
+    cache::{CacheStore, MetaKind},
     command::{Command, CommandOutput},
-    model::{CoverColor, EngineError, ErrorCode, Health, Player, Track},
+    model::{CacheEntryKind, CoverColor, EngineError, ErrorCode, Health, PlayMode, Player, Track},
     paths::Paths,
     session::{Answer, Request, Session, Snapshot},
 };
@@ -88,12 +89,118 @@ impl Drop for TaskPool {
     }
 }
 
-/// Starts the NetEase Cloud Music native session.
-pub fn start(paths: Paths) -> (Session, watch::Receiver<Snapshot>, JoinHandle<()>) {
+struct PrefetchInner {
+    pending: Option<(String, Arc<AtomicBool>)>,
+    current_cancel: Option<Arc<AtomicBool>>,
+    shutdown: bool,
+}
+
+/// Single-slot background prefetcher for the next playable track's audio file.
+///
+/// Only one track pre-download runs at a time, and any switch, quality change,
+/// `RepeatOne` toggle, sign-out, or audio cache clear cancels it immediately.
+struct PrefetchManager {
+    inner: Arc<(Mutex<PrefetchInner>, Condvar)>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl PrefetchManager {
+    fn new(client: Arc<NetEaseClient>) -> Self {
+        let inner = Arc::new((
+            Mutex::new(PrefetchInner {
+                pending: None,
+                current_cancel: None,
+                shutdown: false,
+            }),
+            Condvar::new(),
+        ));
+        let bg = Arc::clone(&inner);
+        let thread = std::thread::Builder::new()
+            .name("netease-prefetch".into())
+            .spawn(move || {
+                let (lock, cvar) = &*bg;
+                loop {
+                    let (uri, cancel) = {
+                        let mut guard = lock.lock().unwrap();
+                        while guard.pending.is_none() && !guard.shutdown {
+                            guard = cvar.wait(guard).unwrap();
+                        }
+                        if guard.shutdown {
+                            return;
+                        }
+                        let (uri, cancel) = guard.pending.take().unwrap();
+                        guard.current_cancel = Some(Arc::clone(&cancel));
+                        (uri, cancel)
+                    };
+                    client.prefetch_track_audio(&uri, &cancel);
+                    let mut guard = lock.lock().unwrap();
+                    if guard
+                        .current_cancel
+                        .as_ref()
+                        .is_some_and(|c| Arc::ptr_eq(c, &cancel))
+                    {
+                        guard.current_cancel = None;
+                    }
+                }
+            })
+            .ok();
+        Self { inner, thread }
+    }
+
+    fn start(&self, uri: String) {
+        let (lock, cvar) = &*self.inner;
+        let mut guard = lock.lock().unwrap();
+        if guard.shutdown {
+            return;
+        }
+        if let Some(ref active) = guard.current_cancel {
+            active.store(true, Ordering::Release);
+        }
+        if let Some((_, prev)) = guard.pending.take() {
+            prev.store(true, Ordering::Release);
+        }
+        guard.pending = Some((uri, Arc::new(AtomicBool::new(false))));
+        cvar.notify_one();
+    }
+
+    fn cancel(&self) {
+        let (lock, _) = &*self.inner;
+        let mut guard = lock.lock().unwrap();
+        if let Some(ref active) = guard.current_cancel {
+            active.store(true, Ordering::Release);
+        }
+        if let Some((_, prev)) = guard.pending.take() {
+            prev.store(true, Ordering::Release);
+        }
+    }
+}
+
+impl Drop for PrefetchManager {
+    fn drop(&mut self) {
+        {
+            let (lock, cvar) = &*self.inner;
+            let mut guard = lock.lock().unwrap();
+            guard.shutdown = true;
+            if let Some(ref active) = guard.current_cancel {
+                active.store(true, Ordering::Release);
+            }
+            if let Some((_, prev)) = guard.pending.take() {
+                prev.store(true, Ordering::Release);
+            }
+            cvar.notify_all();
+        }
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+/// Starts the NetEase Cloud Music native session backed by `cache`.
+pub fn start(paths: Paths, cache: Arc<CacheStore>) -> (Session, watch::Receiver<Snapshot>, JoinHandle<()>) {
     let (requests, queue) = mpsc::channel();
     let wake_tx = requests.clone();
     let (events_tx, events_rx) = mpsc::channel();
-    let client = Arc::new(NetEaseClient::new(&paths.data));
+    let client = Arc::new(NetEaseClient::new_with_cache(&paths.data, cache));
     let signed_in = client.is_signed_in();
     let initial_snapshot = Snapshot {
         player: Player::default(),
@@ -107,6 +214,7 @@ pub fn start(paths: Paths) -> (Session, watch::Receiver<Snapshot>, JoinHandle<()
     let thread = std::thread::Builder::new()
         .name("netease-session".into())
         .spawn(move || {
+            let prefetch = PrefetchManager::new(Arc::clone(&client));
             let mut runner = NetEaseRunner {
                 queue,
                 wake_tx,
@@ -115,11 +223,15 @@ pub fn start(paths: Paths) -> (Session, watch::Receiver<Snapshot>, JoinHandle<()
                 out,
                 client,
                 pool: TaskPool::new(DATA_WORKERS),
+                prefetch,
                 player: None, // initialized in thread
                 snapshot: initial_snapshot,
                 last_signed_in: signed_in,
                 signing_in: None,
                 active_load: None,
+                loaded_track_load_id: 0,
+                download_done_load_id: 0,
+                current_download_ready: false,
             };
             runner.run();
         })
@@ -145,7 +257,10 @@ struct ActiveLoad {
 enum RunnerEvent {
     AudioPrepared {
         load_id: u64,
-        result: Result<PreparedAudio, EngineError>,
+        result: Box<Result<PreparedAudio, EngineError>>,
+    },
+    AudioDownloadFinished {
+        load_id: u64,
     },
     SingleTrackReady {
         load_id: u64,
@@ -170,11 +285,15 @@ struct NetEaseRunner {
     out: watch::Sender<Snapshot>,
     client: Arc<NetEaseClient>,
     pool: TaskPool,
+    prefetch: PrefetchManager,
     player: Option<PlayerManager>,
     snapshot: Snapshot,
     last_signed_in: bool,
     signing_in: Option<SigningInState>,
     active_load: Option<ActiveLoad>,
+    loaded_track_load_id: u64,
+    download_done_load_id: u64,
+    current_download_ready: bool,
 }
 
 impl NetEaseRunner {
@@ -202,6 +321,8 @@ impl NetEaseRunner {
                     self.publish();
                 }
                 Ok(Request::SignOut) => {
+                    self.prefetch.cancel();
+                    self.current_download_ready = false;
                     self.supersede_load();
                     if let Some(ref mut p) = self.player {
                         p.cancel_pending_load();
@@ -216,6 +337,8 @@ impl NetEaseRunner {
                     self.publish();
                 }
                 Ok(Request::Shutdown(ack)) => {
+                    self.prefetch.cancel();
+                    self.current_download_ready = false;
                     self.supersede_load();
                     if let Some(ref mut p) = self.player {
                         p.cancel_pending_load();
@@ -327,10 +450,10 @@ impl NetEaseRunner {
     }
 
     fn supersede_load(&mut self) {
-        if let Some(mut prev) = self.active_load.take() {
-            if let Some(reply) = prev.reply.take() {
-                let _ = reply.send(Ok(CommandOutput::Unit));
-            }
+        if let Some(mut prev) = self.active_load.take()
+            && let Some(reply) = prev.reply.take()
+        {
+            let _ = reply.send(Ok(CommandOutput::Unit));
         }
     }
 
@@ -344,23 +467,28 @@ impl NetEaseRunner {
         match event {
             RunnerEvent::AudioPrepared { load_id, result } => {
                 if self.active_load.as_ref().is_none_or(|a| a.load_id != load_id) {
-                    if let Ok(prepared) = result {
-                        if let Some(cancel) = prepared.cancel {
-                            cancel.cancel();
-                        }
+                    if let Ok(prepared) = *result
+                        && let Some(cancel) = prepared.cancel
+                    {
+                        cancel.cancel();
                     }
                     return;
                 }
                 let mut active = self.active_load.take().unwrap();
-                match result {
+                match *result {
                     Ok(prepared) => {
+                        let immediate = prepared.download_finished;
                         if let Some(ref mut p) = self.player {
                             p.finish_track_load(load_id, prepared);
                         }
                         if let Some(reply) = active.reply.take() {
                             let _ = reply.send(Ok(CommandOutput::Unit));
                         }
-                        self.spawn_prefetch();
+                        self.loaded_track_load_id = load_id;
+                        if immediate || self.download_done_load_id == load_id {
+                            self.current_download_ready = true;
+                            self.spawn_prefetch();
+                        }
                         self.publish();
                     }
                     Err(err) => {
@@ -385,6 +513,18 @@ impl NetEaseRunner {
                         }
                         self.publish();
                     }
+                }
+            }
+            RunnerEvent::AudioDownloadFinished { load_id } => {
+                self.download_done_load_id = load_id;
+                let still_current = self.loaded_track_load_id == load_id
+                    && self
+                        .player
+                        .as_ref()
+                        .is_some_and(|p| p.load_seq().load(Ordering::Acquire) == load_id);
+                if still_current {
+                    self.current_download_ready = true;
+                    self.spawn_prefetch();
                 }
             }
             RunnerEvent::SingleTrackReady { load_id, context_href, result } => {
@@ -444,10 +584,10 @@ impl NetEaseRunner {
                 }
             }
             RunnerEvent::LikedRefreshed => {
-                if let Some(ref mut p) = self.player {
-                    if p.refresh_liked_from_cache() {
-                        self.publish();
-                    }
+                if let Some(ref mut p) = self.player
+                    && p.refresh_liked_from_cache()
+                {
+                    self.publish();
                 }
             }
             RunnerEvent::AuthCheck => {
@@ -462,16 +602,14 @@ impl NetEaseRunner {
         let Some(ref mut p) = self.player else {
             return;
         };
-        let Some(next_uri) = p.peek_upcoming_track_uri() else {
-            return;
-        };
-        let client = Arc::clone(&self.client);
-        self.pool.execute(move || {
-            let _ = client.stream_url(&next_uri);
-        });
+        if let Some(next_uri) = p.peek_upcoming_track_uri() {
+            self.prefetch.start(next_uri);
+        }
     }
 
     fn launch_switch(&mut self, plan: SwitchPlan, reply: Option<oneshot::Sender<Answer>>, auto_advance: bool) {
+        self.prefetch.cancel();
+        self.current_download_ready = false;
         match plan {
             SwitchPlan::Paused => {
                 self.supersede_load();
@@ -505,7 +643,6 @@ impl NetEaseRunner {
                     });
                 }
 
-                self.spawn_prefetch();
                 self.publish();
 
                 let Some(ref p) = self.player else {
@@ -518,20 +655,36 @@ impl NetEaseRunner {
                 let wake_tx = self.wake_tx.clone();
                 let track_uri = track.uri;
 
+                let done_tx = self.events_tx.clone();
+                let done_wake = self.wake_tx.clone();
+                let on_download_done: Arc<dyn Fn(bool) + Send + Sync> = Arc::new(move |clean| {
+                    if clean {
+                        let _ = done_tx.send(RunnerEvent::AudioDownloadFinished { load_id });
+                        let _ = done_wake.send(Request::Wake);
+                    }
+                });
+
                 if std::thread::Builder::new()
                     .name("netease-track-load".into())
                     .spawn(move || {
-                        let result = prepare_track_audio(&client, &track_uri, need_audio, &|| {
-                            load_seq.load(Ordering::Acquire) != load_id
+                        let result = prepare_track_audio(
+                            &client,
+                            &track_uri,
+                            need_audio,
+                            &|| load_seq.load(Ordering::Acquire) != load_id,
+                            Some(on_download_done),
+                        );
+                        let _ = events_tx.send(RunnerEvent::AudioPrepared {
+                            load_id,
+                            result: Box::new(result),
                         });
-                        let _ = events_tx.send(RunnerEvent::AudioPrepared { load_id, result });
                         let _ = wake_tx.send(Request::Wake);
                     })
                     .is_err()
                 {
                     self.send_event(RunnerEvent::AudioPrepared {
                         load_id,
-                        result: Err(EngineError::new(ErrorCode::Internal, "无法启动音频加载线程")),
+                        result: Box::new(Err(EngineError::new(ErrorCode::Internal, "无法启动音频加载线程"))),
                     });
                 }
             }
@@ -545,8 +698,10 @@ impl NetEaseRunner {
             self.snapshot.auth += 1;
         }
         self.snapshot.signed_in = Some(now_signed_in);
-        if let Some(ref p) = self.player {
-            self.snapshot.player = p.state();
+        if let Some(ref mut p) = self.player {
+            let state = p.state();
+            p.record_published(&state);
+            self.snapshot.player = state;
         }
         let _ = self.out.send(self.snapshot.clone());
     }
@@ -576,27 +731,79 @@ impl NetEaseRunner {
             Command::Colors(_) => {
                 let _ = reply.send(Ok(CommandOutput::Colors(CoverColor::default())));
             }
-            Command::Home
+            Command::Home { .. }
             | Command::Search(_)
-            | Command::Playlist(_)
-            | Command::Album(_)
-            | Command::Artist(_)
-            | Command::LikedSongs
-            | Command::Library
-            | Command::Me
-            | Command::Lyrics(_) => {
+            | Command::Playlist { .. }
+            | Command::Album { .. }
+            | Command::Artist { .. }
+            | Command::LikedSongs { .. }
+            | Command::Library { .. }
+            | Command::Me { .. }
+            | Command::Lyrics { .. } => {
                 let client = Arc::clone(&self.client);
                 let was_signed_in = self.last_signed_in;
                 let events_tx = self.events_tx.clone();
                 let wake_tx = self.wake_tx.clone();
                 self.pool.execute(move || {
-                    let answer = run_data_command(&client, cmd);
+                    let (answer, revalidate) = run_data_command(&client, cmd);
                     let _ = reply.send(answer);
+                    if let Some(task) = revalidate {
+                        let _ = client.revalidate_entry(task.kind, task.key.as_deref());
+                    }
                     if client.is_signed_in() != was_signed_in {
                         let _ = events_tx.send(RunnerEvent::AuthCheck);
                         let _ = wake_tx.send(Request::Wake);
                     }
                 });
+            }
+            Command::Revalidate { kind, key } => {
+                let client = Arc::clone(&self.client);
+                let was_signed_in = self.last_signed_in;
+                let events_tx = self.events_tx.clone();
+                let wake_tx = self.wake_tx.clone();
+                self.pool.execute(move || {
+                    let res = client
+                        .revalidate_entry(kind, key.as_deref())
+                        .map(|()| CommandOutput::Unit);
+                    let _ = reply.send(res);
+                    if client.is_signed_in() != was_signed_in {
+                        let _ = events_tx.send(RunnerEvent::AuthCheck);
+                        let _ = wake_tx.send(Request::Wake);
+                    }
+                });
+            }
+            Command::ClearAudioCache => {
+                self.prefetch.cancel();
+                let client = Arc::clone(&self.client);
+                self.pool.execute(move || {
+                    client.cache().clear_audio();
+                    let _ = reply.send(Ok(CommandOutput::Unit));
+                });
+            }
+            Command::ClearMetadataCache => {
+                let client = Arc::clone(&self.client);
+                self.pool.execute(move || {
+                    client.clear_metadata_and_lyrics_cache();
+                    let _ = reply.send(Ok(CommandOutput::Unit));
+                });
+            }
+            Command::SetAudioCacheLimit(limit_bytes) => {
+                let bytes = if limit_bytes.is_finite() && limit_bytes > 0.0 {
+                    limit_bytes.round() as u64
+                } else {
+                    0
+                };
+                if bytes == 0 {
+                    self.prefetch.cancel();
+                }
+                let client = Arc::clone(&self.client);
+                self.pool.execute(move || {
+                    client.cache().set_audio_limit_bytes(bytes);
+                    let _ = reply.send(Ok(CommandOutput::Unit));
+                });
+                if bytes > 0 && self.current_download_ready {
+                    self.spawn_prefetch();
+                }
             }
             Command::Toggle => {
                 let res = self
@@ -685,9 +892,15 @@ impl NetEaseRunner {
                     .map_or(Ok(()), |p| p.set_play_mode(mode))
                     .map(|()| CommandOutput::Unit);
                 let _ = reply.send(res);
+                if mode == PlayMode::RepeatOne {
+                    self.prefetch.cancel();
+                } else if self.current_download_ready {
+                    self.spawn_prefetch();
+                }
                 self.publish();
             }
             Command::SetQuality(quality) => {
+                self.prefetch.cancel();
                 let plan = self.player.as_mut().and_then(|p| p.set_quality(quality));
                 if let Some(plan) = plan {
                     self.launch_switch(plan, Some(reply), false);
@@ -702,7 +915,14 @@ impl NetEaseRunner {
                     .as_mut()
                     .map_or(Ok(()), |p| p.set_liked(on))
                     .map(|()| CommandOutput::Unit);
+                let ok = res.is_ok();
                 let _ = reply.send(res);
+                if ok {
+                    let client = Arc::clone(&self.client);
+                    self.pool.execute(move || {
+                        client.refresh_liked_songs_if_changed();
+                    });
+                }
                 self.publish();
             }
             Command::PlayTrack(uri) => {
@@ -828,18 +1048,97 @@ impl NetEaseRunner {
     }
 }
 
-fn run_data_command(client: &NetEaseClient, cmd: Command) -> Answer {
+struct RevalidateTask {
+    kind: CacheEntryKind,
+    key: Option<String>,
+}
+
+fn run_data_command(client: &NetEaseClient, cmd: Command) -> (Answer, Option<RevalidateTask>) {
     match cmd {
-        Command::Home => Ok(CommandOutput::Home(client.home()?)),
-        Command::Search(q) => Ok(CommandOutput::Search(client.search(&q)?)),
-        Command::Playlist(uri) => Ok(CommandOutput::Collection(client.playlist(&uri)?)),
-        Command::Album(uri) => Ok(CommandOutput::Collection(client.album(&uri)?)),
-        Command::Artist(uri) => Ok(CommandOutput::Collection(client.artist(&uri)?)),
-        Command::LikedSongs => Ok(CommandOutput::Collection(client.liked_songs()?)),
-        Command::Library => Ok(CommandOutput::Library(client.library()?)),
-        Command::Me => Ok(CommandOutput::Me(client.me()?)),
-        Command::Lyrics(uri) => Ok(CommandOutput::Lyrics(client.lyrics(&uri)?)),
-        _ => Ok(CommandOutput::Unit),
+        Command::Home { force } => match client.query_home(force) {
+            Ok((home, stale)) => (
+                Ok(CommandOutput::Home(home)),
+                stale.then_some(RevalidateTask {
+                    kind: CacheEntryKind::Home,
+                    key: None,
+                }),
+            ),
+            Err(err) => (Err(err), None),
+        },
+        Command::Search(q) => (client.search(&q).map(CommandOutput::Search), None),
+        Command::Playlist { uri, force } => match client.query_collection(MetaKind::Playlist, &uri, force) {
+            Ok((col, stale)) => (
+                Ok(CommandOutput::Collection(col)),
+                stale.then_some(RevalidateTask {
+                    kind: CacheEntryKind::Playlist,
+                    key: Some(uri),
+                }),
+            ),
+            Err(err) => (Err(err), None),
+        },
+        Command::Album { uri, force } => match client.query_collection(MetaKind::Album, &uri, force) {
+            Ok((col, stale)) => (
+                Ok(CommandOutput::Collection(col)),
+                stale.then_some(RevalidateTask {
+                    kind: CacheEntryKind::Album,
+                    key: Some(uri),
+                }),
+            ),
+            Err(err) => (Err(err), None),
+        },
+        Command::Artist { uri, force } => match client.query_collection(MetaKind::Artist, &uri, force) {
+            Ok((col, stale)) => (
+                Ok(CommandOutput::Collection(col)),
+                stale.then_some(RevalidateTask {
+                    kind: CacheEntryKind::Artist,
+                    key: Some(uri),
+                }),
+            ),
+            Err(err) => (Err(err), None),
+        },
+        Command::LikedSongs { force } => {
+            match client.query_collection(MetaKind::LikedSongs, "", force) {
+                Ok((col, stale)) => (
+                    Ok(CommandOutput::Collection(col)),
+                    stale.then_some(RevalidateTask {
+                        kind: CacheEntryKind::LikedSongs,
+                        key: None,
+                    }),
+                ),
+                Err(err) => (Err(err), None),
+            }
+        }
+        Command::Library { force } => match client.query_library(force) {
+            Ok((lib, stale)) => (
+                Ok(CommandOutput::Library(lib)),
+                stale.then_some(RevalidateTask {
+                    kind: CacheEntryKind::Library,
+                    key: None,
+                }),
+            ),
+            Err(err) => (Err(err), None),
+        },
+        Command::Me { force } => match client.query_me(force) {
+            Ok((me, stale)) => (
+                Ok(CommandOutput::Me(me)),
+                stale.then_some(RevalidateTask {
+                    kind: CacheEntryKind::Me,
+                    key: None,
+                }),
+            ),
+            Err(err) => (Err(err), None),
+        },
+        Command::Lyrics { uri, force } => match client.query_lyrics(&uri, force) {
+            Ok((lyrics, stale)) => (
+                Ok(CommandOutput::Lyrics(lyrics)),
+                stale.then_some(RevalidateTask {
+                    kind: CacheEntryKind::Lyrics,
+                    key: Some(uri),
+                }),
+            ),
+            Err(err) => (Err(err), None),
+        },
+        _ => (Ok(CommandOutput::Unit), None),
     }
 }
 
@@ -871,11 +1170,15 @@ mod tests {
             out,
             client: client.clone(),
             pool: TaskPool::new(1),
+            prefetch: PrefetchManager::new(client.clone()),
             player: None,
             snapshot,
             last_signed_in: true,
             signing_in: None,
             active_load: None,
+            loaded_track_load_id: 0,
+            download_done_load_id: 0,
+            current_download_ready: false,
         };
         assert_eq!(state.borrow().signed_in, Some(true));
 

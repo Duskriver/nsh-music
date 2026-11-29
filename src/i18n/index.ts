@@ -6,7 +6,7 @@ import {
   addTranslations,
   availableLocales,
   setLocale,
-  t as rawT,
+  t,
 } from "nsh/i18n";
 import type {
   AppLocale,
@@ -15,22 +15,12 @@ import type {
   TranslationParams,
 } from "./translations.generated";
 
-export { addTranslations, availableLocales, setLocale };
+export { addTranslations, availableLocales, setLocale, t };
 export type { AppLocale, NoParamTranslationKey, TranslationKey, TranslationParams };
 
-type LocaleOption = { locale?: AppLocale | (string & {}) };
-
-type ArgsFor<K extends TranslationKey> =
-  keyof TranslationParams[K] extends never
-    ? [options?: LocaleOption]
-    : [options: TranslationParams[K] & LocaleOption];
-
-/** Type-safe translation lookup with compile-time validation of keys and `%{param}` arguments. */
-export function t<K extends TranslationKey>(key: K, ...args: ArgsFor<K>): string {
-  return rawT(key, args[0]);
-}
+type UntypedT = (key: string, options?: { locale?: string; [name: string]: unknown }) => string;
 
 /** Explicit escape hatch for dynamic translation keys loaded at run time via `addTranslations`. */
 export function tDynamic(key: string, options?: { locale?: string; [name: string]: unknown }): string {
-  return rawT(key, options);
+  return (t as unknown as UntypedT)(key, options);
 }

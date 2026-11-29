@@ -1,5 +1,6 @@
-//! Music engine, shared models, and the offline demo.
+//! Music engine, shared models, cache store, and the offline demo.
 
+pub mod cache;
 pub mod command;
 pub mod demo;
 pub mod engine;

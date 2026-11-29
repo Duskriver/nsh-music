@@ -105,7 +105,7 @@ test("signing out forgets the account's cache and goes back to Home", async () =
   await app.waitFor("Good evening, Ada");
   await app.press("role:button[Harbor Walk]");
   await app.waitFor("Salt air and long coats.");
-  await app.waitUntil(() => Object.keys(app.storage()).some((k) => k.startsWith("cache:v1:demo-ada:")));
+  expect(Object.keys(app.storage()).some((k) => k.startsWith("cache:"))).toBe(false);
 
   // Log out asks first; cancelling keeps the account.
   const asked: (string | null | undefined)[] = [];
@@ -127,7 +127,7 @@ test("signing out forgets the account's cache and goes back to Home", async () =
   await app.waitFor("Good evening, there");
   expect(app.enabled("role:button[Go back]")).toBe(false);
   expect(app.enabled("role:button[Go forward]")).toBe(false);
-  await app.waitUntil(() => !Object.keys(app.storage()).some((k) => k.startsWith("cache:v1:demo-ada:")));
+  expect(Object.keys(app.storage()).some((k) => k.startsWith("cache:"))).toBe(false);
 
   // Another account signs in: it sees its own home, not the last one's.
   await app.press("role:button[Log in] >> nth=0");
@@ -466,16 +466,33 @@ test("settings opens from the user menu and shortcut, and updates preferences", 
   await app.press("role:radio[Compact]");
   await app.waitUntil(() => app.storage()["ui:trackView"] === "compact");
 
-  // Clear cache empties locally cached pages.
-  await app.waitFor("role:button[Clear cache]");
-  expect(app.enabled("role:button[Clear cache]")).toBe(true);
-  await app.press("role:button[Clear cache]");
-  await app.waitFor("Cache is empty.");
-  expect(app.enabled("role:button[Clear cache]")).toBe(false);
-
-  // Go back returns to Home; mod+, opens Settings again.
+  // Play a track first so the audio disk cache is populated for Settings Storage controls.
   await app.press("role:button[Go back]");
   await app.waitFor("Good evening, Ada");
+  await app.press("role:button[Paper Lanterns]");
+  await app.waitFor("role:button[Slow River, The Quiet Fields]");
+  await app.press("role:button[Slow River, The Quiet Fields]");
+  await app.waitFor("id:player >> role:button[Pause]");
+  await app.keyboard.press("mod+,");
+  await app.waitFor("id:page-settings");
+
+  // Clear audio empties cached audio tracks, and Clear data empties pages & lyrics cache.
+  await app.waitFor("role:button[Clear audio]");
+  expect(app.enabled("role:button[Clear audio]")).toBe(true);
+  await app.press("role:button[Clear audio]");
+  await app.waitFor("Audio cache is empty.");
+  expect(app.enabled("role:button[Clear audio]")).toBe(false);
+
+  await app.waitFor("role:button[Clear data]");
+  expect(app.enabled("role:button[Clear data]")).toBe(true);
+  await app.press("role:button[Clear data]");
+  await app.waitFor("No cached pages or lyrics.");
+  expect(app.enabled("role:button[Clear data]")).toBe(false);
+  expect(Object.keys(app.storage()).some((k) => k.startsWith("cache:") || k === "cacheLimitMiB")).toBe(false);
+
+  // Go back returns to Paper Lanterns; mod+, opens Settings again.
+  await app.press("role:button[Go back]");
+  await app.waitFor("role:button[Slow River, The Quiet Fields]");
   await app.keyboard.press("mod+,");
   await app.waitFor("id:page-settings");
 });
@@ -513,4 +530,65 @@ test("language switches between Chinese and English and persists", async () => {
   await zhApp.waitFor("首页");
   await zhApp.press("role:button[用户菜单：Ada]");
   await zhApp.waitFor("role:menuitem[设置]");
+});
+
+test("scrolling a long sorted playlist recycles rows and keeps playback working", async () => {
+  const app = await open("../App.tsx", {
+    platform: "linux",
+    width: 1280,
+    height: 800,
+    locale: "en",
+    storage: LAUNCHED,
+    host: { params: { backend: "demo", demo: "rich" } },
+  });
+  await app.waitFor("Good evening, Ada");
+  await app.press("role:button[Morning Static]");
+  await app.waitFor("Soft starts for slow mornings.");
+
+  await app.press("role:button[Sort tracks: Custom order]");
+  await app.press("role:menuitemcheckbox[Title]");
+  await app.waitFor("role:button[Sort tracks: Title, ascending]");
+
+  for (let i = 0; i < 6; i++) await app.scroll("Soft starts for slow mornings.", 400);
+  await app.waitFor("role:button[Slow River, The Quiet Fields]");
+  for (let i = 0; i < 6; i++) await app.scroll("Soft starts for slow mornings.", -400);
+
+  await app.waitFor("role:button[Afterglow, Mira Vale]");
+  await app.press("role:button[Afterglow, Mira Vale]");
+  await app.waitFor("id:player >> role:button[Pause]");
+});
+
+test("switching between two sidebar playlists stays consistent after motion settles", async () => {
+  const app = await desktop({ demo: "rich" });
+  await app.waitFor("Good evening, Ada");
+
+  // Push A, wait past the 400ms settle timer so the page returns to slide, then push B.
+  await app.press("role:button[Morning Static]");
+  await app.waitFor("Soft starts for slow mornings.");
+  await app.wait(500);
+
+  await app.press("role:button[Late Trains]");
+  await app.waitFor("For the last ride home.");
+  await app.wait(500);
+
+  // Switch B -> A via sidebar (pops B back to kept A), then immediately scroll
+  // and switch A -> B again.
+  await app.press("role:button[Morning Static]");
+  await app.waitFor("Soft starts for slow mornings.");
+  await app.scroll("Soft starts for slow mornings.", 400);
+  await app.scroll("Soft starts for slow mornings.", -400);
+  await app.wait(500);
+
+  await app.press("role:button[Late Trains]");
+  await app.waitFor("For the last ride home.");
+  await app.scroll("For the last ride home.", 400);
+  await app.scroll("For the last ride home.", -400);
+
+  // Back still returns to A and the page remains interactive.
+  await app.press("role:button[Go back]");
+  await app.waitFor("Soft starts for slow mornings.");
+  const first = collection("netease:playlist:morningstatic")?.tracks[0];
+  expect(first).toBeDefined();
+  await app.press(`role:button[${first!.name}, ${first!.artists}]`);
+  await app.waitFor("id:player >> role:button[Pause]");
 });

@@ -11,6 +11,7 @@
 import {
   Animated,
   type AnimatedValue,
+  batch,
   cleanup,
   type CompositeAnimation,
   createAnimatedValue,
@@ -34,6 +35,58 @@ import { DURATION, EASING, SPRING } from "./tokens";
  * reads nothing else. */
 export function enter(preset: MotionName = "fadeInUp", delay = 0) {
   return untracked(() => createMotion({ enter: preset, delay }).style);
+}
+
+/** A style that plays `preset` when the view mounts (after `firstDelay`),
+ * and replays it (after `delay`) whenever `wave.entry()` advances past its
+ * initial value (e.g. a kept page switched to again from the sidebar).
+ * Settled immediately if `wave.cancel()` is called (e.g. user starts scrolling). */
+export function enterOn(preset: MotionName, wave: ListWave, delay = 0, firstDelay = delay) {
+  const m = untracked(() => createMotion(reduceMotion() ? undefined : { initial: { opacity: 0 } }));
+  let offCancel: (() => void) | null = null;
+  let seq = 0;
+  const clearCancel = () => {
+    offCancel?.();
+    offCancel = null;
+  };
+  const play = (wait: number) => {
+    const ticket = ++seq;
+    clearCancel();
+    if (reduceMotion()) {
+      m.reset();
+      return;
+    }
+    m.stop();
+    m.opacity.set(0);
+    offCancel = wave.onCancel(() => {
+      offCancel = null;
+      if (ticket !== seq) return;
+      seq++;
+      m.reset();
+    });
+    void m.play(preset, { delay: wait }).then(({ finished }) => {
+      if (finished && ticket === seq) clearCancel();
+    });
+  };
+  untracked(() => {
+    if (!reduceMotion()) play(firstDelay);
+  });
+  let last = untracked(() => wave.entry());
+  effect(() => {
+    const now = wave.entry();
+    untracked(() => {
+      if (now === last) return;
+      last = now;
+      if (now <= 0) return;
+      play(delay);
+    });
+  });
+  cleanup(() => {
+    seq++;
+    clearCancel();
+    m.stop();
+  });
+  return m.style;
 }
 
 // ---- Lean motions ----
@@ -71,13 +124,14 @@ function leanMotion<C extends LeanChannel>(channels: readonly C[]) {
   };
   return {
     values,
-    play(spec: LeanSpec<C>, delay: number) {
+    play(spec: LeanSpec<C>, delay: number, onDone?: () => void) {
       stop();
       if (reduceMotion()) {
         for (const c of channels) {
           const track = spec.tracks[c];
           values[c].set(track[track.length - 1].value);
         }
+        onDone?.();
         return;
       }
       running = Animated.parallel(
@@ -85,7 +139,9 @@ function leanMotion<C extends LeanChannel>(channels: readonly C[]) {
           Animated.keyframes(values[c], { keyframes: spec.tracks[c], duration: spec.duration, easing: spec.easing, delay }),
         ),
       );
-      void running.start();
+      void running.start(({ finished }) => {
+        if (finished) onDone?.();
+      });
     },
     stop,
     /** Stops it and puts every channel back at rest. */
@@ -327,36 +383,41 @@ const platformTerminal = () => platform.idiom === "terminal";
 
 // ---- List waves ----
 //
-// A list's items come in as a wave when its page opens (going back to it in
-// the stack shows it as it was, with nothing coming in), and an item that comes into view later (a
-// row scrolled to, a card scrolled across, new search results) comes in on
-// its own (several at once: a short staircase, in order). Each item comes in once: a
-// recycled cell given an item already shown, a re-render or a playback tick
-// does nothing. An item's motions are made once, in its body; an effect on
-// its key and the page's entries plays them.
+// A list's visible items come in as a wave when its page opens (or when new
+// search results arrive); going back to it in the stack shows it as it was,
+// with nothing coming in. Items scrolled into view later appear immediately
+// at rest, and settled cells detach their animated transform styles so fast
+// scrolling through long playlists allocates no animated nodes and pays no
+// per-cell style recomputation.
 
-/** How long after the page is entered (or the content shows) its items
- * still come in as a wave; items shown after that come in on their own. */
-const OPENING = 900;
-/** Items shown later (scrolled to) in the same moment come in as a short
- * staircase of their own: this long apart, ms, the first at once. */
-const LATE_STEP = 16;
-/** How many of them take a turn; the rest come in with the last. */
-const LATE_TURNS = 6;
+/** How long after the page is entered (or the content shows) its visible
+ * items still come in as an opening wave; items shown after that (or once the
+ * user scrolls) appear immediately at rest. */
+const OPENING = 300;
 
 /** A list's entrances: one per list (a child per card row), made where the
  * list's content is made. */
 export interface ListWave {
   /** How many times the page has been entered (tracked): 0 while it is not
-   * shown yet, then 1, and one more each time it is opened again (a root
-   * chosen again: `reenter`). Going back to it doesn't enter it again. */
+   * shown yet, then 1, and one more each time it is opened again (a root or
+   * sidebar playlist chosen again: `reenter`). Going back to it doesn't enter
+   * it again. */
   entry(): number;
-  /** Asks to bring item `key` (at `index`) in; `run` gets its delay (ms) and
-   * whether it belongs to the initial page opening (`opening`), after the
-   * items asked for in the same moment are put in order. Returns `"opening"`,
-   * `"late"` (scrolled into view after opening), or `false` when it already
-   * came in during this entry. */
-  request(key: string, index: number, turns: number, run: (delay: number, opening: boolean) => void): "opening" | "late" | false;
+  /** Asks to bring item `key` (at `index`) in during the opening window;
+   * `run` gets its delay (ms) after the opening items in this tick are put in
+   * order. Returns `true` when queued for opening, else `false`. Only items
+   * near the viewport participate so off-screen overscan cells allocate no
+   * animation nodes. */
+  request(key: string, index: number, turns: number, run: (delay: number) => void): boolean;
+  /** Closes the active opening window and settles any running opening
+   * animations immediately (called when the user starts scrolling). */
+  cancel(): void;
+  /** Registers a settle callback invoked when `cancel()` fires; returns an
+   * unsubscribe function. */
+  onCancel(fn: () => void): () => void;
+  /** Feeds `List`'s `onViewableItemsChange` so re-entries only animate rows
+   * actually in view, and scrolling away cancels any active opening wave. */
+  onViewableItemsChange(info: { viewableItems: { index: number; isViewable: boolean }[] }): void;
   /** Starts a new wave for items not shown yet (a new search's results). */
   restart(): void;
   /** A wave of its own over the same entries, starting `offset` ms later (a
@@ -366,10 +427,10 @@ export interface ListWave {
 
 /** Makes a list's wave. `isTop`: whether its page is the one shown
  * (tracked). `reenter`: a count (tracked) that goes up each time the page is
- * opened anew (a root chosen from the sidebar or a tab, even while shown:
- * `rootOpens`); its items come in again then. `afterReveal`: its content
- * took a skeleton's place, so the first wave waits for the skeleton to half
- * fade. */
+ * opened anew (a root or sidebar collection chosen again: `rootOpens`,
+ * `sidebarOpens`); its visible items come in again then. `afterReveal`: its
+ * content took a skeleton's place, so the first wave waits for the skeleton
+ * to half fade. */
 export function createListWave(options: { isTop: () => boolean; reenter?: () => number; afterReveal?: boolean }): ListWave {
   const made = Date.now();
   // Entered when it first shows, and again when it is opened anew while or
@@ -379,6 +440,20 @@ export function createListWave(options: { isTop: () => boolean; reenter?: () => 
   const entries = signal(untracked(options.isTop) ? 1 : 0);
   let seenOpens = untracked(() => options.reenter?.() ?? 0);
   let windowStart = made;
+  let closed = false;
+  const cancels = new Set<() => void>();
+  const clearPendingCallbacks = new Set<() => void>();
+  const cancel = () => {
+    closed = true;
+    for (const clear of clearPendingCallbacks) clear();
+    if (cancels.size === 0) return;
+    const fns = Array.from(cancels);
+    cancels.clear();
+    batch(() => {
+      for (const fn of fns) fn();
+    });
+  };
+  const resetOnEntry = new Set<() => void>();
   effect(() => {
     const top = options.isTop();
     const opens = options.reenter?.() ?? 0;
@@ -388,37 +463,85 @@ export function createListWave(options: { isTop: () => boolean; reenter?: () => 
       if (!top) return;
       if (entries() > 0 && !opened) return;
       windowStart = Date.now();
+      closed = false;
+      for (const reset of resetOnEntry) reset();
       entries.set(entries() + 1);
     });
   });
   const start = () => (options.afterReveal && windowStart === made ? AFTER_REVEAL : WAVE.start);
   const make = (offset: number, restartAt: { at: number }): ListWave => {
     const seen = new Map<string, number>();
-    let pending: { index: number; turns: number; opening: boolean; run: (delay: number, opening: boolean) => void }[] = [];
-    const flush = () => {
-      const batch = pending.sort((a, b) => a.index - b.index);
+    let pending: { index: number; turns: number; run: (delay: number) => void }[] = [];
+    let viewFirst = -1;
+    let viewLast = -1;
+    let entryFirst = -1;
+    let entryLast = -1;
+    clearPendingCallbacks.add(() => {
       pending = [];
-      batch.forEach((item, rank) => {
-        item.run(
-          item.opening
-            ? start() + offset + waveDelay(rank, item.turns) + Math.round(scatter(item.index, 0) * WAVE_VARY.lag)
-            : waveDelayBy(rank, LATE_TURNS, LATE_STEP),
-          item.opening,
-        );
+    });
+    resetOnEntry.add(() => {
+      entryFirst = viewFirst;
+      entryLast = viewLast;
+    });
+    const inView = (index: number, turns: number): boolean => {
+      if (viewFirst >= 0 && viewLast >= viewFirst) {
+        // Include 1-row margin at each edge for partially visible items
+        // (KEYS_VIEWABILITY uses itemVisibleThreshold: 1).
+        return index >= viewFirst - 1 && index <= viewLast + 1;
+      }
+      // Before the first viewability report, the list is at the top: only
+      // the first screen's worth enters the wave; off-screen overscan cells
+      // stay at rest without allocating animated nodes.
+      return index >= 0 && index < turns + 2;
+    };
+    const flush = () => {
+      if (pending.length === 0) return;
+      const items = pending.sort((a, b) => a.index - b.index);
+      pending = [];
+      if (closed) return;
+      items.forEach((item, rank) => {
+        item.run(start() + offset + waveDelay(rank, item.turns) + Math.round(scatter(item.index, 0) * WAVE_VARY.lag));
       });
     };
     return {
       entry: () => entries(),
       request(key, index, turns, run) {
         const entry = untracked(entries);
-        if (entry === 0 || seen.get(key) === entry) return false;
+        const opening = !closed && Date.now() - Math.max(windowStart, restartAt.at) < OPENING;
+        if (!opening || entry === 0 || seen.get(key) === entry || !inView(index, turns)) return false;
         seen.set(key, entry);
-        const opening = Date.now() - Math.max(windowStart, restartAt.at) < OPENING;
         if (pending.length === 0) void Promise.resolve().then(flush);
-        pending.push({ index, turns, opening, run });
-        return opening ? "opening" : "late";
+        pending.push({ index, turns, run });
+        return true;
+      },
+      cancel,
+      onCancel(fn) {
+        cancels.add(fn);
+        return () => {
+          cancels.delete(fn);
+        };
+      },
+      onViewableItemsChange(info) {
+        let lo = -1;
+        let hi = -1;
+        for (const t of info.viewableItems) {
+          if (!t.isViewable) continue;
+          if (lo < 0 || t.index < lo) lo = t.index;
+          if (t.index > hi) hi = t.index;
+        }
+        if (lo < 0) return;
+        const moved = entryFirst >= 0 && (lo !== entryFirst || Math.abs(hi - entryLast) > 1);
+        viewFirst = lo;
+        viewLast = hi;
+        if (entryFirst < 0) {
+          entryFirst = lo;
+          entryLast = hi;
+        } else if (moved) {
+          cancel();
+        }
       },
       restart() {
+        closed = false;
         restartAt.at = Date.now();
       },
       child(childOffset = 0) {
@@ -432,11 +555,10 @@ export function createListWave(options: { isTop: () => boolean; reenter?: () => 
 /** An item's entrance in its list's wave, in three layers on their own
  * timelines during page opening: the item (`axis`: a row slides in right to
  * left, a card rises), then its cover's flip and its words' shorter slide.
- * Items scrolled into view later use a lighter single-layer entrance so fast
- * scrolling stays smooth without extra 3D flip timelines. Played when `key`
- * first shows in an entry. Call it once, in the item's body; bind `style` on
- * the item, `cover` on a view around its cover and `text` on a view around
- * its words. Nothing in a terminal or without a wave. */
+ * Animated values and styles are allocated lazily only if an opening wave
+ * runs, and detached once settled so recycled cells scrolled into view later
+ * pay zero animation or style overhead. Call it once in the item's body and
+ * read `entrance.style`, `entrance.cover` and `entrance.text`. */
 export function listItemEntrance(options: {
   wave: ListWave | undefined;
   key: () => string;
@@ -451,16 +573,58 @@ export function listItemEntrance(options: {
   if (!wave || platformTerminal()) return { style: undefined, cover: undefined, text: undefined };
   const axis = options.axis;
   const anyTurn = options.coverTurn === "any";
-  // Only the channels that move (`leanMotion`): made once per cell. A card's
-  // cover may turn about either axis; a row's only about its vertical one.
-  const item = leanMotion(["opacity", axis] as const);
-  const words = leanMotion(["opacity", axis] as const);
-  const flip = leanMotion<"opacity" | "rotateX" | "rotateY">(anyTurn ? ["opacity", "rotateX", "rotateY"] : ["opacity", "rotateY"]);
+  const along = (v: AnimatedValue) => (axis === "translateX" ? { translateX: v } : { translateY: v });
+  let motions: {
+    item: ReturnType<typeof leanMotion<"opacity" | "translateX" | "translateY">>;
+    words: ReturnType<typeof leanMotion<"opacity" | "translateX" | "translateY">>;
+    flip: ReturnType<typeof leanMotion<"opacity" | "rotateX" | "rotateY">>;
+    itemStyle: { opacity: AnimatedValue; transform: ({ translateX: AnimatedValue } | { translateY: AnimatedValue })[] };
+    coverStyle: {
+      opacity: AnimatedValue;
+      transform: ({ perspective: number } | { rotateX: AnimatedValue } | { rotateY: AnimatedValue })[];
+    };
+    textStyle: { opacity: AnimatedValue; transform: ({ translateX: AnimatedValue } | { translateY: AnimatedValue })[] };
+  } | null = null;
+  const ensure = () => {
+    if (motions) return motions;
+    const item = leanMotion(["opacity", axis] as const);
+    const words = leanMotion(["opacity", axis] as const);
+    const flip = leanMotion<"opacity" | "rotateX" | "rotateY">(
+      anyTurn ? ["opacity", "rotateX", "rotateY"] : ["opacity", "rotateY"],
+    );
+    motions = {
+      item,
+      words,
+      flip,
+      itemStyle: { opacity: item.values.opacity, transform: [along(item.values[axis])] },
+      coverStyle: {
+        opacity: flip.values.opacity,
+        transform: anyTurn
+          ? [{ perspective: COVER_PERSPECTIVE }, { rotateX: flip.values.rotateX }, { rotateY: flip.values.rotateY }]
+          : [{ perspective: COVER_PERSPECTIVE }, { rotateY: flip.values.rotateY }],
+      },
+      textStyle: { opacity: words.values.opacity, transform: [along(words.values[axis])] },
+    };
+    return motions;
+  };
+  const active = signal(false);
   let last = "";
   let lastEntry = -1;
   let seq = 0;
-  let itemDirty = false;
-  let layersDirty = false;
+  let offCancel: (() => void) | null = null;
+  const clearCancel = () => {
+    offCancel?.();
+    offCancel = null;
+  };
+  const resetActive = () => {
+    clearCancel();
+    if (active()) {
+      motions?.item.reset();
+      motions?.words.reset();
+      motions?.flip.reset();
+      active.set(false);
+    }
+  };
   effect(() => {
     const key = options.key();
     const entry = wave.entry();
@@ -470,75 +634,71 @@ export function listItemEntrance(options: {
       lastEntry = entry;
       const ticket = ++seq;
       const index = options.index();
-      if (!key) return;
+      if (!key || reduceMotion()) {
+        resetActive();
+        return;
+      }
       const distance = vary(WAVE_DISTANCE, WAVE_VARY.distance, scatter(index, 1));
       const textDistance = vary(TEXT_DISTANCE, WAVE_VARY.distance, scatter(index, 6));
       const turn = anyTurn ? CARD_TURNS[Math.floor(scatter(index, 7) * CARD_TURNS.length)] : ROW_TURN;
-      const mode = wave.request(key, index, options.turns, (delay, opening) => {
-        if (ticket !== seq) return;
-        if (!opening) {
-          // Scroll-in: single-layer fast entrance (2 channels instead of 6-7)
-          // to avoid jank while scrolling long playlists.
-          item.play(slideIn(axis, distance * 0.5, DURATION.fast), delay);
-          return;
-        }
+      const requested = wave.request(key, index, options.turns, (delay) => {
+        if (ticket !== seq || !motions) return;
         const pace = (salt: number) => Math.round(vary(WAVE_DURATION, WAVE_VARY.duration, scatter(index, salt)));
         const lag = (layer: { base: number; spread: number }, salt: number) =>
           layer.base + Math.round(scatter(index, salt) * layer.spread);
-        item.play(slideIn(axis, distance, pace(2)), delay);
-        flip.play(coverFlipSpec(turn, pace(4)), delay + lag(LAYER_LAG.cover, 3));
-        words.play(slideIn(axis, textDistance, pace(8)), delay + lag(LAYER_LAG.text, 9));
+        let remaining = 3;
+        const done = () => {
+          if (ticket === seq && --remaining === 0) {
+            clearCancel();
+            active.set(false);
+          }
+        };
+        motions.item.play(slideIn(axis, distance, pace(2)), delay, done);
+        motions.flip.play(coverFlipSpec(turn, pace(4)), delay + lag(LAYER_LAG.cover, 3), done);
+        motions.words.play(slideIn(axis, textDistance, pace(8)), delay + lag(LAYER_LAG.text, 9), done);
       });
-      if (mode === "opening") {
-        // Hidden where each layer starts until its turn comes.
-        itemDirty = true;
-        layersDirty = true;
-        item.values.opacity.set(0);
-        item.values[axis].set(distance);
-        words.values.opacity.set(0);
-        words.values[axis].set(textDistance);
-        flip.values.opacity.set(0);
-        flip.values[turn.channel].set(turn.from);
-      } else if (mode === "late") {
-        itemDirty = true;
-        if (layersDirty) {
-          words.reset();
-          flip.reset();
-          layersDirty = false;
-        }
-        item.values.opacity.set(0);
-        item.values[axis].set(distance * 0.5);
-      } else {
-        // Shown before in this entry (a cell given it back): at rest.
-        if (itemDirty) {
-          item.reset();
-          itemDirty = false;
-        }
-        if (layersDirty) {
-          words.reset();
-          flip.reset();
-          layersDirty = false;
-        }
+      if (!requested) {
+        resetActive();
+        return;
       }
+      const m = ensure();
+      m.item.stop();
+      m.words.stop();
+      m.flip.stop();
+      // Hidden where each layer starts until its turn comes.
+      m.item.values.opacity.set(0);
+      m.item.values[axis].set(distance);
+      m.words.values.opacity.set(0);
+      m.words.values[axis].set(textDistance);
+      m.flip.values.opacity.set(0);
+      m.flip.values[turn.channel].set(turn.from);
+      clearCancel();
+      offCancel = wave.onCancel(() => {
+        offCancel = null;
+        if (ticket !== seq) return;
+        seq++;
+        resetActive();
+      });
+      active.set(true);
     });
   });
   cleanup(() => {
-    item.stop();
-    words.stop();
-    flip.stop();
+    seq++;
+    clearCancel();
+    motions?.item.stop();
+    motions?.words.stop();
+    motions?.flip.stop();
   });
-  // As a motion's style binds them; the channels at rest are left out (they
-  // change nothing).
-  const along = (v: AnimatedValue) => (axis === "translateX" ? { translateX: v } : { translateY: v });
   return {
-    style: { opacity: item.values.opacity, transform: [along(item.values[axis])] },
-    cover: {
-      opacity: flip.values.opacity,
-      transform: anyTurn
-        ? [{ perspective: COVER_PERSPECTIVE }, { rotateX: flip.values.rotateX }, { rotateY: flip.values.rotateY }]
-        : [{ perspective: COVER_PERSPECTIVE }, { rotateY: flip.values.rotateY }],
+    get style() {
+      return active() ? motions?.itemStyle : undefined;
     },
-    text: { opacity: words.values.opacity, transform: [along(words.values[axis])] },
+    get cover() {
+      return active() ? motions?.coverStyle : undefined;
+    },
+    get text() {
+      return active() ? motions?.textStyle : undefined;
+    },
   };
 }
 
