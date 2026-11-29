@@ -461,9 +461,11 @@ paused or with reduced motion.
 ### Logo
 
 `icon.svg` defines a white music note on a red tile. The app and installer
-use the rendered PNG. The website uses the SVG, and the tray uses the note
-alone in the panel’s text colour. The logo is 44pt beside a title and
-subtitle, and 18pt in the title bar.
+use the rendered PNG. On macOS, `icon-macos.png` gives the same artwork a
+100px transparent inset on each side of the 1024px canvas for the Dock.
+The website uses the SVG, and the tray uses the note alone in the panel’s
+text colour. The logo is 44pt beside a title and subtitle, and 18pt in the
+title bar.
 
 ## The music light
 

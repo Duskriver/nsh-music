@@ -109,14 +109,16 @@ export function installDesktopShell(opts: DesktopShellOptions): DesktopShell {
   // desktop such as Omarchy's draws none, and the page header has Close.
   if (platform.os === "linux") win.set({ titleBar: { style: "default" } });
 
-  const showWindow = () => {
-    win.show(); // Also restores it when minimized.
-    win.focus();
-  };
+  // Focus shows hidden windows and lets AppKit restore a minimized window
+  // before ordering it to the front.
+  const showWindow = () => win.focus();
 
-  // macOS Dock / Finder reopen (and second launches elsewhere): restore and
-  // focus the main window instead of letting the app stay minimized/hidden.
-  cleanup(Application.on("reopen", showWindow));
+  cleanup(Application.on("reopen", () => {
+    // The Dock activates the app. On older NSH runtimes, focusing a
+    // minimized window also orders it front during AppKit's restore.
+    if (platform.os === "macos" && win.state()?.minimized) win.restore();
+    else showWindow();
+  }));
 
   const stopClose = win.on("closePress", () => {
     if (hidesOnClose) win.hide();

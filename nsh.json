@@ -3,7 +3,14 @@
   "id": "io.github.duskriver.nsh-music",
   "version": "0.1.6",
   "build": 6,
-  "icon": "icon.png",
+  "icon": {
+    "macos": "icon-macos.png",
+    "windows": "icon.png",
+    "linux": "icon.png",
+    "ios": "icon.png",
+    "android": "icon.png",
+    "web": "icon.png"
+  },
   "appearance": "system",
   "theme": "theme.json",
   "window": {
