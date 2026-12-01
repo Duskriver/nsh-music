@@ -11,7 +11,7 @@
 // systems, the demo) effects run at a resting level; paused, they hold
 // still; with reduced motion they rest. In a terminal: a plain box.
 
-import { Animated, type AnimatedValue, cleanup, createAnimatedValue, Easing, effect, type JSX, reduceMotion, Shader, signal, token, View } from "nsh";
+import { Animated, type AnimatedValue, cleanup, createAnimatedValue, Easing, effect, type JSX, lifecycle, reduceMotion, Shader, signal, token, View } from "nsh";
 import { audioLevels, liveValues, ZERO_FRAME } from "../../platform/audio";
 import { alpha } from "../../state/tint";
 import { terminal } from "./controls";
@@ -802,6 +802,10 @@ const CLOCK_S = 600;
 // native loops (silence, or a platform without metering).
 const FRAME_GAP_MS = 250;
 
+function lightVisible(): boolean {
+  return lifecycle() !== "background";
+}
+
 /** Every uniform of HEAD's struct: the music's (live, resting, or still)
  * and the colours, for `effect`. Call in a component's body. The music's
  * numbers are animated values set as the levels change, so the uniforms
@@ -809,7 +813,7 @@ const FRAME_GAP_MS = 250;
  * the size. */
 function lightUniforms(props: { effect: ToolbarEffect; colors: string[]; playing: boolean }) {
   const audio = audioLevels();
-  const on = () => props.playing && !reduceMotion();
+  const on = () => props.playing && lightVisible() && !reduceMotion();
   const live = liveValues(SLOTS);
   // Time moves the light while it plays, metered or not: the colours
   // travel round every 24 s; the clock wraps every ten minutes, where no
@@ -859,6 +863,10 @@ function lightUniforms(props: { effect: ToolbarEffect; colors: string[]; playing
     // Paused (or less motion): everything at 0, and the music's frames not
     // followed (not read), so they run nothing here.
     if (!on()) {
+      if (watch !== null) {
+        clearTimeout(watch);
+        watch = null;
+      }
       for (let i = 0; i < SLOTS; i++) live.set(i, 0);
       live.set(SINCE, 2);
       fed.set(false);
@@ -931,6 +939,7 @@ export function PlayerGlass(props: {
   /** The cover's colours, most telling first; an effect takes the first it
    * needs, repeating them when the cover has fewer. */
   colors: string[];
+  hasTrack: boolean;
   playing: boolean;
   radius?: number;
   class?: string;
@@ -950,13 +959,16 @@ export function PlayerGlass(props: {
         class="absolute inset-0 border border-white/10"
         style={{ backgroundColor: alpha(String(token("player")), 1), borderRadius: radius() }}
       />
-      <Shader
-        source={LIGHTS[props.effect]}
-        accessibilityElementsHidden
-        paused={!light.on()}
-        class="absolute inset-0"
-        uniforms={light.uniforms({ strength: 0.6, radius: radius(), reach: 40 })}
-      />
+      <If when={props.hasTrack && lightVisible()}>
+        <Shader
+          testID="music-light"
+          source={LIGHTS[props.effect]}
+          accessibilityElementsHidden
+          paused={!light.on()}
+          class="absolute inset-0"
+          uniforms={light.uniforms({ strength: 0.6, radius: radius(), reach: 40 })}
+        />
+      </If>
       {props.children}
     </View>
   );
@@ -965,19 +977,22 @@ export function PlayerGlass(props: {
 /** The music's light along the bottom of its parent (`absolute`, first
  * child), the crests reaching up to `reach` points. Only that strip is
  * drawn: the rest of the page costs nothing. */
-export function MusicLight(props: { effect: ToolbarEffect; colors: string[]; playing: boolean; reach: number }) {
+export function MusicLight(props: { effect: ToolbarEffect; colors: string[]; hasTrack: boolean; playing: boolean; reach: number }) {
   if (terminal) return <View class="hidden" />;
   const light = lightUniforms(props);
   // Each effect its own height (only that strip is drawn).
   const reach = () => props.reach * REACH[props.effect];
   return (
-    <Shader
-      source={LIGHTS[props.effect]}
-      accessibilityElementsHidden
-      paused={!light.on()}
-      class="absolute inset-x-0 bottom-0"
-      style={{ height: Math.ceil(reach() + 24) }}
-      uniforms={light.uniforms({ strength: 0.7, radius: 0, reach: reach() })}
-    />
+    <If when={props.hasTrack && lightVisible()}>
+      <Shader
+        testID="music-light"
+        source={LIGHTS[props.effect]}
+        accessibilityElementsHidden
+        paused={!light.on()}
+        class="absolute inset-x-0 bottom-0"
+        style={{ height: Math.ceil(reach() + 24) }}
+        uniforms={light.uniforms({ strength: 0.7, radius: 0, reach: reach() })}
+      />
+    </If>
   );
 }

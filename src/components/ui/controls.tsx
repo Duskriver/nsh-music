@@ -4,7 +4,7 @@
 // In a terminal (`terminal`), images do not draw: icon-only controls show a
 // short text label, and covers take no Cells.
 
-import { type AnimatedValue, effect, Image, platform, type MotionSpec, reduceMotion, signal, Text, token, untracked, View } from "nsh";
+import { type Accessor, type AnimatedValue, context, effect, Image, lifecycle, platform, type MotionSpec, reduceMotion, signal, Text, token, untracked, View } from "nsh";
 import type { JSX, ViewProps } from "nsh";
 import { Button, Radio, RadioGroup, Slider, Switch, Tooltip } from "nsh/base";
 import { t } from "../../i18n";
@@ -308,6 +308,9 @@ export function TextLink(props: { label: string; onPress: () => void; small?: bo
   );
 }
 
+/** Whether the page still needs its covers, including during a transition. */
+export const PageArtwork = context<Accessor<boolean>>(() => true);
+
 /** An item's image, square (or round for an artist), with a glyph while it
  * has none. Sized by `size` (points) or by `class` (`w-full max-w-52`). In a
  * terminal it takes no Cells. `liked` is Liked Songs' own cover, a red heart
@@ -321,6 +324,8 @@ export function Cover(props: {
   class?: string;
 }) {
   if (terminal) return <View class="hidden" />;
+  const pageArtwork = PageArtwork();
+  const showArtwork = () => pageArtwork() && lifecycle() !== "background";
   const glyph = () => (props.size ? Math.max(16, props.size * 0.42) : 72);
   return (
     <View
@@ -329,13 +334,15 @@ export function Cover(props: {
       } ${props.size ? "" : "aspect-square w-full"} ${props.class ?? ""}`}
       style={props.size ? { width: props.size, height: props.size } : {}}
     >
-      <Icon
-        name={props.liked ? "heartFilled" : (props.fallback ?? "music")}
-        size={props.liked ? glyph() : props.size ? Math.max(16, props.size * 0.4) : 40}
-        color={props.liked ? "liked-foreground" : "muted-foreground"}
-      />
-      <If when={props.src && !props.liked}>
-        <Image src={props.src} accessibilityElementsHidden class="absolute inset-0 object-cover" />
+      <If when={showArtwork()}>
+        <Icon
+          name={props.liked ? "heartFilled" : (props.fallback ?? "music")}
+          size={props.liked ? glyph() : props.size ? Math.max(16, props.size * 0.4) : 40}
+          color={props.liked ? "liked-foreground" : "muted-foreground"}
+        />
+        <If when={props.src && !props.liked}>
+          <Image src={props.src} accessibilityElementsHidden class="absolute inset-0 object-cover" />
+        </If>
       </If>
     </View>
   );

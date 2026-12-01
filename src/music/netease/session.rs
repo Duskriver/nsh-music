@@ -741,10 +741,10 @@ impl NetEaseRunner {
 
                 self.publish();
 
-                let Some(ref p) = self.player else {
+                let Some(ref mut p) = self.player else {
                     return;
                 };
-                let need_audio = p.has_audio_sink();
+                let need_audio = p.ensure_audio_sink();
                 let selection = self.client.audio_selection_for_session(generation);
                 let load_seq: Arc<AtomicU64> = p.load_seq();
                 let client = Arc::clone(&self.client);

@@ -41,6 +41,7 @@ export function PlayerBar() {
     <PlayerGlass
       effect={lightEffect()}
       colors={colors()}
+      hasTrack={hasTrack()}
       playing={player().playing}
       testID="player"
       radius={stacked() ? 36 : undefined}

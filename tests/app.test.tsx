@@ -324,6 +324,29 @@ test("the music light switches to Current, and Random picks another for each tra
   await app.waitUntil(() => shown() !== undefined && shown() !== first);
 });
 
+test("the music light unmounts in the background and returns with the window", async () => {
+  const app = await desktop();
+  await app.waitFor("Good evening, Ada");
+  expect(app.count("id:music-light")).toBe(0);
+  await app.press("role:button[Paper Lanterns]");
+  await app.press("role:button[Slow River, The Quiet Fields]");
+  await app.waitFor("id:player >> role:button[Pause]");
+  await app.waitFor("id:music-light");
+  await app.setLifecycle("background");
+  expect(app.count("id:music-light")).toBe(0);
+  await app.setLifecycle("inactive");
+  await app.waitFor("id:music-light");
+
+  await app.press("id:player >> role:button[Lyrics]");
+  await app.waitFor("role:button[Close Now Playing]");
+  await app.waitFor("id:music-light");
+  await app.setLifecycle("background");
+  expect(app.count("id:music-light")).toBe(0);
+  await app.setLifecycle("active");
+  await app.waitFor("role:button[Close Now Playing]");
+  await app.waitFor("id:music-light");
+});
+
 test("audio quality switches and persists", async () => {
   const app = await desktop();
   await app.waitFor("Good evening, Ada");
@@ -558,10 +581,35 @@ test("scrolling a long sorted playlist recycles rows and keeps playback working"
   await app.waitFor("id:player >> role:button[Pause]");
 });
 
-test("switching between two sidebar playlists stays consistent after motion settles", async () => {
+test("Home restores a shelf's horizontal offset and loads distant cards on scroll", async () => {
   const app = await desktop({ demo: "rich" });
   await app.waitFor("Good evening, Ada");
 
+  const card = "role:button[Quiet Machines, Playlist · Demo] >> nth=0";
+  await app.waitFor(card);
+  const initialX = app.layout(card)!.x;
+  await app.scroll(card, 288);
+  await app.wait(600);
+  const scrolledX = app.layout(card)!.x;
+  expect(scrolledX).toBeLessThan(initialX - 100);
+  await app.press(card);
+  await app.waitFor("A long playlist, for scrolling.");
+  await app.wait(650);
+  await app.press("role:button[Go back]");
+  await app.waitFor(card);
+  await app.wait(600);
+  expect(Math.abs(app.layout(card)!.x - scrolledX)).toBeLessThan(2);
+
+  for (let i = 0; i < 4; i++) await app.scroll("id:page-home", 550);
+  const artist = "role:button[The Velvet Letters, Artist] >> nth=0";
+  await app.waitFor(artist);
+  await app.press(artist);
+  await app.waitFor("id:page-netease:artist:artist0");
+});
+
+test("switching between two sidebar playlists stays consistent after motion settles", async () => {
+  const app = await desktop({ demo: "rich" });
+  await app.waitFor("Good evening, Ada");
   // Push A, wait past the 400ms settle timer so the page returns to slide, then push B.
   await app.press("role:button[Morning Static]");
   await app.waitFor("Soft starts for slow mornings.");
@@ -575,20 +623,23 @@ test("switching between two sidebar playlists stays consistent after motion sett
   // and switch A -> B again.
   await app.press("role:button[Morning Static]");
   await app.waitFor("Soft starts for slow mornings.");
-  await app.scroll("Soft starts for slow mornings.", 400);
-  await app.scroll("Soft starts for slow mornings.", -400);
+  const row = "role:button[Ropes, Low Harbor]";
+  const initialY = app.layout(row)!.y;
+  await app.scroll("Soft starts for slow mornings.", 300);
   await app.wait(500);
+  const scrolledY = app.layout(row)!.y;
+  expect(scrolledY).toBeLessThan(initialY - 100);
 
   await app.press("role:button[Late Trains]");
   await app.waitFor("For the last ride home.");
   await app.scroll("For the last ride home.", 400);
   await app.scroll("For the last ride home.", -400);
+  await app.wait(650);
 
-  // Back still returns to A and the page remains interactive.
+  // Back restores the same track at the same vertical offset.
   await app.press("role:button[Go back]");
-  await app.waitFor("Soft starts for slow mornings.");
-  const first = collection("netease:playlist:morningstatic")?.tracks[0];
-  expect(first).toBeDefined();
-  await app.press(`role:button[${first!.name}, ${first!.artists}]`);
+  await app.waitFor(row);
+  expect(Math.abs(app.layout(row)!.y - scrolledY)).toBeLessThan(2);
+  await app.press(row);
   await app.waitFor("id:player >> role:button[Pause]");
 });

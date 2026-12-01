@@ -3,7 +3,7 @@
 // Each opened collection is a page of its own in the stack, with its own
 // list and scroll position.
 
-import { computed, effect, List, type ListRef, reduceMotion, Text, untracked, View } from "nsh";
+import { computed, List, type ListRef, reduceMotion, Text, untracked, View } from "nsh";
 import { t } from "../i18n";
 import { type Collection, kindOf } from "../backend/types";
 import { AppPage } from "../components/page";
@@ -29,7 +29,7 @@ import {
   Reveal,
 } from "../components/ui/feedback";
 import { collectionQuery } from "../data/queries";
-import { isCurrentTrack, isPlayingContext, playFrom, rememberTracks, toggleCollection } from "../state/player";
+import { isCurrentTrack, isPlayingContext, playFrom, toggleCollection } from "../state/player";
 import { ready, signedIn, signIn } from "../state/session";
 
 function kindLabel(kind: string): string {
@@ -138,8 +138,6 @@ function Header(props: { uri: string; data: Collection; entrance: boolean; wave:
 }
 
 function Tracks(props: { uri: string; data: Collection; instant: boolean }) {
-  // What plays is found among these when the player can't name it.
-  effect(() => rememberTracks(props.uri, props.data.tracks));
   const artist = computed(() => props.data.header.kind === "artist");
   // A playlist and Liked Songs can be sorted and shown compact; an album
   // and an artist's page keep their own order and look.

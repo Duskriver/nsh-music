@@ -50,6 +50,7 @@ const STREAM_TTL: Duration = Duration::from_secs(600);
 const TRACK_CACHE_MAX: usize = 2000;
 const STREAM_PREBUFFER_BYTES: usize = 32 * 1024;
 const STREAM_CHUNK_BYTES: usize = 32 * 1024;
+const STREAM_MEMORY_BYTES: usize = 512 * 1024;
 const PLAYLIST_PREVIEW_LIMIT: usize = 1000;
 const SONG_DETAIL_BATCH: usize = 400;
 const SONG_DETAIL_CONCURRENCY: usize = 4;
@@ -127,9 +128,9 @@ pub(super) enum DownloadOutcome {
     Cancelled,
 }
 
-#[derive(Default)]
 struct StreamBufferInner {
-    data: Vec<u8>,
+    data: tempfile::SpooledTempFile,
+    downloaded: u64,
     eof: bool,
     error: Option<EngineError>,
     cancelled: bool,
@@ -138,6 +139,7 @@ struct StreamBufferInner {
 
 struct StreamBuffer {
     inner: Mutex<StreamBufferInner>,
+    directory: PathBuf,
     cvar: Condvar,
     /// True while a reader is blocked waiting for more bytes from the HTTP download thread.
     stalled: AtomicBool,
@@ -152,18 +154,17 @@ impl Drop for StallGuard<'_> {
 }
 
 impl StreamBuffer {
-    fn new(total_len: Option<u64>) -> Arc<Self> {
-        let initial_cap = total_len
-            .map(|n| n.min(8 * 1024 * 1024) as usize)
-            .unwrap_or(64 * 1024);
+    fn new(total_len: Option<u64>, directory: PathBuf) -> Arc<Self> {
         Arc::new(StreamBuffer {
             inner: Mutex::new(StreamBufferInner {
-                data: Vec::with_capacity(initial_cap),
+                data: tempfile::spooled_tempfile_in(STREAM_MEMORY_BYTES, &directory),
+                downloaded: 0,
                 eof: false,
                 error: None,
                 cancelled: false,
                 total_len,
             }),
+            directory,
             cvar: Condvar::new(),
             stalled: AtomicBool::new(false),
         })
@@ -173,6 +174,7 @@ impl StreamBuffer {
         let mut inner = self.inner.lock().unwrap();
         if !inner.cancelled {
             inner.cancelled = true;
+            inner.data = tempfile::spooled_tempfile_in(STREAM_MEMORY_BYTES, &self.directory);
             self.stalled.store(false, Ordering::Release);
             self.cvar.notify_all();
         }
@@ -186,13 +188,20 @@ impl StreamBuffer {
         self.inner.lock().unwrap().cancelled
     }
 
-    fn push_chunk(&self, chunk: &[u8]) {
+    fn push_chunk(&self, chunk: &[u8]) -> io::Result<()> {
         let mut inner = self.inner.lock().unwrap();
         if inner.cancelled {
-            return;
+            return Ok(());
         }
-        inner.data.extend_from_slice(chunk);
+        let end = inner.downloaded;
+        if !inner.data.is_rolled() && end + chunk.len() as u64 > STREAM_MEMORY_BYTES as u64 {
+            fs::create_dir_all(&self.directory)?;
+        }
+        inner.data.seek(SeekFrom::Start(end))?;
+        inner.data.write_all(chunk)?;
+        inner.downloaded += chunk.len() as u64;
         self.cvar.notify_all();
+        Ok(())
     }
 
     fn finish_eof(&self) {
@@ -217,7 +226,7 @@ impl StreamBuffer {
             if let Some(error) = &inner.error {
                 return Err(error.clone());
             }
-            if inner.data.len() >= min_bytes || inner.eof {
+            if inner.downloaded >= min_bytes as u64 || inner.eof {
                 return Ok(());
             }
             inner = self.cvar.wait_timeout(inner, wait).unwrap().0;
@@ -248,7 +257,7 @@ impl StreamCancelHandle {
     }
 }
 
-/// A `Read + Seek` stream backed by an in-memory buffer populated progressively from HTTP.
+/// A seekable HTTP stream that spills to a temporary file past its memory budget.
 pub struct ProgressiveStreamReader {
     buffer: Arc<StreamBuffer>,
     pos: u64,
@@ -264,10 +273,10 @@ impl Read for ProgressiveStreamReader {
             if inner.cancelled {
                 return Ok(0);
             }
-            let pos = self.pos as usize;
-            if pos < inner.data.len() {
-                let n = buf.len().min(inner.data.len() - pos);
-                buf[..n].copy_from_slice(&inner.data[pos..pos + n]);
+            if self.pos < inner.downloaded {
+                let n = (inner.downloaded - self.pos).min(buf.len() as u64) as usize;
+                inner.data.seek(SeekFrom::Start(self.pos))?;
+                inner.data.read_exact(&mut buf[..n])?;
                 self.pos += n as u64;
                 return Ok(n);
             }
@@ -308,7 +317,7 @@ impl Seek for ProgressiveStreamReader {
                     if let Some(ref err) = inner.error {
                         return Err(io::Error::other(err.message.clone()));
                     }
-                    inner.data.len() as u64
+                    inner.downloaded
                 };
                 (end as i64)
                     .checked_add(delta)
@@ -3363,7 +3372,9 @@ impl NetEaseClient {
             .filter(|s| !s.is_empty());
 
         let hint = audio_hint_from_url_or_mime(stream_url, mime_type.as_deref());
-        let buffer = StreamBuffer::new(total_len);
+        let playback_dir = self.cache.playback_dir()
+            .unwrap_or_else(|| self.session_file.with_file_name("playback"));
+        let buffer = StreamBuffer::new(total_len, playback_dir);
         let cancel = StreamCancelHandle { buffer: Arc::clone(&buffer) };
         let bg_buffer = Arc::clone(&buffer);
         let mut body_reader = resp.into_body().into_reader();
@@ -3440,7 +3451,11 @@ impl NetEaseClient {
                             if disk_job.is_some() && !fits_cache(read_total) {
                                 disk_job = None;
                             }
-                            bg_buffer.push_chunk(&chunk[..n]);
+                            if let Err(err) = bg_buffer.push_chunk(&chunk[..n]) {
+                                break DownloadOutcome::Failed(EngineError::new(
+                                    ErrorCode::Internal, format!("写入音频播放缓冲失败: {err}"),
+                                ));
+                            }
                             if let Some((_, _, ref mut writer, _)) = disk_job
                                 && writer.write_all(&chunk[..n]).is_err()
                             {
@@ -4599,16 +4614,17 @@ mod tests {
 
     #[test]
     fn progressive_stream_reader_streams_seeks_and_cancels() {
-        let buffer = StreamBuffer::new(Some(10));
+        let directory = test_dir("progressive-reader");
+        let buffer = StreamBuffer::new(Some(10), directory.clone());
         let mut reader = ProgressiveStreamReader {
             buffer: Arc::clone(&buffer),
             pos: 0,
         };
         let writer_buf = Arc::clone(&buffer);
         let handle = std::thread::spawn(move || {
-            writer_buf.push_chunk(b"01234");
+            writer_buf.push_chunk(b"01234").unwrap();
             std::thread::sleep(Duration::from_millis(20));
-            writer_buf.push_chunk(b"56789");
+            writer_buf.push_chunk(b"56789").unwrap();
             writer_buf.finish_eof();
         });
 
@@ -4625,7 +4641,7 @@ mod tests {
         handle.join().unwrap();
 
         // Cancellation unblocks a waiting reader immediately with EOF.
-        let stalled = StreamBuffer::new(None);
+        let stalled = StreamBuffer::new(None, directory.clone());
         let mut stalled_reader = ProgressiveStreamReader {
             buffer: Arc::clone(&stalled),
             pos: 0,
@@ -4638,6 +4654,51 @@ mod tests {
         let mut buf = [0u8; 8];
         assert_eq!(stalled_reader.read(&mut buf).unwrap(), 0);
         killer.join().unwrap();
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn large_progressive_stream_spills_to_disk_and_can_seek_back() {
+        let root = test_dir("large-progressive-reader");
+        let directory = tempfile::tempdir_in(&root).unwrap();
+        let spool_dir = directory.path().join("playback");
+        let buffer = StreamBuffer::new(None, spool_dir.clone());
+        let mut reader = ProgressiveStreamReader { buffer: Arc::clone(&buffer), pos: 0 };
+        let chunk = [0x22; STREAM_CHUNK_BYTES];
+        let mut first_chunk = chunk;
+        first_chunk[0] = 0x11;
+        buffer.push_chunk(&first_chunk).unwrap();
+        for _ in 1..STREAM_MEMORY_BYTES / STREAM_CHUNK_BYTES {
+            buffer.push_chunk(&chunk).unwrap();
+        }
+        assert!(!buffer.inner.lock().unwrap().data.is_rolled());
+        assert!(!spool_dir.exists());
+
+        let disk_bytes = 32 * 1024 * 1024;
+        buffer.push_chunk(&[0x33; STREAM_CHUNK_BYTES]).unwrap();
+        assert!(buffer.inner.lock().unwrap().data.is_rolled());
+        reader.seek(SeekFrom::Start((STREAM_MEMORY_BYTES - 1) as u64)).unwrap();
+        let mut boundary = [0; 2];
+        reader.read_exact(&mut boundary).unwrap();
+        assert_eq!(boundary, [0x22, 0x33]);
+
+        for _ in 1..disk_bytes / STREAM_CHUNK_BYTES {
+            buffer.push_chunk(&chunk).unwrap();
+        }
+        buffer.finish_eof();
+        assert_eq!(reader.seek(SeekFrom::End(-1)).unwrap(), (STREAM_MEMORY_BYTES + disk_bytes - 1) as u64);
+        let mut byte = [0];
+        reader.read_exact(&mut byte).unwrap();
+        assert_eq!(byte, [0x22]);
+        reader.seek(SeekFrom::Start(0)).unwrap();
+        reader.read_exact(&mut byte).unwrap();
+        assert_eq!(byte, [0x11]);
+
+        buffer.cancel();
+        assert!(!buffer.inner.lock().unwrap().data.is_rolled());
+        assert_eq!(reader.read(&mut byte).unwrap(), 0);
+        drop(directory);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

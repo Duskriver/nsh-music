@@ -105,36 +105,16 @@ effect(() => {
 
 const optimistic = computed<Partial<PlayerState>>(() => Object.assign({}, ...pending().map((p) => p.change)));
 
-/** Tracks of collections the app has shown, by collection URI: what plays
- * is found among them when the backend can't name it. */
-const shownTracks = new Map<string, Track[]>();
-const shownVersion = signal(0);
-
-/** Remembers a collection's tracks (its page shows them). */
-export function rememberTracks(contextUri: string, tracks: Track[]): void {
-  if (!contextUri || shownTracks.get(contextUri) === tracks) return;
-  shownTracks.set(contextUri, tracks);
-  untracked(() => shownVersion.update((v) => v + 1));
-}
-
 /** The last thing played from the app: what it is, and from where. */
 const lastPick = signal<{ trackUri: string; contextUri: string; title: string } | null>(null);
 
-/** Fills in what the backend could not name (the web player's widget does
- * not always say which track or collection plays): the collection is the
- * one last played from the app, and the track the one of its tracks with
- * the playing title, so the "playing here" marks hold. */
+/** Uses the last pick until the backend's track and collection IDs arrive. */
 function named(state: PlayerState): PlayerState {
   if (!state.title) return state;
   const pick = lastPick();
   let { trackUri, contextUri } = state;
   if (!contextUri && pick) contextUri = pick.contextUri;
-  if (!trackUri) {
-    shownVersion();
-    const found = shownTracks.get(contextUri)?.find((t) => t.name === state.title);
-    if (found) trackUri = found.uri;
-    else if (pick && pick.title === state.title) trackUri = pick.trackUri;
-  }
+  if (!trackUri && pick && pick.title === state.title) trackUri = pick.trackUri;
   return trackUri === state.trackUri && contextUri === state.contextUri ? state : { ...state, trackUri, contextUri };
 }
 
@@ -293,8 +273,6 @@ function forgetSessionTracks(): void {
   clearTrackPending();
   lastBackendTrackUri = "";
   lastPick.set(null);
-  shownTracks.clear();
-  shownVersion.update((v) => v + 1);
 }
 
 backend.onAuth(forgetSessionTracks);

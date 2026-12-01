@@ -852,6 +852,11 @@ impl CacheStore {
 
     // ---- Audio Disk Cache -----------------------------------------------------
 
+    /// Scratch space for seekable playback, independent of the saved audio cache.
+    pub(super) fn playback_dir(&self) -> Option<PathBuf> {
+        self.audio_dir.parent().map(|root| root.join("playback"))
+    }
+
     /// Allocates a unique `.part` path for an audio download, or `None` if audio caching is disabled.
     pub fn begin_audio_part(
         self: &Arc<Self>,

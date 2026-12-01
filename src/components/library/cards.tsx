@@ -130,6 +130,8 @@ export function Card(props: {
 export function CardRow(props: {
   title: string;
   items: Item[];
+  /** Whether the enclosing vertical list is near enough to show this shelf. */
+  nearViewport?: boolean;
   class?: string;
   wave?: ListWave;
   delay?: number;
@@ -172,10 +174,10 @@ export function CardRow(props: {
           horizontal
           each={props.items}
           keyExtractor={(i) => i.uri}
-          estimatedItemSize={144}
+          estimatedItemSize={CARD_WIDTH}
           // Scrolling stops with a card's start at the gutter (cards are
           // 144pt apart), never halfway through one.
-          snapToInterval={144}
+          snapToInterval={CARD_WIDTH}
           snapToAlignment="start"
           decelerationRate="fast"
           scrollbar={false}
@@ -197,7 +199,9 @@ export function CardRow(props: {
           viewabilityConfig={KEYS_VIEWABILITY}
         >
           {(item, index) => (
-            <If when={item()}>{(it) => <Card item={it()} index={index()} wave={wave} keys={keys} />}</If>
+            <If when={props.nearViewport === false ? undefined : item()} else={<View style={{ width: CARD_WIDTH }} />}>
+              {(it) => <Card item={it()} index={index()} wave={wave} keys={keys} />}
+            </If>
           )}
         </List>
       </If>

@@ -155,21 +155,22 @@ fn meter_samples(tx: watch::Sender<Option<AudioFrame>>) {
         loop {
             tokio::select! {
                 _ = tx.closed() => break,
-                _ = &mut silence_timer => {
+                _ = &mut silence_timer, if emitter.is_active() => {
                     if let Some(frame) = emitter.silence() {
                         tx.send_replace(Some(frame));
                     }
-                    silence_timer.as_mut().reset(tokio::time::Instant::now() + Duration::from_secs(1));
                 }
                 chunk = samples.recv() => {
                     match chunk {
                         Ok(chunk) => {
-                            silence_timer.as_mut().reset(tokio::time::Instant::now() + Duration::from_secs(1));
                             analyzer.push(&chunk.0, 1, |levels| {
                                 if let Some(frame) = emitter.step(levels) {
                                     tx.send_replace(Some(frame));
                                 }
                             });
+                            if emitter.is_active() {
+                                silence_timer.as_mut().reset(tokio::time::Instant::now() + Duration::from_secs(1));
+                            }
                         }
                         Err(RecvError::Lagged(_)) => continue,
                         Err(RecvError::Closed) => break,
@@ -523,6 +524,11 @@ pub mod analysis {
         pub fn new() -> Self {
             // Paused until the first sound: nothing to say before it.
             Emitter { step: 0, quiet: 0, paused: true }
+        }
+
+        /// A stalled stream still needs to send its final zero frame.
+        pub(super) fn is_active(&self) -> bool {
+            !self.paused
         }
 
         /// What to send for this step, if anything.

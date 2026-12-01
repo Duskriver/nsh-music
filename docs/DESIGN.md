@@ -491,7 +491,8 @@ in Now Playing).
 - **Bounded.** Each effect has its own height in Now Playing (terrains,
   Orb and Aurora fill the room; lines take about half) and never reaches past
   the top of its strip.
-- **At rest** when nothing plays and with reduced motion: the shader pauses.
+- **At rest** when paused and with reduced motion: the shader pauses.
+  It mounts once the player has a track.
 
 ## Motion
 
@@ -609,15 +610,24 @@ playing bars rest.
 - Lists of equal items snap (`snapToInterval`, `snapToAlignment="start"`): a
   card row at a card's start, the library at a whole row. A list under a
   header of unknown height (a collection's tracks) does not snap.
-- NSH decodes artwork at the displayed size and caches it within the image
-  memory budget.
+- NSH decodes artwork at the displayed size. The decoded cache has a
+  24 MiB budget for keeping images after use, and the encoded cache has an
+  8 MiB limit. Desktop pages release their cover views once covered by
+  another page and its transition settles. They keep their lists and scroll
+  positions. Cover views are also released while the app is in the background.
+- Desktop Home fills the visible shelves and their immediate neighbours with
+  cards. Shelves farther away keep their horizontal lists and card widths so
+  returning to a shelf restores its scroll position.
+- A progressive audio stream keeps up to 512 KiB of track data in its
+  seekable buffer before spilling to a temporary file in the app's cache.
 - Nothing redraws every display frame without need. Shaders take their clock
   from native animated values, never `nsh.time` (which repaints the whole
   window at the display's rate), and pause with the music. The levels reach
   the visuals at about 60 frames a second.
 - Draw only where the light is (the bottom strip of Now Playing), never
   sample a backdrop, and unmount what is hidden (the player bar under Now
-  Playing). Now Playing must hold the display's refresh rate.
+  Playing and the light's shader when the app is in the background).
+  Now Playing must hold the display's refresh rate.
 
 ## Architecture & Obligations
 

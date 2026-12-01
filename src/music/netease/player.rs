@@ -115,9 +115,9 @@ pub struct MeteredSource<S> {
     inner: S,
     channels: NonZeroU16,
     sample_rate: NonZeroU32,
-    channel_idx: u16,
     left_sample: Option<f32>,
-    tap: &'static tokio::sync::broadcast::Sender<AudioChunk>,
+    tap: tokio::sync::broadcast::Sender<AudioChunk>,
+    tap_enabled: bool,
     tap_buf: [f32; AUDIO_TAP_CHUNK],
     tap_len: usize,
     position: Arc<PositionTracker>,
@@ -144,19 +144,7 @@ fn decode_stream<R: Read + Seek + Send + Sync + 'static>(
     let decoder = builder
         .build()
         .map_err(|e| EngineError::new(ErrorCode::Shape, format!("音频解码失败: {e}")))?;
-    Ok(MeteredSource {
-        channels: decoder.channels(),
-        sample_rate: decoder.sample_rate(),
-        inner: decoder,
-        channel_idx: 0,
-        left_sample: None,
-        tap: get_audio_tap(),
-        tap_buf: [0.0; AUDIO_TAP_CHUNK],
-        tap_len: 0,
-        position: Arc::new(PositionTracker::new()),
-        base_us: 0.0,
-        samples_since_base: 0,
-    })
+    Ok(MeteredSource::new(decoder, get_audio_tap().clone()))
 }
 
 #[cfg(test)]
@@ -192,13 +180,28 @@ impl<S: Source<Item = f32>> Source for MeteredSource<S> {
         // The decoder preserves the active channel. Discard any half-frame
         // and buffered samples from before the jump.
         self.left_sample = None;
-        self.channel_idx = 0;
         self.tap_len = 0;
         Ok(())
     }
 }
 
 impl<S: Source<Item = f32>> MeteredSource<S> {
+    fn new(inner: S, tap: tokio::sync::broadcast::Sender<AudioChunk>) -> Self {
+        Self {
+            channels: inner.channels(),
+            sample_rate: inner.sample_rate(),
+            inner,
+            left_sample: None,
+            tap,
+            tap_enabled: false,
+            tap_buf: [0.0; AUDIO_TAP_CHUNK],
+            tap_len: 0,
+            position: Arc::new(PositionTracker::new()),
+            base_us: 0.0,
+            samples_since_base: 0,
+        }
+    }
+
     /// Returns a shared handle to this source's live playback position tracker.
     pub fn position_tracker(&self) -> Arc<PositionTracker> {
         Arc::clone(&self.position)
@@ -241,37 +244,31 @@ impl<S: Source<Item = f32>> Iterator for MeteredSource<S> {
             self.samples_since_base = 0;
             self.sample_rate = cur_rate;
             self.channels = cur_ch;
-            self.channel_idx = 0;
             self.left_sample = None;
+            self.tap_len = 0;
         }
         self.samples_since_base += 1;
         if self.samples_since_base == 1 || self.samples_since_base % POSITION_SYNC_SAMPLES == 0 {
             self.position.set_us(self.current_pos_us());
-        }
-
-        let ch = self.channels.get();
-        // Fast path: skip mixing and broadcast locking when no visualizer is listening.
-        if self.tap.receiver_count() == 0 {
-            if self.tap_len > 0 || self.left_sample.is_some() {
+            // receiver_count takes the broadcast lock. Check at position updates
+            // so attaching a visualizer never puts a lock on every sample.
+            self.tap_enabled = self.tap.receiver_count() > 0;
+            if !self.tap_enabled {
                 self.tap_len = 0;
                 self.left_sample = None;
             }
-            if ch > 1 {
-                self.channel_idx = (self.channel_idx + 1) % ch;
-            }
+        }
+        if !self.tap_enabled {
             return Some(sample);
         }
+        let ch = self.channels.get();
         if ch == 1 {
             self.push_mono(sample);
         } else if ch == 2 {
-            if self.channel_idx == 0 {
+            if self.samples_since_base % 2 == 1 {
                 self.left_sample = Some(sample);
-                self.channel_idx = 1;
-            } else {
-                if let Some(left) = self.left_sample.take() {
-                    self.push_mono((left + sample) * 0.5);
-                }
-                self.channel_idx = 0;
+            } else if let Some(left) = self.left_sample.take() {
+                self.push_mono((left + sample) * 0.5);
             }
         }
         Some(sample)
@@ -286,7 +283,7 @@ struct StreamState {
 /// Audio byte reader backed either by a verified disk cache file or a progressive HTTP stream.
 pub enum AudioStreamReader {
     /// Progressive HTTP stream reader (network streaming + `.part` caching).
-    Progressive(ProgressiveStreamReader),
+    Progressive(BufReader<ProgressiveStreamReader>),
     /// Buffered reader over an already verified disk-cached audio file.
     CachedFile(BufReader<File>),
 }
@@ -408,7 +405,7 @@ fn open_and_decode(
     )?;
     let cancel = stream.cancel.clone();
     match decode_stream(
-        AudioStreamReader::Progressive(stream.reader),
+        AudioStreamReader::Progressive(BufReader::new(stream.reader)),
         stream.byte_len,
         stream.hint.as_deref(),
         stream.mime_type.as_deref(),
@@ -546,23 +543,9 @@ pub struct PlayerManager {
 impl PlayerManager {
     /// Creates a new player manager.
     pub fn new(client: Arc<NetEaseClient>) -> Self {
-        let stream_state = DeviceSinkBuilder::open_default_sink()
-            .ok()
-            .map(|handle| {
-                let player = RodioPlayer::connect_new(&handle.mixer());
-                StreamState {
-                    _handle: handle,
-                    player,
-                }
-            });
-
-        if stream_state.is_none() {
-            warn!("no audio output device available (running headless)");
-        }
-
         PlayerManager {
             client,
-            stream_state,
+            stream_state: None,
             active_stream_cancel: None,
             active_pos: None,
             last_sync: None,
@@ -590,6 +573,19 @@ impl PlayerManager {
     /// Returns whether an audio output sink is active.
     pub fn has_audio_sink(&self) -> bool {
         self.stream_state.is_some()
+    }
+
+    /// Opens the output device on the first playback request and reuses it across tracks.
+    pub(super) fn ensure_audio_sink(&mut self) -> bool {
+        if !self.has_audio_sink() {
+            let Ok(handle) = DeviceSinkBuilder::open_default_sink() else {
+                warn!("no audio output device available (running headless)");
+                return false;
+            };
+            let player = RodioPlayer::connect_new(handle.mixer());
+            self.stream_state = Some(StreamState { _handle: handle, player });
+        }
+        true
     }
 
     /// Returns the shared monotonic load generation counter for cancellation checks.
@@ -652,6 +648,7 @@ impl PlayerManager {
     /// Forgets account-owned playback state while keeping the user's player settings.
     pub fn clear_session_state(&mut self) {
         self.cancel_pending_load();
+        self.stream_state = None;
         self.queue.clear();
         self.queue_index = 0;
         self.next_shuffle_index = None;
@@ -971,7 +968,7 @@ impl PlayerManager {
         let SwitchPlan::Load { load_id, .. } = plan else {
             return Ok(());
         };
-        let need_audio = self.has_audio_sink();
+        let need_audio = self.ensure_audio_sink();
         match prepare_track_audio(&self.client, &track.uri, need_audio, self.client.audio_selection(), Arc::new(|| false), Instant::now() + PLAY_START_TIMEOUT, None) {
             Ok(prepared) => {
                 self.finish_track_load(load_id, prepared);
@@ -995,7 +992,7 @@ impl PlayerManager {
         let SwitchPlan::Load { load_id, mut track, context_href, mut attempts, .. } = plan else {
             return Ok(());
         };
-        let need_audio = self.has_audio_sink();
+        let need_audio = self.ensure_audio_sink();
         let mut active_id = load_id;
         let deadline = Instant::now() + PLAY_START_TIMEOUT;
         loop {
@@ -1331,6 +1328,44 @@ impl PlayerManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stereo_tap_resumes_on_complete_frames_after_listeners_change() {
+        // The stereo average encodes the frame index, so mispaired channels are visible.
+        let samples: Vec<_> = (0..3_000).flat_map(|i| {
+            let value = i as f32 / 16384.0;
+            [3.0 * value, -value]
+        }).collect();
+        let pcm = rodio::buffer::SamplesBuffer::new(
+            NonZeroU16::new(2).unwrap(),
+            NonZeroU32::new(48_000).unwrap(),
+            samples,
+        );
+        let (tap, _) = tokio::sync::broadcast::channel(4);
+        let mut source = MeteredSource::new(pcm, tap.clone());
+        for _ in 0..101 {
+            source.next().unwrap();
+        }
+        for _ in 0..2 {
+            let mut rx = tap.subscribe();
+            let first_possible_frame = source.samples_since_base.div_ceil(2);
+            let chunk = loop {
+                source.next().unwrap();
+                if let Ok(chunk) = rx.try_recv() {
+                    break chunk;
+                }
+            };
+            let first = (chunk.0[0] * 16384.0) as u64;
+            assert!((first_possible_frame..=first_possible_frame + POSITION_SYNC_SAMPLES / 2).contains(&first));
+            for (i, sample) in chunk.0.iter().enumerate() {
+                assert_eq!(*sample * 16384.0, (first + i as u64) as f32);
+            }
+            drop(rx);
+            for _ in 0..POSITION_SYNC_SAMPLES + 1 {
+                source.next().unwrap();
+            }
+        }
+    }
 
     #[test]
     fn metered_audio_seeks_forward_and_backward() {

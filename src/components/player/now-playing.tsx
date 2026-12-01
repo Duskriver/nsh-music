@@ -7,7 +7,7 @@ import { cleanup, createMotion, effect, View, windowSize } from "nsh";
 import { t } from "../../i18n";
 import { coverColorsQuery } from "../../data/queries";
 import { lyricsShown, nowPlayingOpen, setLyricsShown, setNowPlayingOpen } from "../../state/overlays";
-import { player } from "../../state/player";
+import { hasTrack, player } from "../../state/player";
 import { lightEffect } from "../../state/visual";
 import { LightMenu } from "./light-menu";
 import { QualityMenu } from "./quality-menu";
@@ -101,7 +101,7 @@ function NowPlayingContent() {
   return (
     <View class="flex-1 bg-sidebar pt-[env(safe-area-inset-top)] pb-[env(safe-area-inset-bottom)]">
       {/* The music's light rises from the bottom of the page. */}
-      <MusicLight effect={lightEffect()} colors={colors()} playing={player().playing} reach={windowSize().height * 0.45} />
+      <MusicLight effect={lightEffect()} colors={colors()} hasTrack={hasTrack()} playing={player().playing} reach={windowSize().height * 0.45} />
       {/* The top row starts under the window controls (the band the
           system's title bar had, which drags the window), its close button
           under the traffic lights' left end: clear of them, hover

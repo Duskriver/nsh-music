@@ -1,8 +1,8 @@
 // Home: the greeting, then the sections of the day.
 
-import { List, Text, untracked, View } from "nsh";
+import { List, signal, Text, untracked, View } from "nsh";
 import { t } from "../i18n";
-import { pageEnd, playerOverlap } from "../components/layout";
+import { layout, pageEnd, playerOverlap } from "../components/layout";
 import { homeQuery } from "../data/queries";
 import { CardRow } from "../components/library/cards";
 import { CardsSkeleton, ErrorState, Reveal } from "../components/ui/feedback";
@@ -48,6 +48,13 @@ export function HomePage() {
           // cards come in as a wave, each section a little after the one above; cards scrolled
           // to come in on their own.
           const wave = createListWave({ isTop: () => currentRoute().name === "home", reenter: rootOpens, afterReveal: !instant });
+          // The outer list keeps extra shelves mounted. Fill the visible ones
+          // and one neighbour on either side before they scroll into view.
+          const visibleShelves = signal<number[]>([]);
+          const nearViewport = (index: number) => {
+            const visible = visibleShelves();
+            return layout() !== "desktop" || !visible.length || visible.some((i) => Math.abs(i - index) <= 1);
+          };
           // The rows of cards are one region: one stop of Tab, Left and
           // Right along a row, Up and Down from row to row.
           const group = createListGroup({
@@ -60,7 +67,12 @@ export function HomePage() {
           return (
           <List
             ref={group.ref}
-            onViewableItemsChange={group.onViewableItemsChange}
+            onViewableItemsChange={(info) => {
+              group.onViewableItemsChange(info);
+              if (currentRoute().name === "home") {
+                visibleShelves.set(info.viewableItems.filter((item) => item.isViewable).map((item) => item.index));
+              }
+            }}
             viewabilityConfig={KEYS_VIEWABILITY}
             each={data().sections}
             keyExtractor={(s) => s.title}
@@ -76,6 +88,7 @@ export function HomePage() {
                   <CardRow
                     title={s().title}
                     items={s().items}
+                    nearViewport={nearViewport(i())}
                     wave={wave}
                     delay={waveDelay(i(), 4)}
                     group={group}
