@@ -64,7 +64,7 @@ export function SearchPage() {
             placeholder={t("search.placeholder")}
             accessibilityLabel={t("search.inputLabel")}
             returnKeyType="search"
-            autoFocus={!terminal}
+            autoFocus
             class="flex-1 text-base text-foreground"
             style={{ placeholderColor: token("muted-foreground"), caretColor: token("primary") }}
           />

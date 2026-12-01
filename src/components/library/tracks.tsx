@@ -79,6 +79,8 @@ export function TrackRow(props: {
   const keyed = computed(() => props.keys?.isActive(() => props.number) ?? false);
   const unplayable = computed(() => !!props.track && !props.track.playable);
   const explicit = computed(() => !!props.track?.explicit && !terminal);
+  const inline = () => terminal || props.compact;
+  const column = () => inline() ? "min-w-0 flex-1" : "";
   return (
     <Pressable
       focusable={!props.keys}
@@ -99,7 +101,7 @@ export function TrackRow(props: {
     >
       <View class="w-6 items-end">
         <If
-          when={current() && !terminal}
+          when={current()}
           else={
             <View class="relative items-end justify-center">
               <Text class={`text-xs tabular-nums text-muted-foreground ${LAYER} group-hover:opacity-0 group-hover:-translate-y-1`}>
@@ -121,9 +123,9 @@ export function TrackRow(props: {
           <Cover src={props.track?.image ?? ""} size={36} fallback="music" class="rounded-sm" />
         </View>
       </If>
-      <View class={terminal || props.compact ? "min-w-0 flex-1 flex-row items-center gap-3" : "min-w-0 flex-1 gap-0.5"} style={entrance.text}>
-        <Text class={`line-clamp-1 text-sm text-foreground ${props.compact ? "flex-1" : ""} ${current() ? "font-semibold" : "font-medium"}`}>{props.track?.name ?? ""}</Text>
-        <View class={`flex-row items-center gap-1.5 ${props.compact ? "flex-1" : ""}`}>
+      <View class={inline() ? "min-w-0 flex-1 flex-row items-center gap-3" : "min-w-0 flex-1 gap-0.5"} style={entrance.text}>
+        <Text class={`line-clamp-1 text-sm text-foreground ${column()} ${current() ? "font-semibold" : "font-medium"}`}>{props.track?.name ?? ""}</Text>
+        <View class={`flex-row items-center gap-1.5 ${column()}`}>
           <If when={explicit()}>
             <Text accessibilityLabel={t("collection.explicit")} class="rounded-sm bg-muted-foreground px-1 text-[9px] font-bold text-background">
               E

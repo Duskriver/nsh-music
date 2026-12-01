@@ -115,10 +115,10 @@ export function NavControls() {
           onPress={toggleSidebar}
         />
       </If>
-      <If when={canBack() || desktop()}>
+      <If when={canBack() || (terminal && canForward()) || desktop()}>
         <IconButton name="chevronLeft" label={t("nav.goBack")} short={t("nav.back")} disabled={!canBack()} onPress={back} />
       </If>
-      <If when={desktop()}>
+      <If when={desktop() || (terminal && canForward())}>
         <IconButton name="chevronRight" label={t("nav.goForward")} short={t("nav.forward")} disabled={!canForward()} onPress={forward} />
       </If>
     </>

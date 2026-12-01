@@ -4,13 +4,13 @@
 // With none, the cover can keep their place (`cover`).
 
 import { cleanup, effect, List, type ListRef, reduceMotion, signal, Text, untracked, View } from "nsh";
-import { Button } from "nsh/base";
 import { t } from "../../i18n";
 import { lineAt, type Lyrics, positionAt } from "../../backend/types";
 import { lyricsQuery } from "../../data/queries";
 import { controlsEnabled, player, seek } from "../../state/player";
-import { Cover, focusRing, terminal } from "../ui/controls";
+import { Cover, focusRing, keyRing, Pressable, terminal } from "../ui/controls";
 import { ErrorState, Spinner } from "../ui/feedback";
+import { createListGroup, createListKeys, KEYS_VIEWABILITY } from "../ui/list-keys";
 import { enter } from "../ui/motion";
 
 /** How long the lyrics leave the scroll alone after the user scrolls them. */
@@ -143,11 +143,22 @@ function LyricLines(props: { lyrics: Lyrics; large?: boolean }) {
     shown = lyrics;
     if (!fresh && Date.now() < heldUntil) return;
     ownUntil = Date.now() + OWN_SCROLL_MS;
-    list.scrollToIndex({ index: Math.max(0, index), animated: !fresh && !untracked(reduceMotion), viewPosition: VIEW_POSITION });
+    list.scrollToIndex({ index: Math.max(0, index), animated: !terminal && !fresh && !untracked(reduceMotion), viewPosition: VIEW_POSITION });
   });
   const hold = () => {
     if (Date.now() > ownUntil) heldUntil = Date.now() + HOLD_MS;
   };
+  const canSeek = () => props.lyrics.synced && controlsEnabled();
+  const seekLine = (index: number) => {
+    const line = props.lyrics.lines[index];
+    if (line && canSeek()) seek(line.startMs);
+  };
+  const keys = terminal ? createListKeys({
+    count: () => props.lyrics.lines.length,
+    group: createListGroup({ region: "main" }),
+    start: current,
+    activate: seekLine,
+  }) : undefined;
 
   // Read, not shouted: a size a little over the title's line, semibold.
   const size = () => (props.large ? "text-xl" : "text-lg");
@@ -163,20 +174,26 @@ function LyricLines(props: { lyrics: Lyrics; large?: boolean }) {
     <List
       each={props.lyrics.lines}
       keyExtractor={(_, index) => String(index)}
-      estimatedItemSize={props.large ? 40 : 36}
+      estimatedItemSize={terminal ? 16 : props.large ? 40 : 36}
       ref={(node) => {
         list = node;
+        keys?.ref(node);
         mounted.set(true);
       }}
+      focusable={keys?.focusable()}
+      onFocus={keys?.onFocus}
+      onBlur={keys?.onBlur}
+      viewabilityConfig={keys ? KEYS_VIEWABILITY : undefined}
+      onViewableItemsChange={keys?.onViewableItemsChange}
       onScroll={hold}
       onScrollDragStart={() => (heldUntil = Date.now() + HOLD_MS)}
       scrollEventThrottle={100}
       scrollbar={false}
       class="flex-1"
       contentClass="px-3"
-      header={() => <View class="h-16" />}
+      header={terminal ? undefined : () => <View class="h-16" />}
       footer={() => (
-        <View class="gap-2 px-3 pb-40 pt-8">
+        <View class={terminal ? "px-1" : "gap-2 px-3 pb-40 pt-8"}>
           <If when={props.lyrics.provider}>
             <Text class="text-xs text-muted-foreground">{t("player.lyrics.providedBy", { provider: props.lyrics.provider })}</Text>
           </If>
@@ -184,21 +201,22 @@ function LyricLines(props: { lyrics: Lyrics; large?: boolean }) {
       )}
     >
       {(line, index) => (
-        <Button
+        <Pressable
+          focusable={!keys}
           accessibilityLabel={line()?.words ?? ""}
           selected={props.lyrics.synced && index() === current()}
           testID={props.lyrics.synced && index() === current() ? "lyric-now" : undefined}
-          disabled={!props.lyrics.synced || !controlsEnabled()}
+          disabled={!canSeek()}
           onPress={() => {
-            const l = line();
-            if (l) seek(l.startMs);
+            keys?.pressed(index());
+            seekLine(index());
           }}
-          class={`rounded-(--radius) px-3 py-1.5 transition duration-200 ease-out hover:bg-foreground/5 disabled:hover:bg-transparent motion-reduce:transition-none ${focusRing}`}
+          class={terminal ? `px-1 selected:bg-secondary ${keys?.isActive(index()) ? keyRing : ""}` : `rounded-(--radius) px-3 py-1.5 transition duration-200 ease-out hover:bg-foreground/5 disabled:hover:bg-transparent motion-reduce:transition-none ${focusRing}`}
         >
           <Text class={`font-semibold leading-normal tracking-tight transition duration-300 ease-out motion-reduce:transition-none ${size()} ${tone(index())}`}>
             {line()?.words ?? ""}
           </Text>
-        </Button>
+        </Pressable>
       )}
     </List>
   );

@@ -83,7 +83,7 @@ function Shortcuts() {
 }
 
 function App() {
-  installPlatform();
+  if (layout() !== "terminal") installPlatform();
   return (
     <View class="flex-1 bg-sidebar">
       <Shortcuts />
@@ -101,7 +101,9 @@ function App() {
       <If when={layout() === "terminal"}>
         <TerminalShell />
       </If>
-      <NowPlayingSheet />
+      <If when={layout() !== "terminal"}>
+        <NowPlayingSheet />
+      </If>
       <AboutDialog />
       <ShortcutsDialog />
       <SigningInDialog />

@@ -56,7 +56,7 @@ export function AppDialog(props: {
       onOpenChange={(e) => props.onOpenChange(e.open)}
       class={
         terminal
-          ? "m-auto w-full max-w-2xl border border-border bg-popover p-2"
+          ? "m-auto max-h-full w-full max-w-2xl border border-border bg-popover"
           : "m-auto w-full max-w-md overflow-hidden rounded-(--radius-panel) bg-popover shadow-2xl"
       }
       backdropClass={terminal ? undefined : BACKDROP}

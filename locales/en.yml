@@ -271,3 +271,4 @@ dialogs:
     title: 扫码登录网易云音乐
     prompt: 请使用网易云音乐手机 App 扫码并在手机上确认登录
     retry: 重新扫码
+    enlargeTerminal: Enlarge the terminal to show the complete QR code.

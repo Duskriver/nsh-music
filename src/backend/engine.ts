@@ -48,6 +48,7 @@ function health(native: NativeHealth | null | undefined): Health {
     status: native?.status ?? "starting",
     error: native?.error ? { code: native.error.code, message: native.error.message } : null,
     qrImage: native?.qrImage ?? "",
+    qrText: native?.qrText ?? "",
     prompt: native?.prompt ?? "",
   };
 }

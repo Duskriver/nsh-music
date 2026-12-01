@@ -116,8 +116,8 @@ export function Card(props: {
         </If>
       </View>
       <View class={terminal ? "flex-row gap-1" : "gap-1"} style={entrance.text}>
-        <Text class="line-clamp-1 text-sm font-semibold text-foreground">{props.item.name}</Text>
-        <Text class="line-clamp-2 text-xs text-muted-foreground">{props.item.subtitle}</Text>
+        <Text class={`line-clamp-1 text-sm font-semibold text-foreground ${terminal ? "min-w-0 flex-1" : ""}`}>{props.item.name}</Text>
+        <Text class={terminal ? "line-clamp-1 max-w-[40%] text-muted-foreground" : "line-clamp-2 text-xs text-muted-foreground"}>{props.item.subtitle}</Text>
       </View>
     </Pressable>
   );
@@ -145,7 +145,7 @@ export function CardRow(props: {
   // Return opens the card.
   const keys = createListKeys({
     count: () => props.items.length,
-    axis: "horizontal",
+    axis: terminal ? "vertical" : "horizontal",
     group: props.group,
     order: () => props.order ?? 0,
     activate: (i) => {

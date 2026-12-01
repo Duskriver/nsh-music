@@ -93,7 +93,7 @@ function Header(props: { uri: string; data: Collection; entrance: boolean; wave:
     <View
       class={
         terminal
-          ? "gap-1"
+          ? "flex-row items-center gap-2 px-2"
           : phone()
             ? "items-center gap-3 px-6 pb-4 pt-1"
             : // Desktop: the header's picture (96pt) is centred over the rows'
@@ -146,7 +146,7 @@ function Tracks(props: { uri: string; data: Collection; instant: boolean }) {
   const tracks = computed(() => (sortable() ? sortTracks(props.data.tracks, trackSort(), trackReversed()) : props.data.tracks));
   const compact = computed(() => sortable() && trackView() === "compact" && !terminal);
   // A row's height, which the list's estimate and the keyboard's scroll use.
-  const rowSize = computed(() => (compact() ? 36 : 48));
+  const rowSize = computed(() => (terminal ? 16 : compact() ? 36 : 48));
   const showAlbum = computed(() => wideTracks() && !artist());
   // The rows wave in, top to bottom, when this page opens (not when it is
   // gone back to): at once when cached, as the skeleton fades when they

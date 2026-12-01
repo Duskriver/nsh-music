@@ -14,7 +14,7 @@ use log::warn;
 use tokio::sync::{oneshot, watch};
 
 use super::{
-    client::{AudioSelection, DownloadOutcome, NetEaseClient, QrAttempt, QrPollResult},
+    client::{AudioSelection, DownloadOutcome, NetEaseClient, QrAttempt, QrLogin, QrPollResult},
     http::{API_TIMEOUT, PLAY_START_TIMEOUT, RequestLimits, timeout_error},
     player::{PlayerManager, PreparedAudio, SwitchPlan, TickAction, context_href_of, prepare_track_audio},
 };
@@ -340,7 +340,7 @@ enum RunnerEvent {
     },
     QrStarted {
         id: u64,
-        result: Result<(String, String), EngineError>,
+        result: Result<QrLogin, EngineError>,
     },
     QrPolled {
         id: u64,
@@ -525,10 +525,10 @@ impl NetEaseRunner {
             RunnerEvent::QrStarted { id, result } => {
                 let Some(state) = self.signing_in.as_mut().filter(|state| state.id == id) else { return };
                 match result {
-                    Ok((unikey, image)) => {
-                        state.unikey = Some(unikey);
+                    Ok(qr) => {
+                        state.unikey = Some(qr.unikey);
                         state.next_poll = Instant::now() + QR_POLL_INTERVAL;
-                        self.snapshot.health = Health::signing_in_qr(image, "请使用网易云音乐手机 App 扫码并在手机上确认登录");
+                        self.snapshot.health = Health::signing_in_qr(qr.image, qr.text, "请使用网易云音乐手机 App 扫码并在手机上确认登录");
                     }
                     Err(error) => {
                         self.cancel_sign_in();
@@ -848,7 +848,7 @@ impl NetEaseRunner {
             id, generation: self.last_auth.0, attempt: Arc::clone(&attempt), cancelled: Arc::clone(&cancelled),
             unikey: None, deadline: now + QR_TIMEOUT, next_poll: now, polling: false,
         });
-        self.snapshot.health = Health::signing_in_qr("", "正在获取网易云登录二维码");
+        self.snapshot.health = Health::signing_in_qr("", "", "正在获取网易云登录二维码");
         let client = Arc::clone(&self.client);
         let events = self.events_tx.clone();
         let wake = self.wake_tx.clone();
@@ -921,7 +921,7 @@ impl NetEaseRunner {
             }
             Err(error) if error.code == ErrorCode::SignedOut => {
                 self.cancel_sign_in();
-                self.snapshot.health = Health::signing_in_qr("", error.message);
+                self.snapshot.health = Health::signing_in_qr("", "", error.message);
             }
             Err(error) => {
                 warn!("QR poll error: {error}");

@@ -4,7 +4,7 @@
 import { effect, Text, token, View, windowSize } from "nsh";
 import { Button, Toolbar } from "nsh/base";
 import { t } from "../../i18n";
-import { openLyrics, setNowPlayingOpen } from "../../state/overlays";
+import { openLyrics, setNowPlayingOpen, setShortcutsOpen } from "../../state/overlays";
 import { hasTrack, player, toggle } from "../../state/player";
 import { ready } from "../../state/session";
 import { Cover, focusRing, IconButton, PlayButton } from "../ui/controls";
@@ -141,20 +141,29 @@ export function MiniPlayer() {
   );
 }
 
-/** The terminal's player: two rows of text and bracketed controls. */
+/** The terminal's player: one title row and two rows of controls. */
 export function TerminalPlayer() {
   return (
-    <View class="border-t border-border">
-      <View class="flex-row items-center gap-2">
-        <NowPlayingSummary />
+    <View class="shrink-0 border-t border-border bg-player" testID="player">
+      <Toolbar class="min-w-0 items-center px-2" accessibilityLabel={t("player.toolbar")}>
+        <Text class="min-w-0 flex-1 line-clamp-1 font-bold text-foreground">
+          {player().title ? [player().title, player().artist].filter(Boolean).join(" · ") : t("player.nothingPlaying")}
+        </Text>
         <LikeButton />
-      </View>
-      <View class="flex-row items-center gap-2">
-        <TransportControls />
-        <View class="flex-1">
+        <IconButton name="microphone" label={t("player.lyrics.label")} disabled={!hasTrack()} onPress={openLyrics} />
+        <IconButton name="info" label={t("dialogs.shortcuts.title")} short="?" onPress={() => setShortcutsOpen(true)} />
+      </Toolbar>
+      <Region.Provider value={{ name: "player" }}>
+        <Toolbar class="items-center" accessibilityLabel={t("player.playback")}>
+          <TransportControls />
+          <View class="flex-1" />
+          <QualityMenu placement="top" />
+        </Toolbar>
+      </Region.Provider>
+      <View class="flex-row items-center gap-2 px-2">
+        <View class="min-w-0 flex-1">
           <SeekBar inline />
         </View>
-        <QualityMenu placement="top" />
         <VolumeControl />
       </View>
     </View>

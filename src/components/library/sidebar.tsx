@@ -109,7 +109,7 @@ function NavItem(props: { icon: IconName; label: string; route: Route; compact: 
       tooltip={props.compact ? <Hint label={props.label} /> : undefined}
       class={
         terminal
-          ? "px-1 focus:bg-muted selected:bg-muted"
+          ? `px-1 selected:bg-secondary ${props.keys.isActive(props.index) ? keyRing : ""}`
           : `group h-11 flex-row items-center gap-3 rounded-(--radius-inset) transition duration-200 ease-out hover:bg-row-hover active:scale-[0.98] motion-reduce:transition-none ${focusRing} ${
               props.compact ? "justify-center" : "px-2"
             } ${props.keys.isActive(props.index) ? keyRing : ""}`
@@ -170,7 +170,7 @@ function LibraryRow(props: { item: Item | undefined; compact: boolean; index: nu
       style={entrance.style}
       class={
         terminal
-          ? "flex-row gap-1 px-1 focus:bg-muted selected:bg-muted"
+          ? `flex-row gap-1 px-1 focus:bg-muted selected:bg-secondary ${keyed() ? keyRing : ""}`
           : `group h-11 flex-row items-center gap-3 rounded-(--radius-inset) px-2 transition-colors duration-200 ease-out hover:bg-row-hover active:scale-[0.98] active:bg-muted motion-reduce:transition-none ${focusRing} ${
               props.compact ? "justify-center" : ""
             } ${keyed() ? keyRing : ""}`
@@ -192,7 +192,7 @@ function LibraryRow(props: { item: Item | undefined; compact: boolean; index: nu
             {props.item?.name ?? ""}
           </Text>
         </View>
-        <If when={current() && !terminal}>
+        <If when={current()}>
           <PlayingBars playing={playingHere()} size={12} />
         </If>
       </If>
@@ -255,16 +255,16 @@ function LibraryPanel(props: { compact: boolean; group?: ListGroup }) {
                 viewabilityConfig={KEYS_VIEWABILITY}
                 each={lib().items}
                 keyExtractor={(i) => i.uri}
-                estimatedItemSize={48}
+                estimatedItemSize={terminal ? 16 : ROW_STEP}
                 // Stops with a whole row at the top (rows are 48pt apart).
-                snapToInterval={48}
+                snapToInterval={terminal ? undefined : ROW_STEP}
                 snapToAlignment="start"
                 scrollValue={scroll}
-                contentClass="px-2 pt-2 pb-1"
+                contentClass={terminal ? "" : "px-2 pt-2 pb-1"}
                 class="flex-1"
               >
                 {(item, index) => (
-                  <View class="pb-1">
+                  <View class={terminal ? "" : "pb-1"}>
                     <LibraryRow item={item()} compact={props.compact} index={index()} wave={wave} keys={keys} />
                   </View>
                 )}

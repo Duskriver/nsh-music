@@ -38,8 +38,8 @@ export function AppPage(props: {
   return (
     <NavPage
       title={props.title}
-      header={inside() ? undefined : <PageHeader title={props.title} shown={props.shown} />}
-      headerRight={<AccountAction />}
+      header={inside() ? undefined : <PageHeader title={props.title} showTitle={terminal} shown={props.shown} />}
+      headerRight={terminal ? undefined : <AccountAction />}
       testID={props.testID}
       animation={pageAnimation()}
     >

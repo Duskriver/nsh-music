@@ -79,6 +79,12 @@ pub(super) struct QrAttempt {
     cookies: Mutex<HashMap<String, String>>,
 }
 
+pub(super) struct QrLogin {
+    pub unikey: String,
+    pub image: String,
+    pub text: String,
+}
+
 pub(super) struct QrCredentials {
     cookies: HashMap<String, String>,
     profile: NetEaseProfile,
@@ -1144,8 +1150,8 @@ impl NetEaseClient {
         Ok(parsed)
     }
 
-    /// Starts a QR code login flow: returns `(unikey, qr_image_data_uri)`.
-    pub(super) fn start_qr_login(&self, attempt: &QrAttempt, limits: RequestLimits<'_>) -> Result<(String, String), EngineError> {
+    /// Starts a QR code login flow and renders the code for graphics and terminals.
+    pub(super) fn start_qr_login(&self, attempt: &QrAttempt, limits: RequestLimits<'_>) -> Result<QrLogin, EngineError> {
         let mut params = HashMap::new();
         params.insert("type", json!(3));
         let res = self.request_with_codes(
@@ -1171,9 +1177,11 @@ impl NetEaseClient {
             .min_dimensions(200, 200)
             .build();
         let encoded_svg = percent_encoding::utf8_percent_encode(&svg, percent_encoding::NON_ALPHANUMERIC);
-        let qr_data_uri = format!("data:image/svg+xml,{encoded_svg}");
-
-        Ok((unikey, qr_data_uri))
+        Ok(QrLogin {
+            unikey,
+            image: format!("data:image/svg+xml,{encoded_svg}"),
+            text: qr.render::<qrcode::render::unicode::Dense1x2>().build(),
+        })
     }
 
     /// Polls the status of an ongoing QR code login.
@@ -4010,6 +4018,13 @@ mod tests {
         session.sign_in();
         waiting.recv_timeout(Duration::from_secs(3)).unwrap();
 
+        {
+            let snapshot = state.borrow();
+            let qr = qrcode::QrCode::new(format!("{SITE}/login?codekey=fixture").as_bytes()).unwrap();
+            assert_eq!(snapshot.health.qr_text, qr.render::<qrcode::render::unicode::Dense1x2>().build());
+            assert!(snapshot.health.qr_image.starts_with("data:image/svg+xml,"));
+        }
+
         let mut pause = session.command(crate::music::command::Command::Pause);
         session.cancel_sign_in();
         let deadline = Instant::now() + Duration::from_secs(1);
@@ -4020,6 +4035,7 @@ mod tests {
             assert!(Instant::now() < deadline, "QR HTTP blocked the session runner");
             std::thread::sleep(Duration::from_millis(5));
         }
+        assert!(state.borrow().health.qr_text.is_empty());
         assert!(pause.try_recv().unwrap().is_ok());
         release.send(()).unwrap();
         assert!(session.shutdown(Duration::from_secs(1)));

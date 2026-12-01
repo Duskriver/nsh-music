@@ -31,6 +31,7 @@ export const keyRing = platform.idiom === "terminal" ? "bg-muted" : "outline out
  * (`createListKeys`). `Button` has no `focusable` of its own. Read once. */
 export function Pressable(props: {
   focusable?: boolean;
+  testID?: string;
   accessibilityLabel?: string;
   selected?: boolean;
   disabled?: boolean;
@@ -45,6 +46,7 @@ export function Pressable(props: {
     return (
       <View
         role="button"
+        testID={props.testID}
         focusable={false}
         accessibilityLabel={props.accessibilityLabel}
         accessibilityState={{ selected: props.selected ?? false, disabled: props.disabled ?? false }}
@@ -62,6 +64,7 @@ export function Pressable(props: {
   return (
     <Button
       ref={regionItem()}
+      testID={props.testID}
       accessibilityLabel={props.accessibilityLabel}
       selected={props.selected ?? false}
       disabled={props.disabled ?? false}
@@ -216,9 +219,9 @@ export function PlayButton(props: {
   const label = () => (props.playing ? t("player.pause") : t("player.play"));
   if (terminal) {
     return (
-      <Button accessibilityLabel={label()} disabled={props.disabled ?? false} onPress={props.onPress} class="px-1 focus:bg-muted disabled:opacity-50">
+      <Pressable focusable={props.focusable} accessibilityLabel={label()} disabled={props.disabled ?? false} onPress={props.onPress} class="px-1 focus:bg-muted disabled:opacity-50">
         <Text class="font-bold text-primary">[{label()}]</Text>
-      </Button>
+      </Pressable>
     );
   }
   const hover = iconMotion();
@@ -256,7 +259,7 @@ export function ActionButton(props: {
   const item = regionItem();
   if (terminal) {
     return (
-      <Button ref={item} disabled={props.disabled ?? false} onPress={props.onPress} class="px-1 focus:bg-muted disabled:opacity-50">
+      <Button ref={item} accessibilityLabel={props.label} disabled={props.disabled ?? false} onPress={props.onPress} class="px-1 focus:bg-muted disabled:opacity-50">
         <Text class={primary() ? "font-bold text-primary" : "text-foreground"}>[{props.label}]</Text>
       </Button>
     );

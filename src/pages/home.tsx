@@ -76,7 +76,7 @@ export function HomePage() {
             viewabilityConfig={KEYS_VIEWABILITY}
             each={data().sections}
             keyExtractor={(s) => s.title}
-            estimatedItemSize={terminal ? 4 : 270}
+            estimatedItemSize={terminal ? 96 : 270}
             class="flex-1"
             contentClass={terminal ? "" : "px-3"}
             header={() => <Greeting text={data().greeting || t("home.title")} entrance={instant} />}

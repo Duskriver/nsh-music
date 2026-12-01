@@ -59,6 +59,7 @@ export interface TranslationParams {
   "dialogs.shortcuts.sections.regions": Record<never, never>;
   "dialogs.shortcuts.showShortcuts": Record<never, never>;
   "dialogs.shortcuts.title": Record<never, never>;
+  "dialogs.signingIn.enlargeTerminal": Record<never, never>;
   "dialogs.signingIn.prompt": Record<never, never>;
   "dialogs.signingIn.retry": Record<never, never>;
   "dialogs.signingIn.title": Record<never, never>;

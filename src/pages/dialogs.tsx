@@ -2,7 +2,7 @@
 // and the first-run sheet. Each is `nsh/base`'s `Dialog` or `Sheet`, which
 // own focus, Escape and back.
 
-import { Image, keymap, Scroll, Text, View } from "nsh";
+import { Image, keymap, Scroll, Text, View, windowSize } from "nsh";
 import { type NoParamTranslationKey, t } from "../i18n";
 import { ActionButton, IconButton, terminal, TextLink } from "../components/ui/controls";
 import { AppDialog, AppSheet } from "../components/ui/overlays";
@@ -68,20 +68,20 @@ function KeyCap(props: { keystroke: string }) {
 export function ShortcutsDialog() {
   return (
     <AppDialog open={shortcutsOpen()} onOpenChange={setShortcutsOpen} testID="shortcuts">
-      <View class="flex-row items-center justify-between pl-6 pr-3 pt-3">
+      <View class={terminal ? "flex-row items-center justify-between" : "flex-row items-center justify-between pl-6 pr-3 pt-3"}>
         <Text role="header" class="text-lg font-extrabold text-foreground">
           {t("dialogs.shortcuts.title")}
         </Text>
         <IconButton name="close" label={t("account.close")} onPress={() => setShortcutsOpen(false)} />
       </View>
-      <Scroll class="max-h-140" contentClass={terminal ? "gap-1" : "gap-5 px-6 pb-6 pt-3"}>
+      <Scroll class={terminal ? "min-h-0 shrink" : "max-h-140"} contentClass={terminal ? "gap-1" : "gap-5 px-6 pb-6 pt-3"}>
         <Each of={SHORTCUTS} key={(s) => s.titleKey}>
           {(section) => (
             <View class="gap-2">
               <Text class="text-xs font-semibold uppercase tracking-wider text-muted-foreground">{t(section().titleKey)}</Text>
               <Each of={section().rows} key={(r) => r.labelKey}>
                 {(row) => (
-                  <View class="min-h-7 flex-row items-center gap-4">
+                  <View class={terminal ? "flex-row items-center gap-2" : "min-h-7 flex-row items-center gap-4"}>
                     <Text class="min-w-0 flex-1 text-sm text-foreground">{t(row().labelKey)}</Text>
                     <View class="flex-row items-center gap-1">
                       <Each of={row().keys} key={(k) => k}>
@@ -106,7 +106,7 @@ export function AboutDialog() {
       <View class="flex-row items-center justify-end px-3 pt-3">
         <IconButton name="close" label={t("account.close")} onPress={() => setAboutOpen(false)} />
       </View>
-      <Scroll class="max-h-140" contentClass={terminal ? "gap-1" : "gap-5 px-6 pb-6"}>
+      <Scroll class={terminal ? "min-h-0 shrink" : "max-h-140"} contentClass={terminal ? "gap-1" : "gap-5 px-6 pb-6"}>
         <View class="flex-row items-center gap-3">
           <If when={!terminal}>
             <Logo size={44} />
@@ -137,6 +137,7 @@ export function AboutDialog() {
 export function SigningInDialog() {
   const open = () => health().status === "signingIn";
   const h = () => health();
+  const prompt = () => h().prompt || t("dialogs.signingIn.prompt");
   return (
     <AppDialog
       open={open()}
@@ -146,24 +147,56 @@ export function SigningInDialog() {
       closeOnBackdropPress={false}
       testID="signing-in"
     >
-      <View class={terminal ? "gap-1" : "items-center gap-4 p-8"}>
-        <Text role="header" class="text-xl font-bold text-foreground">
-          {t("dialogs.signingIn.title")}
-        </Text>
-        <If when={!terminal && !!h().qrImage}>
-          <View class="items-center justify-center rounded-(--radius-card) border border-border bg-card p-2">
-            <Image src={h().qrImage!} style={{ width: 180, height: 180 }} />
+      <If
+        when={terminal}
+        else={
+          <View class="items-center gap-4 p-8">
+            <Text role="header" class="text-xl font-bold text-foreground">{t("dialogs.signingIn.title")}</Text>
+            <If when={!!h().qrImage}>
+              <View class="items-center justify-center rounded-(--radius-card) border border-border bg-card p-2">
+                <Image src={h().qrImage!} style={{ width: 180, height: 180 }} />
+              </View>
+            </If>
+            <Text class="text-center text-sm text-muted-foreground">{prompt()}</Text>
+            <If when={h().qrImage === ""}>
+              <ActionButton label={t("dialogs.signingIn.retry")} variant="primary" onPress={signIn} />
+            </If>
+            <ActionButton label={t("account.cancel")} onPress={cancelSignIn} />
           </View>
-        </If>
-        <Text class="text-center text-sm text-muted-foreground">
-          {h().prompt || t("dialogs.signingIn.prompt")}
-        </Text>
-        <If when={h().qrImage === ""}>
-          <ActionButton label={t("dialogs.signingIn.retry")} variant="primary" onPress={signIn} />
-        </If>
-        <ActionButton label={t("account.cancel")} onPress={cancelSignIn} />
-      </View>
+        }
+      >
+        <TerminalSignIn code={h().qrText ?? ""} prompt={prompt()} />
+      </If>
     </AppDialog>
+  );
+}
+
+function TerminalSignIn(props: { code: string; prompt: string }) {
+  // The dialog is at most 84 columns wide at NSH's default 8×16 scale.
+  // Give the code its full quiet zone, including the rows of blank cells.
+  const width = () => (props.code.indexOf("\n") + 1) * 8;
+  const rows = () => props.code.split("\n").length;
+  const beside = () => !!props.code && Math.min(windowSize().width, 672) >= width() + 232;
+  const fits = () => windowSize().width >= width() && windowSize().height >= (rows() + (beside() ? 0 : 1)) * 16;
+  const showPrompt = () => !props.code || !fits() || beside() || windowSize().height >= (rows() + 4) * 16;
+  return (
+    <View class={beside() && fits() ? "flex-row items-start gap-2" : "flex-col-reverse items-center"}>
+      <If when={!!props.code && fits()}>
+        <Text class="shrink-0 bg-white font-mono text-black">{props.code.replaceAll(" ", "\u00a0")}</Text>
+      </If>
+      <View class={beside() && fits() ? "min-w-0 flex-1" : "w-full"}>
+        <View class="flex-row items-center gap-2">
+          <Text role="header" class="min-w-0 flex-1 line-clamp-1 font-bold text-foreground">{t("dialogs.signingIn.title")}</Text>
+          <If when={!props.code}>
+            <ActionButton label={t("dialogs.signingIn.retry")} variant="primary" onPress={signIn} />
+          </If>
+          <ActionButton label={t("account.cancel")} onPress={cancelSignIn} />
+        </View>
+        <If when={showPrompt()}>
+          <Text class="text-muted-foreground">{props.code && !fits() ? t("dialogs.signingIn.enlargeTerminal") : props.prompt}</Text>
+        </If>
+      </View>
+    </View>
   );
 }
 

@@ -52,7 +52,7 @@ export function TransportControls(props: { large?: boolean; minimal?: boolean; q
   const usable = () => controlsEnabled();
   const mode = () => playModeMeta(player().playMode);
   return (
-    <View class={`flex-row items-center ${props.large ? "gap-6" : "gap-4"}`} role="toolbar" accessibilityLabel={t("player.playback")}>
+    <View class={`flex-row items-center ${terminal ? "" : props.large ? "gap-6" : "gap-4"}`} role="toolbar" accessibilityLabel={t("player.playback")}>
       <If when={!props.minimal && !terminal}>
         {/* Balances the single mode button on the right so Play stays centred. */}
         <View style={{ width: side() + 16 }} />
@@ -100,9 +100,9 @@ export function SeekBar(props: { inline?: boolean; quiet?: boolean }) {
   if (props.inline) {
     return (
       <View class="w-full flex-row items-center gap-2">
-        <View class="w-10 items-end">{elapsed()}</View>
+        <View class={terminal ? "items-end" : "w-10 items-end"}>{elapsed()}</View>
         {slider}
-        <View class="w-10">{total()}</View>
+        <View class={terminal ? "" : "w-10"}>{total()}</View>
       </View>
     );
   }
@@ -130,6 +130,25 @@ export function VolumeControl(props: { class?: string; collapsible?: boolean; qu
   const hovering = signal(false);
   const dragging = signal(false);
   const open = () => !props.collapsible || hovering() || dragging();
+  const slider = () => (
+    <BarSlider
+      tinted
+      quiet={props.quiet}
+      label={t("player.volume")}
+      value={volumeLevel()}
+      max={1}
+      disabled={!ready() || !hasTrack()}
+      class="w-full"
+      onChange={(v) => {
+        dragging.set(true);
+        dragVolume(v);
+      }}
+      onChangeEnd={(v) => {
+        dragging.set(false);
+        setVolume(v);
+      }}
+    />
+  );
   return (
     <View
       class={`group flex-row items-center ${props.class ?? ""}`}
@@ -142,7 +161,7 @@ export function VolumeControl(props: { class?: string; collapsible?: boolean; qu
         disabled={!ready() || !hasTrack()}
         onPress={toggleMute}
       />
-      <If when={!terminal}>
+      <If when={!terminal} else={<View class="w-10">{slider()}</View>}>
         {/* Its room stays; the slider slides out from the speaker and fades
             in (a width change would jump: layout does not animate). */}
         <View
@@ -152,23 +171,7 @@ export function VolumeControl(props: { class?: string; collapsible?: boolean; qu
               : "-translate-x-2 opacity-0 focus-within:translate-x-0 focus-within:opacity-100"
           }`}
         >
-            <BarSlider
-              tinted
-              quiet={props.quiet}
-              label={t("player.volume")}
-              value={volumeLevel()}
-              max={1}
-              disabled={!ready() || !hasTrack()}
-              class="w-full"
-              onChange={(v) => {
-                dragging.set(true);
-                dragVolume(v);
-              }}
-              onChangeEnd={(v) => {
-                dragging.set(false);
-                setVolume(v);
-              }}
-            />
+          {slider()}
         </View>
       </If>
     </View>

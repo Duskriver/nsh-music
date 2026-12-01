@@ -255,11 +255,14 @@ on `player`. A browser page narrower than 640 gets this layout too.
 
 ### Terminal
 
-`src/shells/terminal.tsx`: Cells and text. The sidebar's rows in the left
-quarter, the page beside it, the player's two rows along the bottom; toasts
-take the status line. No images, gradients, shadows or point widths:
-icon-only controls show bracketed labels (`[Play]`, `[Prev]`), covers take no
-Cells, the playing mark is ♪.
+`src/shells/terminal.tsx`: At 80 columns with the default scale, the sidebar
+occupies the left quarter. Narrower terminals give the page the full width
+and open the sidebar from `[Library]`. The player keeps the track and common
+actions on its first row, the transport and quality selector on its second,
+and seek and volume on its third. Toasts and hints share the final status row.
+Icon controls show bracketed labels (`[Play]`, `[Prev]`). List rows use text
+and the playing mark is ♪. `[Lyrics]` opens a full-screen list of synchronized
+lines. The sign-in dialog draws a QR code with half-block characters.
 
 ## Components
 

@@ -30,6 +30,8 @@ export interface Health {
   error: BackendError | null;
   /** The QR code data URL (when signing in). */
   qrImage?: string;
+  /** The QR code drawn with terminal half-block characters. */
+  qrText?: string;
   /** Status prompt or instruction for user during sign-in. */
   prompt?: string;
 }

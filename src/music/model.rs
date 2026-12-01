@@ -547,6 +547,8 @@ pub struct Health {
     pub error: Option<EngineError>,
     /// The QR code image data URI (SVG data URL or empty), when signing in.
     pub qr_image: String,
+    /// The same QR code in half-block characters, with its quiet zone, for terminals.
+    pub qr_text: String,
     /// Status message or instructions during QR sign-in.
     pub prompt: String,
 }
@@ -558,6 +560,7 @@ impl Health {
             status: HealthStatus::Starting,
             error: None,
             qr_image: String::new(),
+            qr_text: String::new(),
             prompt: String::new(),
         }
     }
@@ -567,6 +570,7 @@ impl Health {
             status: HealthStatus::Ready,
             error: None,
             qr_image: String::new(),
+            qr_text: String::new(),
             prompt: String::new(),
         }
     }
@@ -576,15 +580,17 @@ impl Health {
             status: HealthStatus::SigningIn,
             error: None,
             qr_image: String::new(),
+            qr_text: String::new(),
             prompt: String::new(),
         }
     }
-    /// The sign-in window or QR code is open with QR image and prompt.
-    pub fn signing_in_qr(qr_image: impl Into<String>, prompt: impl Into<String>) -> Health {
+    /// The sign-in screen is open with its QR code and prompt.
+    pub fn signing_in_qr(qr_image: impl Into<String>, qr_text: impl Into<String>, prompt: impl Into<String>) -> Health {
         Health {
             status: HealthStatus::SigningIn,
             error: None,
             qr_image: qr_image.into(),
+            qr_text: qr_text.into(),
             prompt: prompt.into(),
         }
     }
@@ -594,6 +600,7 @@ impl Health {
             status: HealthStatus::Failed,
             error: Some(error),
             qr_image: String::new(),
+            qr_text: String::new(),
             prompt: String::new(),
         }
     }
