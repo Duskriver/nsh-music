@@ -1,0 +1,69 @@
+[package]
+name = "nsh-app-nsh-music"
+version = "0.1.7"
+edition = "2024"
+publish = false
+
+# The NSH Android development host takes its manifest entries from crate metadata.
+[package.metadata.nsh.android]
+permissions = ["FOREGROUND_SERVICE", "FOREGROUND_SERVICE_MEDIA_PLAYBACK", "WAKE_LOCK"]
+application = [
+    '<service android:name="io.github.duskriver.nshmusic.PlaybackService" android:exported="false" android:foregroundServiceType="mediaPlayback" />',
+]
+
+[workspace]
+
+[lib]
+# The app's UI set (a library the CLI links into its generated hosts).
+
+[dependencies]
+# NSH's main branch, at the commit Cargo.lock holds: the one the `nsh` CLI was
+# built from (`nsh --version` prints it). The CLI builds its hosts from the same
+# Git checkout; move the lock with `cargo update -p nsh-core` together with the
+# CLI. See CONTRIBUTING.md.
+nsh-core = { git = "https://github.com/longbridge/nsh", branch = "main" }
+log = "0.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["macros", "rt", "sync", "time"] }
+toml = "1"
+rustfft = "6"
+# Platform data directories (XDG on Linux, Application Support on macOS,
+# %LOCALAPPDATA% on Windows).
+dirs = "7"
+# Unified SQLite cache database (bundled C library, WAL mode).
+rusqlite = { version = "0.43", features = ["bundled"] }
+# Shut down the native engine at process exit.
+libc = "0.2"
+
+# NetEase Cloud Music protocol & native playback
+aes = "0.9"
+md-5 = "0.11"
+ureq = "3"
+url = "2"
+percent-encoding = "2.3"
+qrcode = { version = "0.15", default-features = false, features = ["svg"] }
+tempfile = "3"
+rodio = { version = "0.23", default-features = false, features = ["playback", "mp3", "flac", "vorbis", "wav", "symphonia-aac", "symphonia-isomp4"] }
+
+[target.'cfg(target_os = "android")'.dependencies]
+jni = "0.21"
+ndk-context = "0.1"
+
+# Platform integrations (src/media.rs, src/theme.rs): desktop only.
+[target.'cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))'.dependencies]
+souvlaki = { version = "0.9", default-features = false, features = ["use_zbus"] }
+notify = "9"
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_System_Threading"] }
+
+[dev-dependencies]
+nsh-engine = { git = "https://github.com/longbridge/nsh", branch = "main" }
+nsh-testing = { git = "https://github.com/longbridge/nsh", branch = "main" }
+
+[profile.release]
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+strip = true

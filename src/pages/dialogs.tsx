@@ -10,7 +10,7 @@ import { NSH_URL, openExternal, REPO_URL } from "../state/links";
 import { aboutOpen, finishFirstRun, firstRunOpen, setAboutOpen, setShortcutsOpen, shortcutsOpen } from "../state/overlays";
 import { REGION_KEYS, type RegionName } from "../components/ui/regions";
 import { cancelSignIn, health, signedIn, signIn } from "../state/session";
-import { Logo } from "../ui/logo";
+import { Logo } from "../components/ui/logo";
 
 const REGION_LABEL_KEY: Record<RegionName, NoParamTranslationKey> = {
   sidebar: "dialogs.shortcuts.goToSidebar",
@@ -67,7 +67,7 @@ function KeyCap(props: { keystroke: string }) {
 /** The keyboard shortcuts' help (`?`). */
 export function ShortcutsDialog() {
   return (
-    <AppDialog open={shortcutsOpen()} onOpenChange={setShortcutsOpen} testID="shortcuts">
+    <AppDialog open={shortcutsOpen()} onOpenChange={setShortcutsOpen} autoFocus={false} testID="shortcuts">
       <View class={terminal ? "flex-row items-center justify-between" : "flex-row items-center justify-between pl-6 pr-3 pt-3"}>
         <Text role="header" class="text-lg font-extrabold text-foreground">
           {t("dialogs.shortcuts.title")}
@@ -106,7 +106,7 @@ export function AboutDialog() {
       <View class="flex-row items-center justify-end px-3 pt-3">
         <IconButton name="close" label={t("account.close")} onPress={() => setAboutOpen(false)} />
       </View>
-      <Scroll class={terminal ? "min-h-0 shrink" : "max-h-140"} contentClass={terminal ? "gap-1" : "gap-5 px-6 pb-6"}>
+      <Scroll class={terminal ? "min-h-0 shrink" : "min-h-0 max-h-140 shrink"} contentClass={terminal ? "gap-1" : "gap-5 px-6 pb-6"}>
         <View class="flex-row items-center gap-3">
           <If when={!terminal}>
             <Logo size={44} />
@@ -144,13 +144,14 @@ export function SigningInDialog() {
       onOpenChange={(next) => {
         if (!next) cancelSignIn();
       }}
+      autoFocus={false}
       closeOnBackdropPress={false}
       testID="signing-in"
     >
       <If
         when={terminal}
         else={
-          <View class="items-center gap-4 p-8">
+          <Scroll class="min-h-0 shrink" contentClass="items-center gap-4 p-8">
             <Text role="header" class="text-xl font-bold text-foreground">{t("dialogs.signingIn.title")}</Text>
             <If when={!!h().qrImage}>
               <View class="items-center justify-center rounded-(--radius-card) border border-border bg-card p-2">
@@ -162,7 +163,7 @@ export function SigningInDialog() {
               <ActionButton label={t("dialogs.signingIn.retry")} variant="primary" onPress={signIn} />
             </If>
             <ActionButton label={t("account.cancel")} onPress={cancelSignIn} />
-          </View>
+          </Scroll>
         }
       >
         <TerminalSignIn code={h().qrText ?? ""} prompt={prompt()} />

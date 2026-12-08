@@ -5,7 +5,9 @@
       "radius": "8px",
       "radius-card": "12px",
       "radius-panel": "16px",
-      "radius-inset": "8px"
+      "radius-inset": "8px",
+      "radius-mini-player": "16px",
+      "text-track-title": "22px"
     },
     "light": {
       "background": "#fbfcfc",
@@ -35,6 +37,7 @@
       "sidebar-border": "#e2e5e7",
       "shell": "#eaedef",
       "player": "#ffffff",
+      "scrim": "#0e1012",
       "control": "#0e1012",
       "control-foreground": "#ffffff",
       "row-hover": "#f1f3f4",
@@ -73,6 +76,7 @@
       "sidebar-border": "#1e2124",
       "shell": "#050606",
       "player": "#101213",
+      "scrim": "#050606",
       "control": "#ffffff",
       "control-foreground": "#0b0c0d",
       "row-hover": "#16191b",

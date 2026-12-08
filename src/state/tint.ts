@@ -59,7 +59,6 @@ export function vivid(hex: string): string | null {
 
 /** The controls' colour now (tracked). */
 export function tint(): string {
-  cover();
   return String(token("foreground"));
 }
 

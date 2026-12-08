@@ -3,10 +3,10 @@
 // rhythm otherwise) and rest, short, while it is paused or with reduced
 // motion. Drawn by a shader, so it moves natively. In a terminal: a ♪.
 
-import { computed, effect, reduceMotion, Shader, Text, token, View } from "nsh";
+import { computed, effect, lifecycle, reduceMotion, Shader, Text, token, View } from "nsh";
 import { audioLevels, liveValues } from "../../platform/audio";
 import { nowPlayingOpen } from "../../state/overlays";
-import { terminal } from "./controls";
+import { PageArtwork, terminal } from "./controls";
 
 const SOURCE = /* wgsl */ `
 struct Uniforms {
@@ -63,8 +63,10 @@ export function PlayingBars(props: { playing: boolean; size?: number }) {
   const height = () => props.size ?? 14;
   if (terminal) return <Text class="text-foreground">♪</Text>;
   const audio = audioLevels();
-  // Active only while playing and not covered by the full-screen Now Playing sheet.
-  const active = () => props.playing && !nowPlayingOpen();
+  const pageArtwork = PageArtwork();
+  // Active only while playing, visible (not covered by Now Playing or a pushed
+  // page in the stack), and while the app is in the foreground.
+  const active = computed(() => props.playing && !nowPlayingOpen() && pageArtwork() && lifecycle() !== "background");
   // Changes only when the music starts or stops being metered; paused or
   // occluded, the music's frames are not followed.
   const live = computed(() => (active() && audio().level > 0.02 ? 1 : 0));

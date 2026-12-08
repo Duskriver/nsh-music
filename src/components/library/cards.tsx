@@ -3,13 +3,16 @@
 
 import { computed, List, signal, Text, untracked, View } from "nsh";
 import { type Item, opens } from "../../backend/types";
-import { open } from "../../nav";
-import { isPlayingContext, playItem, toggleCollection } from "../../state/player";
+import { open } from "../../state/nav";
+import { isCurrentTrack, isPlaying, isPlayingContext, playItem, toggleCollection } from "../../state/player";
 import { ready } from "../../state/session";
+import { phoneLayout } from "../layout";
 import { Cover, focusRing, keyRing, PlayButton, Pressable, SectionTitle, terminal } from "../ui/controls";
 import { createListKeys, KEYS_VIEWABILITY, type ListGroup, type ListKeys } from "../ui/list-keys";
 import type { IconName } from "../ui/icons";
-import { listItemEntrance, type ListWave, WAVE } from "../ui/motion";
+import { listItemEntrance, type ListWave, onMobileScrollEnd, onMobileScrollStart, WAVE } from "../ui/motion";
+import { PlayingBars } from "../ui/playing";
+import { PHONE_CARD_GAP, PHONE_CARD_STEP, PHONE_CARD_WIDTH } from "./phone-metrics";
 
 /** The glyph an item shows while it has no image. */
 export function fallbackIcon(kind: string): IconName {
@@ -51,8 +54,10 @@ export function Card(props: {
    * shows the keyboard's highlight. */
   keys?: ListKeys;
 }) {
-  const width = () => props.width ?? CARD_WIDTH;
-  const playing = computed(() => isPlayingContext(props.item.uri));
+  const width = () => phoneLayout() ? PHONE_CARD_WIDTH : props.width ?? CARD_WIDTH;
+  const playing = computed(() => phoneLayout() && props.item.kind === "track"
+    ? isCurrentTrack(props.item.uri) && isPlaying()
+    : isPlayingContext(props.item.uri));
   const keyed = computed(() => props.keys?.isActive(() => props.index ?? 0) ?? false);
   const play = () => (opens(props.item) ? toggleCollection(props.item.uri) : playItem(props.item));
   // Made once, here: inside the Button's style it would be made (and
@@ -78,7 +83,7 @@ export function Card(props: {
         activate(props.item);
       }}
       style={
-        terminal || props.fill
+        terminal || (props.fill && !phoneLayout())
           ? entrance.style
           : entrance.style
             ? { ...entrance.style, width: width() }
@@ -87,24 +92,32 @@ export function Card(props: {
       class={`${
         terminal
           ? "px-1 focus:bg-muted"
-          : `group shrink-0 gap-2 rounded-(--radius-card) p-2.5 transition-colors duration-200 ease-out hover:bg-row-hover active:scale-[0.98] motion-reduce:transition-none motion-reduce:active:scale-100 ${focusRing}`
+          : phoneLayout()
+            ? `shrink-0 gap-2 rounded-(--radius-card) active:opacity-75 ${focusRing}`
+            : `group shrink-0 gap-2 rounded-(--radius-card) p-2.5 transition-colors duration-200 ease-out hover:bg-row-hover active:scale-[0.98] motion-reduce:transition-none motion-reduce:active:scale-100 ${focusRing}`
       } ${keyed() ? keyRing : ""}`}
     >
       <View class="relative">
         {/* Layered on hover, and steady: the card doesn't move; a wash comes
             in, the cover grows a hair (1%), the play button rises over it. */}
-        <View class="transition duration-300 ease-out group-hover:scale-[1.01] motion-reduce:transition-none motion-reduce:group-hover:scale-100">
+        <View class={phoneLayout() ? "" : "transition duration-300 ease-out group-hover:scale-[1.01] motion-reduce:transition-none motion-reduce:group-hover:scale-100"}>
           <View style={entrance.cover}>
             <Cover
               src={props.item.image}
               round={props.item.kind === "artist"}
               liked={props.item.kind === "collection"}
               fallback={fallbackIcon(props.item.kind)}
+              cardRadius={phoneLayout()}
               class="shadow-md"
             />
           </View>
         </View>
-        <If when={!terminal}>
+        <If when={phoneLayout() && playing()}>
+          <View accessibilityElementsHidden class="pointer-events-none absolute bottom-2 right-2 size-7 items-center justify-center rounded-full bg-player shadow-sm">
+            <PlayingBars playing size={14} />
+          </View>
+        </If>
+        <If when={!terminal && !phoneLayout()}>
           <View
             style={{ right: playInset(width()), bottom: playInset(width()) }}
             class={`absolute transition duration-200 ease-out group-hover:translate-y-0 group-hover:scale-100 group-hover:opacity-100 motion-reduce:transition-none ${
@@ -155,7 +168,9 @@ export function CardRow(props: {
   });
   return (
     <View class={`gap-2 ${props.class ?? ""}`}>
-      <SectionTitle class="px-3">{props.title}</SectionTitle>
+      <If when={phoneLayout()} else={<SectionTitle class="px-3">{props.title}</SectionTitle>}>
+        <View class="px-4"><SectionTitle>{props.title}</SectionTitle></View>
+      </If>
       <If
         when={!terminal}
         else={
@@ -174,10 +189,9 @@ export function CardRow(props: {
           horizontal
           each={props.items}
           keyExtractor={(i) => i.uri}
-          estimatedItemSize={CARD_WIDTH}
-          // Scrolling stops with a card's start at the gutter (cards are
-          // 144pt apart), never halfway through one.
-          snapToInterval={CARD_WIDTH}
+          estimatedItemSize={phoneLayout() ? PHONE_CARD_WIDTH : CARD_WIDTH}
+          // Each snap aligns a card with its shelf's gutter.
+          snapToInterval={phoneLayout() ? PHONE_CARD_STEP : CARD_WIDTH}
           snapToAlignment="start"
           decelerationRate="fast"
           scrollbar={false}
@@ -185,13 +199,18 @@ export function CardRow(props: {
           // page's gutter (12pt), so a snapped card stops 12pt in, never
           // flush against or cut by the edge, and the first lines up with
           // the title.
-          class="-mx-3 h-[216px]"
-          contentClass="px-3 pt-1"
+          class={phoneLayout() ? "h-[216px]" : "-mx-3 h-[216px]"}
+          contentClass={phoneLayout() ? "gap-3 px-4 pt-1" : "px-3 pt-1"}
           ref={keys.ref}
           focusable={keys.focusable()}
           onFocus={keys.onFocus}
           onBlur={keys.onBlur}
-          onScrollDragStart={() => wave?.cancel()}
+          onScrollDragStart={() => {
+            wave?.cancel();
+            onMobileScrollStart();
+          }}
+          onScrollDragEnd={() => onMobileScrollEnd(180)}
+          onScrollEnd={() => onMobileScrollEnd()}
           onViewableItemsChange={(info) => {
             keys.onViewableItemsChange(info);
             wave?.onViewableItemsChange(info);
@@ -199,7 +218,7 @@ export function CardRow(props: {
           viewabilityConfig={KEYS_VIEWABILITY}
         >
           {(item, index) => (
-            <If when={props.nearViewport === false ? undefined : item()} else={<View style={{ width: CARD_WIDTH }} />}>
+            <If when={props.nearViewport === false ? undefined : item()} else={<View style={{ width: phoneLayout() ? PHONE_CARD_WIDTH : CARD_WIDTH }} />}>
               {(it) => <Card item={it()} index={index()} wave={wave} keys={keys} />}
             </If>
           )}
@@ -236,7 +255,7 @@ export function CardGrid(props: {
   const keys = createListKeys({
     count: () => props.items.length,
     axis: "horizontal",
-    columns: () => (terminal ? 1 : Math.max(1, Math.floor(room() / CARD_WIDTH))),
+    columns: () => terminal ? 1 : Math.max(1, phoneLayout() ? Math.floor((room() + PHONE_CARD_GAP) / PHONE_CARD_STEP) : Math.floor(room() / CARD_WIDTH)),
     group: props.group,
     order: () => props.order ?? 0,
     reveal: () => props.reveal?.(),
@@ -247,8 +266,8 @@ export function CardGrid(props: {
   });
   return (
     <View
-      class={terminal ? "" : "grid"}
-      style={terminal ? undefined : { gridTemplateColumns: `repeat(auto-fill, minmax(${CARD_WIDTH}px, 1fr))` }}
+      class={terminal ? "" : phoneLayout() ? "grid gap-3" : "grid"}
+      style={terminal ? undefined : { gridTemplateColumns: phoneLayout() ? `repeat(auto-fill, ${PHONE_CARD_WIDTH}px)` : `repeat(auto-fill, minmax(${CARD_WIDTH}px, 1fr))` }}
       onLayout={(e) => room.set(e.bounds.size.width)}
       ref={keys.ref}
       focusable={keys.focusable()}

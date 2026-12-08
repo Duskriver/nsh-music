@@ -6,13 +6,14 @@
 // changes both, and is remembered (`state/visual`).
 
 import { Scroll, signal, Text, View } from "nsh";
-import { Button, Menu, MenuItem, MenuSeparator } from "nsh/base";
+import { Button, MenuSeparator } from "nsh/base";
+import { phoneLayout, touchTarget } from "../layout";
 import { t } from "../../i18n";
 import { regionItem } from "../ui/regions";
 import { effectLabel, lightEffect, lightName, lightRandom, setLight } from "../../state/visual";
-import { focusRing, Hint, LAYER, menuItem, popupSurface, terminal } from "../ui/controls";
+import { focusRing, Hint, LAYER, popupSurface, terminal } from "../ui/controls";
 import { Icon, iconMotion } from "../ui/icons";
-import { menuPopupHidden, menuPopupLeaving, menuPopupStyle } from "../ui/menu";
+import { AppMenu, AppMenuItem, menuRow } from "../ui/app-menu";
 import { TOOLBAR_EFFECTS } from "../ui/toolbar-fx";
 
 // A row's height (`menuItem`'s h-8) and the list's (`max-h-72`).
@@ -23,6 +24,7 @@ export function LightMenu(props: { placement: "top" | "bottom"; size?: number })
   const open = signal(false);
   const hover = iconMotion();
   const size = () => props.size ?? 18;
+  const extent = () => phoneLayout() ? touchTarget : size() + 16;
   const label = () => t("player.light.label", { name: lightName() });
   // The effects' list: rows of ROW points in a window of VIEW. Where it
   // starts, so the effect in use is in the middle of it.
@@ -31,29 +33,55 @@ export function LightMenu(props: { placement: "top" | "bottom"; size?: number })
     const most = Math.max(0, TOOLBAR_EFFECTS.length * ROW - VIEW);
     return Math.min(most, Math.max(0, i * ROW - (VIEW - ROW) / 2));
   };
+  const rows = () => (
+    <Each of={TOOLBAR_EFFECTS} key={(e) => e}>
+      {(effect) => (
+        <AppMenuItem
+          role="menuitemradio"
+          checked={!lightRandom() && lightEffect() === effect()}
+          onSelect={() => setLight(effect())}
+          class={terminal ? "px-1 focus:bg-muted" : `group ${menuRow()} gap-2.5`}
+          indicatorClass={terminal ? undefined : "hidden"}
+        >
+          {/* Its number, two digits (01) in monospace, starting where the title
+              does, so the column lines up. */}
+          <Text class="font-mono text-xs tabular-nums text-muted-foreground">{String(TOOLBAR_EFFECTS.indexOf(effect()) + 1).padStart(2, "0")}</Text>
+          <Text class="line-clamp-1 flex-1 text-sm text-popover-foreground group-checked:font-semibold">{effectLabel(effect())}</Text>
+          {/* The one in use: a check on the right. */}
+          <If when={!terminal && !lightRandom() && lightEffect() === effect()}>
+            <Icon name="check" size={12} color="foreground" />
+          </If>
+          {/* Random's pick for this track. */}
+          <If when={!terminal && lightRandom() && lightEffect() === effect()}>
+            <Icon name="shuffle" size={12} color="muted-foreground" />
+          </If>
+        </AppMenuItem>
+      )}
+    </Each>
+  );
   return (
-    <Menu
+    <AppMenu
+      label={label()}
       open={open()}
-      onOpenChange={(e) => open.set(e.open)}
+      onOpenChange={open.set}
       placement={props.placement}
       align="end"
       offset={6}
       popupClass={`w-52 ${popupSurface}`}
-      popupStyle={menuPopupStyle(props.placement, "end")}
-      popupStartingStyle={menuPopupHidden(props.placement, "end")}
-      popupEndingStyle={menuPopupLeaving(props.placement, "end")}
-      trigger={
+      trigger={(drawer) => (
         <Button
+          onPress={drawer?.onPress}
+          accessibilityState={drawer?.accessibilityState}
           ref={regionItem()}
           accessibilityLabel={label()}
           selected={open()}
-          tooltip={open() ? undefined : <Hint label={label()} />}
+          tooltip={open() || phoneLayout() ? undefined : <Hint label={label()} />}
           class={
             terminal
               ? "px-1 focus:bg-muted"
               : `group relative items-center justify-center rounded-full ${focusRing}`
           }
-          style={terminal ? undefined : { width: size() + 16, height: size() + 16 }}
+          style={terminal ? undefined : { width: extent(), height: extent() }}
         >
           <If when={terminal}>
             <Text class="text-foreground">[{t("player.light.short")}]</Text>
@@ -74,13 +102,13 @@ export function LightMenu(props: { placement: "top" | "bottom"; size?: number })
             </View>
           </If>
         </Button>
-      }
+      )}
     >
-      <MenuItem
+      <AppMenuItem
         role="menuitemradio"
         checked={lightRandom()}
         onSelect={() => setLight("random")}
-        class={terminal ? "px-1 focus:bg-muted" : `group ${menuItem} gap-2.5`}
+        class={terminal ? "px-1 focus:bg-muted" : `group ${menuRow()} gap-2.5`}
         indicatorClass={terminal ? undefined : "hidden"}
       >
         {/* In the numbers' column: a shuffle mark, as wide as two digits. */}
@@ -93,39 +121,16 @@ export function LightMenu(props: { placement: "top" | "bottom"; size?: number })
         <If when={!terminal && lightRandom()}>
           <Icon name="check" size={12} color="foreground" />
         </If>
-      </MenuItem>
+      </AppMenuItem>
       {/* Random apart from the effects, above a line; the effects scroll
           under it when they are taller than the window allows. */}
       <MenuSeparator class={terminal ? "hidden" : "-mx-1 my-1 h-px bg-border"} />
       {/* Opened where the effect in use is, in the middle when it can be
           (the rows are made afresh on each opening, so this is where each
           opening starts). */}
-      <Scroll class="max-h-72" contentOffset={{ y: terminal ? 0 : openAt() }}>
-      <Each of={TOOLBAR_EFFECTS} key={(e) => e}>
-        {(effect) => (
-          <MenuItem
-            role="menuitemradio"
-            checked={!lightRandom() && lightEffect() === effect()}
-            onSelect={() => setLight(effect())}
-            class={terminal ? "px-1 focus:bg-muted" : `group ${menuItem} gap-2.5`}
-            indicatorClass={terminal ? undefined : "hidden"}
-          >
-            {/* Its number, two digits (01) in monospace, starting where the title
-                does, so the column lines up. */}
-            <Text class="font-mono text-xs tabular-nums text-muted-foreground">{String(TOOLBAR_EFFECTS.indexOf(effect()) + 1).padStart(2, "0")}</Text>
-            <Text class="line-clamp-1 flex-1 text-sm text-popover-foreground group-checked:font-semibold">{effectLabel(effect())}</Text>
-            {/* The one in use: a check on the right. */}
-            <If when={!terminal && !lightRandom() && lightEffect() === effect()}>
-              <Icon name="check" size={12} color="foreground" />
-            </If>
-            {/* Random's pick for this track. */}
-            <If when={!terminal && lightRandom() && lightEffect() === effect()}>
-              <Icon name="shuffle" size={12} color="muted-foreground" />
-            </If>
-          </MenuItem>
-        )}
-      </Each>
-      </Scroll>
-    </Menu>
+      <If when={phoneLayout()} else={<Scroll class="max-h-72" contentOffset={{ y: terminal ? 0 : openAt() }}>{rows()}</Scroll>}>
+        {rows()}
+      </If>
+    </AppMenu>
   );
 }

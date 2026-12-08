@@ -7,21 +7,24 @@ import { computed, List, type ListRef, reduceMotion, Text, untracked, View } fro
 import { t } from "../i18n";
 import { type Collection, kindOf } from "../backend/types";
 import { AppPage } from "../components/page";
-import { layout, pageEnd, playerOverlap, wideTracks } from "../components/layout";
+import { layout, pageEnd, phoneLayout, playerOverlap, wideTracks } from "../components/layout";
 import { CardGrid } from "../components/library/cards";
+import { PHONE_HERO_SIZE, phoneTrackHeight } from "../components/library/phone-metrics";
 import { sortTracks, trackReversed, trackSort, trackView } from "../components/library/track-sort";
 import { TrackSortMenu } from "../components/library/track-sort-menu";
 import { TrackHeader, TrackRow } from "../components/library/tracks";
 import {
+  ActionButton,
   Cover,
+  IconButton,
   keyRing,
   PlayButton,
   SectionTitle,
   terminal,
 } from "../components/ui/controls";
-import { AFTER_REVEAL, createListWave, enterOn, type ListWave } from "../components/ui/motion";
+import { AFTER_REVEAL, createListWave, enterOn, type ListWave, onMobileScrollEnd, onMobileScrollStart } from "../components/ui/motion";
 import { createListGroup, createListKeys, KEYS_VIEWABILITY, type ListGroup } from "../components/ui/list-keys";
-import { currentRoute, rootOpens, sidebarOpens } from "../nav";
+import { currentRoute, rootOpens, sidebarOpens } from "../state/nav";
 import {
   EmptyState,
   ErrorState,
@@ -45,6 +48,8 @@ function kindLabel(kind: string): string {
   }
 }
 
+const canSort = (kind: string) => kind === "playlist" || kind === "collection";
+
 function Header(props: { uri: string; data: Collection; entrance: boolean; wave: ListWave; group: ListGroup; reveal: () => void }) {
   // Its layers come in one after another: at once when the page shows
   // straight away (cached) or is re-entered from the sidebar, else as the
@@ -60,8 +65,51 @@ function Header(props: { uri: string; data: Collection; entrance: boolean; wave:
   const restIn = intro("fadeInUp", 250);
   const playIn = intro("zoomIn", 330);
   const header = () => props.data.header;
-  const phone = () => layout() !== "desktop";
   const canPlay = () => ready() && props.data.tracks.length > 0;
+  if (untracked(phoneLayout)) {
+    const playing = () => isPlayingContext(props.uri);
+    const playable = computed(() => props.data.tracks.filter((track) => track.playable));
+    const shuffle = () => {
+      const candidates = playable();
+      const different = candidates.filter((track) => !isCurrentTrack(track.uri));
+      const pool = different.length ? different : candidates;
+      const track = pool[Math.floor(Math.random() * pool.length)];
+      if (track) playFrom(props.uri, track.uri, track, "shuffle");
+    };
+    return (
+      <View class="gap-4 pb-3 pt-1">
+        <View class="items-center gap-3 px-4" selectable>
+          <View testID="collection-cover" style={coverIn}>
+            <Cover src={header().image} size={PHONE_HERO_SIZE} round={header().kind === "artist"} liked={header().kind === "collection"} cardRadius class="shadow-lg" />
+          </View>
+          <View class="w-full items-center gap-1">
+            <Text class="text-center text-xs font-semibold text-muted-foreground" style={kindIn}>{kindLabel(header().kind)}</Text>
+            <Text role="header" class="line-clamp-2 text-center text-2xl font-extrabold text-foreground" style={nameIn}>{header().name}</Text>
+            <View class="items-center gap-1" style={restIn}>
+              <Text class="text-center text-xs text-muted-foreground">{header().subtitle}</Text>
+              <If when={header().description}>
+                <Text class="text-center text-sm text-muted-foreground">{header().description}</Text>
+              </If>
+            </View>
+          </View>
+        </View>
+        <View class="flex-row items-center gap-2 px-4" style={playIn}>
+          <ActionButton
+            label={playing() ? t("player.pause") : t("player.play")}
+            icon={playing() ? "pause" : "play"}
+            variant="primary"
+            size="large"
+            fill
+            disabled={!canPlay()}
+            onPress={() => toggleCollection(props.uri)}
+          />
+          <IconButton name="shuffle" label={t("collection.shufflePlay")} touchSize={48} disabled={!canPlay() || !playable().length} onPress={shuffle} />
+          <If when={canSort(header().kind)}><TrackSortMenu /></If>
+        </View>
+      </View>
+    );
+  }
+  const phone = () => layout() !== "desktop";
   // The play button is the first line of the page's region: Down goes on to
   // the tracks, Return plays (or pauses).
   const keys = createListKeys({
@@ -139,14 +187,15 @@ function Header(props: { uri: string; data: Collection; entrance: boolean; wave:
 
 function Tracks(props: { uri: string; data: Collection; instant: boolean }) {
   const artist = computed(() => props.data.header.kind === "artist");
+  const album = computed(() => props.data.header.kind === "album");
   // A playlist and Liked Songs can be sorted and shown compact; an album
   // and an artist's page keep their own order and look.
-  const sortable = computed(() => props.data.header.kind === "playlist" || props.data.header.kind === "collection");
+  const sortable = computed(() => canSort(props.data.header.kind));
   // The tracks in the chosen order; memoized so List reads never re-sort on scroll.
   const tracks = computed(() => (sortable() ? sortTracks(props.data.tracks, trackSort(), trackReversed()) : props.data.tracks));
   const compact = computed(() => sortable() && trackView() === "compact" && !terminal);
   // A row's height, which the list's estimate and the keyboard's scroll use.
-  const rowSize = computed(() => (terminal ? 16 : compact() ? 36 : 48));
+  const rowSize = computed(() => terminal ? 16 : phoneLayout() ? phoneTrackHeight(compact()) : compact() ? 36 : 48);
   const showAlbum = computed(() => wideTracks() && !artist());
   // The rows wave in, top to bottom, when this page opens (not when it is
   // gone back to): at once when cached, as the skeleton fades when they
@@ -202,7 +251,12 @@ function Tracks(props: { uri: string; data: Collection; instant: boolean }) {
       focusable={keys.focusable()}
       onFocus={keys.onFocus}
       onBlur={keys.onBlur}
-      onScrollDragStart={() => wave.cancel()}
+      onScrollDragStart={() => {
+        wave.cancel();
+        onMobileScrollStart();
+      }}
+      onScrollDragEnd={() => onMobileScrollEnd(180)}
+      onScrollEnd={() => onMobileScrollEnd()}
       onViewableItemsChange={(info) => {
         keys.onViewableItemsChange(info);
         wave.onViewableItemsChange(info);
@@ -211,7 +265,7 @@ function Tracks(props: { uri: string; data: Collection; instant: boolean }) {
       header={() => (
         <View>
           <Header uri={props.uri} data={props.data} entrance={props.instant} wave={wave} group={group} reveal={toTop} />
-          <If when={sortable()}>
+          <If when={sortable() && !phoneLayout()}>
             <TrackSortMenu />
           </If>
           <TrackHeader showAlbum={showAlbum()} />
@@ -220,8 +274,8 @@ function Tracks(props: { uri: string; data: Collection; instant: boolean }) {
       footer={() => (
         <View class={pageEnd()}>
           <If when={props.data.releases.length > 0}>
-            <View class="gap-2 px-3 pt-8">
-              <SectionTitle class="px-3">{t("collection.discography")}</SectionTitle>
+            <View class={phoneLayout() ? "gap-2 px-4 pt-8" : "gap-2 px-3 pt-8"}>
+              <SectionTitle class={phoneLayout() ? undefined : "px-3"}>{t("collection.discography")}</SectionTitle>
               <CardGrid items={props.data.releases} wave={wave} group={group} order={2} reveal={toEnd} />
             </View>
           </If>
@@ -235,6 +289,7 @@ function Tracks(props: { uri: string; data: Collection; instant: boolean }) {
           track={row()}
           number={index()}
           showAlbum={showAlbum()}
+          albumOrder={album()}
           secondary={artist() ? "album" : "artists"}
           compact={compact()}
           disabled={!ready()}
@@ -256,7 +311,7 @@ export function CollectionPage(props: { uri: string }) {
     <Reveal
       data={query.data()}
       placeholder={
-        <If when={needsLogin() || query.error()} else={<CollectionSkeleton phone={layout() !== "desktop"} />}>
+        <If when={needsLogin() || query.error()} else={<CollectionSkeleton phone={layout() !== "desktop"} kind={kindOf(props.uri)} compact={canSort(kindOf(props.uri)) && trackView() === "compact"} />}>
           <ErrorState
             message={needsLogin() ? t("collection.loginRequired") : t("collection.error")}
             actionLabel={needsLogin() ? t("account.logIn") : t("account.retry")}

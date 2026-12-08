@@ -29,6 +29,37 @@ import {
   type MotionSpec,
 } from "nsh";
 import { DURATION, EASING, SPRING } from "./tokens";
+import { phoneLayout } from "../layout";
+
+/** Tracks whether a mobile list is actively being scrolled/flung so ambient
+ * shaders (e.g. MiniPlayer's PlayerGlass) yield the frame budget to scrolling. */
+const scrolling = signal(false);
+let scrollSettle: ReturnType<typeof setTimeout> | null = null;
+
+export const listScrolling = () => scrolling();
+
+export function onMobileScrollStart(): void {
+  if (!phoneLayout()) return;
+  if (scrollSettle !== null) {
+    clearTimeout(scrollSettle);
+    scrollSettle = null;
+  }
+  if (!untracked(scrolling)) scrolling.set(true);
+}
+
+export function onMobileScrollEnd(delayMs = 0): void {
+  if (!untracked(scrolling)) return;
+  if (scrollSettle !== null) clearTimeout(scrollSettle);
+  if (delayMs <= 0) {
+    scrollSettle = null;
+    scrolling.set(false);
+    return;
+  }
+  scrollSettle = setTimeout(() => {
+    scrollSettle = null;
+    scrolling.set(false);
+  }, delayMs);
+}
 
 /** A style that plays `preset` once when the view mounts; spread it into
  * `style`. Call it in a component body, or on a plain host view whose style
@@ -572,22 +603,32 @@ export function listItemEntrance(options: {
   const wave = options.wave;
   if (!wave || platformTerminal()) return { style: undefined, cover: undefined, text: undefined };
   const axis = options.axis;
+  const lite = untracked(phoneLayout);
   const anyTurn = options.coverTurn === "any";
   const along = (v: AnimatedValue) => (axis === "translateX" ? { translateX: v } : { translateY: v });
   let motions: {
     item: ReturnType<typeof leanMotion<"opacity" | "translateX" | "translateY">>;
-    words: ReturnType<typeof leanMotion<"opacity" | "translateX" | "translateY">>;
-    flip: ReturnType<typeof leanMotion<"opacity" | "rotateX" | "rotateY">>;
+    words: ReturnType<typeof leanMotion<"opacity" | "translateX" | "translateY">> | null;
+    flip: ReturnType<typeof leanMotion<"opacity" | "rotateX" | "rotateY">> | null;
     itemStyle: { opacity: AnimatedValue; transform: ({ translateX: AnimatedValue } | { translateY: AnimatedValue })[] };
-    coverStyle: {
+    coverStyle?: {
       opacity: AnimatedValue;
       transform: ({ perspective: number } | { rotateX: AnimatedValue } | { rotateY: AnimatedValue })[];
     };
-    textStyle: { opacity: AnimatedValue; transform: ({ translateX: AnimatedValue } | { translateY: AnimatedValue })[] };
+    textStyle?: { opacity: AnimatedValue; transform: ({ translateX: AnimatedValue } | { translateY: AnimatedValue })[] };
   } | null = null;
   const ensure = () => {
     if (motions) return motions;
     const item = leanMotion(["opacity", axis] as const);
+    if (lite) {
+      motions = {
+        item,
+        words: null,
+        flip: null,
+        itemStyle: { opacity: item.values.opacity, transform: [along(item.values[axis])] },
+      };
+      return motions;
+    }
     const words = leanMotion(["opacity", axis] as const);
     const flip = leanMotion<"opacity" | "rotateX" | "rotateY">(
       anyTurn ? ["opacity", "rotateX", "rotateY"] : ["opacity", "rotateY"],
@@ -620,8 +661,8 @@ export function listItemEntrance(options: {
     clearCancel();
     if (active()) {
       motions?.item.reset();
-      motions?.words.reset();
-      motions?.flip.reset();
+      motions?.words?.reset();
+      motions?.flip?.reset();
       active.set(false);
     }
   };
@@ -638,15 +679,16 @@ export function listItemEntrance(options: {
         resetActive();
         return;
       }
-      const distance = vary(WAVE_DISTANCE, WAVE_VARY.distance, scatter(index, 1));
+      const distance = vary(lite ? 14 : WAVE_DISTANCE, WAVE_VARY.distance, scatter(index, 1));
       const textDistance = vary(TEXT_DISTANCE, WAVE_VARY.distance, scatter(index, 6));
       const turn = anyTurn ? CARD_TURNS[Math.floor(scatter(index, 7) * CARD_TURNS.length)] : ROW_TURN;
-      const requested = wave.request(key, index, options.turns, (delay) => {
+      const turns = lite ? Math.min(options.turns, 6) : options.turns;
+      const requested = wave.request(key, index, turns, (delay) => {
         if (ticket !== seq || !motions) return;
-        const pace = (salt: number) => Math.round(vary(WAVE_DURATION, WAVE_VARY.duration, scatter(index, salt)));
+        const pace = (salt: number) => Math.round(vary(lite ? DURATION.base : WAVE_DURATION, WAVE_VARY.duration, scatter(index, salt)));
         const lag = (layer: { base: number; spread: number }, salt: number) =>
           layer.base + Math.round(scatter(index, salt) * layer.spread);
-        let remaining = 3;
+        let remaining = lite ? 1 : 3;
         const done = () => {
           if (ticket === seq && --remaining === 0) {
             clearCancel();
@@ -654,8 +696,8 @@ export function listItemEntrance(options: {
           }
         };
         motions.item.play(slideIn(axis, distance, pace(2)), delay, done);
-        motions.flip.play(coverFlipSpec(turn, pace(4)), delay + lag(LAYER_LAG.cover, 3), done);
-        motions.words.play(slideIn(axis, textDistance, pace(8)), delay + lag(LAYER_LAG.text, 9), done);
+        motions.flip?.play(coverFlipSpec(turn, pace(4)), delay + lag(LAYER_LAG.cover, 3), done);
+        motions.words?.play(slideIn(axis, textDistance, pace(8)), delay + lag(LAYER_LAG.text, 9), done);
       });
       if (!requested) {
         resetActive();
@@ -663,15 +705,19 @@ export function listItemEntrance(options: {
       }
       const m = ensure();
       m.item.stop();
-      m.words.stop();
-      m.flip.stop();
+      m.words?.stop();
+      m.flip?.stop();
       // Hidden where each layer starts until its turn comes.
       m.item.values.opacity.set(0);
       m.item.values[axis].set(distance);
-      m.words.values.opacity.set(0);
-      m.words.values[axis].set(textDistance);
-      m.flip.values.opacity.set(0);
-      m.flip.values[turn.channel].set(turn.from);
+      if (m.words) {
+        m.words.values.opacity.set(0);
+        m.words.values[axis].set(textDistance);
+      }
+      if (m.flip) {
+        m.flip.values.opacity.set(0);
+        m.flip.values[turn.channel].set(turn.from);
+      }
       clearCancel();
       offCancel = wave.onCancel(() => {
         offCancel = null;
@@ -686,8 +732,8 @@ export function listItemEntrance(options: {
     seq++;
     clearCancel();
     motions?.item.stop();
-    motions?.words.stop();
-    motions?.flip.stop();
+    motions?.words?.stop();
+    motions?.flip?.stop();
   });
   return {
     get style() {

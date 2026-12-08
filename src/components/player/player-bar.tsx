@@ -1,31 +1,30 @@
 // The player as each shell shows it: the desktop's bar, the phone's mini
 // player and the terminal's status rows. All are made of `parts.tsx`.
 
-import { effect, Text, token, View, windowSize } from "nsh";
-import { Button, Toolbar } from "nsh/base";
+import { effect, signal, Text, token, View, windowSize } from "nsh";
+import { Toolbar } from "nsh/base";
 import { t } from "../../i18n";
-import { openLyrics, setNowPlayingOpen, setShortcutsOpen } from "../../state/overlays";
-import { hasTrack, player, toggle } from "../../state/player";
+import { nowPlayingOpen, openLyrics, setShortcutsOpen } from "../../state/overlays";
+import { canNext, controlsEnabled, hasTrack, isPlaying, next, positionFill, toggle, trackArtist, trackArtwork, trackTitle } from "../../state/player";
 import { ready } from "../../state/session";
-import { Cover, focusRing, IconButton, PlayButton } from "../ui/controls";
+import { IconButton, PlayButton } from "../ui/controls";
 import { coverColorsQuery } from "../../data/queries";
-import { setCoverTint } from "../../state/tint";
+import { alpha, setCoverTint, tint, vivid } from "../../state/tint";
 import { lightEffect } from "../../state/visual";
 import { LightMenu } from "./light-menu";
 import { QualityMenu } from "./quality-menu";
 import { PlayerGlass } from "../ui/toolbar-fx";
 import { Region } from "../ui/regions";
 import { barSize } from "../layout";
-import { enter } from "../ui/motion";
+import { enter, listScrolling } from "../ui/motion";
 import { LikeButton, NowPlayingSummary, SeekBar, TransportControls, VolumeControl } from "./parts";
 
 /** The desktop's bar: what plays, the transport over the position, the
  * volume, in a flat pill floating over the pages; it rises in. */
 export function PlayerBar() {
   // The light takes the cover's color (the theme's primary until it is known).
-  const colors = coverColorsQuery(() => player().artwork);
+  const colors = coverColorsQuery(trackArtwork);
   const cover = () => colors()[0] ?? "";
-  const light = () => cover() || String(token("primary"));
   // The controls take the same colour.
   effect(() => setCoverTint(cover()));
   // Too narrow for the play mode button beside the rest.
@@ -42,7 +41,7 @@ export function PlayerBar() {
       effect={lightEffect()}
       colors={colors()}
       hasTrack={hasTrack()}
-      playing={player().playing}
+      playing={isPlaying()}
       testID="player"
       radius={stacked() ? 36 : undefined}
       // The toolbar around it lays it out in a row: it takes the row's width.
@@ -118,26 +117,63 @@ export function PlayerBar() {
   );
 }
 
-/** The phone's mini player, over the tabs; it opens Now Playing. Hidden
- * while nothing is loaded. */
+export const MINI_PLAYER_HEIGHT = 62;
+export const MINI_PLAYER_GAP = 8;
+
+/** The phone's floating track summary and two independent transport buttons. */
 export function MiniPlayer() {
+  return <If when={hasTrack()}><MiniPlayerCard /></If>;
+}
+
+function MiniPlayerCard() {
+  const colors = coverColorsQuery(trackArtwork);
+  effect(() => setCoverTint(colors()[0] ?? ""));
+  const barWidth = signal(0);
+  const entrance = enter("fadeInUp");
   return (
-    <If when={hasTrack()}>
-      <View class="mx-2 mb-2 h-14 flex-row items-center gap-3 rounded-(--radius-card) border border-border bg-secondary px-2">
-        <Button
-          accessibilityLabel={t("player.openNowPlaying", { title: player().title })}
-          onPress={() => setNowPlayingOpen(true)}
-          class={`min-w-0 flex-1 flex-row items-center gap-3 rounded-(--radius) active:opacity-70 ${focusRing}`}
+    <View
+      class="shrink-0 rounded-(--radius-mini-player) shadow-lg"
+      style={{
+        ...entrance,
+        marginBottom: MINI_PLAYER_GAP,
+        marginLeft: "calc(env(safe-area-inset-left) + 8px)",
+        marginRight: "calc(env(safe-area-inset-right) + 8px)",
+      }}
+      onLayout={(e) => barWidth.set(e.bounds.size.width)}
+    >
+      <View class="overflow-hidden rounded-(--radius-mini-player)" style={{ height: MINI_PLAYER_HEIGHT }}>
+        <PlayerGlass
+          effect={lightEffect()}
+          colors={colors()}
+          hasTrack={hasTrack()}
+          playing={isPlaying() && !nowPlayingOpen() && !listScrolling()}
+          radius={Number(token("radius-mini-player"))}
+          testID="mini-player"
+          class="flex-1 flex-row items-center gap-1 pl-2 pr-1.5"
         >
-          <Cover src={player().artwork} size={40} />
-          <View class="min-w-0 flex-1 gap-0.5">
-            <Text class="line-clamp-1 text-sm font-semibold text-foreground">{player().title}</Text>
-            <Text class="line-clamp-1 text-xs text-muted-foreground">{player().artist}</Text>
+          <NowPlayingSummary openable mini cover={42} />
+          <PlayButton quiet playing={isPlaying()} size={44} disabled={!ready()} onPress={toggle} />
+          <IconButton
+            name="skipForward"
+            label={t("player.next")}
+            size={18}
+            touchSize={44}
+            disabled={!controlsEnabled() || !canNext()}
+            onPress={next}
+          />
+          <View class="pointer-events-none absolute inset-x-0 bottom-0 h-0.5 overflow-hidden bg-foreground/10">
+            <View
+              class="absolute inset-0"
+              style={{
+                backgroundColor: alpha(vivid(colors()[0] ?? "") ?? tint(), 0.8),
+                opacity: barWidth() > 0 ? 1 : 0,
+                translate: positionFill.mul(barWidth()).sub(barWidth()),
+              }}
+            />
           </View>
-        </Button>
-        <PlayButton playing={player().playing} size={36} disabled={!ready()} onPress={toggle} />
+        </PlayerGlass>
       </View>
-    </If>
+    </View>
   );
 }
 
@@ -147,7 +183,7 @@ export function TerminalPlayer() {
     <View class="shrink-0 border-t border-border bg-player" testID="player">
       <Toolbar class="min-w-0 items-center px-2" accessibilityLabel={t("player.toolbar")}>
         <Text class="min-w-0 flex-1 line-clamp-1 font-bold text-foreground">
-          {player().title ? [player().title, player().artist].filter(Boolean).join(" · ") : t("player.nothingPlaying")}
+          {trackTitle() ? [trackTitle(), trackArtist()].filter(Boolean).join(" · ") : t("player.nothingPlaying")}
         </Text>
         <LikeButton />
         <IconButton name="microphone" label={t("player.lyrics.label")} disabled={!hasTrack()} onPress={openLyrics} />

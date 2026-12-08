@@ -69,16 +69,19 @@ function shared(): Shared {
   return s;
 }
 
-/** Whether metering makes sense here: the desktops' native engine, not the
- * demo backend (tests and the web play no real audio). */
+/** Whether metering makes sense here: native engines (desktops and Android),
+ * not the demo backend (tests and the web play no real audio). On Android the
+ * meter only runs while a visual is visible in the foreground and stops
+ * automatically in the background or when reduced motion is enabled. */
 function wanted(): boolean {
+  if ((!platform.desktop && platform.os !== "android") || platform.os === "web") return false;
   let params: Record<string, unknown> = {};
   try {
     params = (host.params ?? {}) as Record<string, unknown>;
   } catch {
     // No host: the defaults.
   }
-  return platform.desktop && platform.os !== "web" && params.backend !== "demo" && params.audio !== false;
+  return params.backend !== "demo" && params.audio !== false;
 }
 
 /** Whether frames are wanted now. */

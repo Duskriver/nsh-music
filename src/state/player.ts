@@ -208,6 +208,49 @@ const loadedTrack = computed(() => player().trackUri);
 const loadedContext = computed(() => player().contextUri);
 const playingNow = computed(() => player().playing);
 const loaded = computed(() => player().title !== "");
+const titleNow = computed(() => player().title);
+const artistNow = computed(() => player().artist);
+const artworkNow = computed(() => player().artwork);
+const durationNow = computed(() => player().durationMs);
+const likedNow = computed(() => player().liked);
+const playModeNow = computed(() => player().playMode);
+const qualityNow = computed(() => player().quality);
+const mutedNow = computed(() => player().muted);
+const canNextNow = computed(() => player().canNext);
+const canPreviousNow = computed(() => player().canPrevious);
+
+/** The loaded track's URI, or "" (tracked; only when that changes). */
+export const currentTrackUri = () => loadedTrack();
+
+/** The loaded track's title (tracked; only when that changes). */
+export const trackTitle = () => titleNow();
+
+/** The loaded track's artist string (tracked; only when that changes). */
+export const trackArtist = () => artistNow();
+
+/** The loaded track's artwork URL (tracked; only when that changes). */
+export const trackArtwork = () => artworkNow();
+
+/** The loaded track's duration in ms (tracked; only when that changes). */
+export const trackDurationMs = () => durationNow();
+
+/** Whether the loaded track is liked (tracked; only when that changes). */
+export const trackLiked = () => likedNow();
+
+/** The active playback mode (tracked; only when that changes). */
+export const playMode = () => playModeNow();
+
+/** The active streaming audio quality (tracked; only when that changes). */
+export const audioQuality = () => qualityNow();
+
+/** Whether playback is muted (tracked; only when that changes). */
+export const isMuted = () => mutedNow();
+
+/** Whether skipping forward is enabled (tracked; only when that changes). */
+export const canNext = () => canNextNow();
+
+/** Whether skipping backward is enabled (tracked; only when that changes). */
+export const canPrevious = () => canPreviousNow();
 
 /** Whether it plays (tracked; only when that changes). */
 export const isPlaying = () => playingNow();
@@ -478,8 +521,9 @@ export function playCollection(uri: string): void {
 }
 
 /** Plays `trackUri` within the collection `contextUri`. */
-export function playFrom(contextUri: string, trackUri: string, track?: Track): void {
+export function playFrom(contextUri: string, trackUri: string, track?: Track, mode?: "shuffle"): void {
   if (!allowed()) return;
+  if (mode && playMode() !== mode) setPlayMode(mode);
   clearTrackPending();
   send(picked(trackUri, contextUri, track), () => backend.playContext(contextUri, trackUri));
 }

@@ -239,6 +239,22 @@ describe("updates", () => {
 
   const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
 
+  /** Checks the diagnostic from a simulated failure and shows any other warnings. */
+  async function expectUpdateWarning(message: string, error: string, run: () => Promise<unknown>) {
+    const warn = console.warn;
+    let seen = 0;
+    console.warn = (...args: unknown[]) => {
+      if (args[0] === message && String(args[1]) === `Error: ${error}`) seen++;
+      else warn.apply(console, args);
+    };
+    try {
+      await run();
+      expect(seen).toBe(1);
+    } finally {
+      console.warn = warn;
+    }
+  }
+
   test("an app update is downloaded before it is offered, and Restart only installs it", async () => {
     const steps: string[] = [];
     const updater = fakeUpdater({ version: "9.0.0", sha256: "a" }, steps);
@@ -320,7 +336,8 @@ describe("updates", () => {
   test("a download that fails offers the release's page instead", async () => {
     const steps: string[] = [];
     const { last, opts } = recorder(steps);
-    await checkForUpdates(opts, fakeUpdater({ version: "9.7.0", sha256: "a" }, steps, { download: true }));
+    const updater = fakeUpdater({ version: "9.7.0", sha256: "a" }, steps, { download: true });
+    await expectUpdateWarning("update: download failed:", "HTTP 503", () => checkForUpdates(opts, updater));
     expect(steps).toEqual(["check", "download", "nsh-music 9.7.0 is available. [Download]"]);
     expect(last.action?.label).toBe("Download");
   });
@@ -330,8 +347,10 @@ describe("updates", () => {
     const updater = fakeUpdater({ version: "9.8.0", sha256: "a" }, steps, { install: true });
     const { last, opts } = recorder(steps);
     await checkForUpdates(opts, updater);
-    last.action?.run();
-    await settle();
+    await expectUpdateWarning("update: install failed:", "its code signature is not valid", async () => {
+      last.action?.run();
+      await settle();
+    });
     expect(steps.slice(3)).toEqual(["Updating to nsh-music 9.8.0…", "install 9.8.0/a", "The update could not be installed."]);
     await checkForUpdates(opts, updater);
     expect(steps.slice(6)).toEqual(["check", "download", "nsh-music 9.8.0 is ready. [Restart]"]);
@@ -420,8 +439,10 @@ describe("updates", () => {
     const updater = fakeUpdater({ version: "9.14.0", sha256: "a" }, steps, { stage: true });
     const { last, opts } = recorder(steps, true);
     await checkForUpdates(opts, updater);
-    last.secondary?.run();
-    await settle();
+    await expectUpdateWarning("update: stage failed:", "its code signature is not valid", async () => {
+      last.secondary?.run();
+      await settle();
+    });
     expect(steps.slice(3)).toEqual(["stage", "The update could not be installed."]);
     await checkForUpdates(opts, fakeUpdater({ version: "9.14.0", sha256: "a" }, steps));
     expect(steps.slice(5)).toEqual(["check", "download", "nsh-music 9.14.0 is ready. [On quit] [Restart]"]);

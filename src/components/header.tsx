@@ -5,13 +5,14 @@
 import { createMotion, signal, Text, token, untracked, View } from "nsh";
 import { Input, Toolbar } from "nsh/base";
 import { t } from "../i18n";
+import { lightHaptic } from "../platform/haptics";
 import { Region } from "./ui/regions";
-import { back, canBack, canForward, currentRoute, forward, open, SEARCH } from "../nav";
+import { back, canBack, canForward, currentRoute, forward, open, SEARCH } from "../state/nav";
 import { DISTANCE, SPRING } from "./ui/tokens";
 import { query } from "../state/search";
 import { Icon } from "./ui/icons";
 import { signedIn, signIn } from "../state/session";
-import { layout, sidebarShown } from "./layout";
+import { layout, phonePageHeader, sidebarShown } from "./layout";
 import { Account } from "./library/sidebar";
 import { closeMainWindow, hasAppWindow } from "../platform/desktop";
 import { sidebarCollapsed, toggleSidebar } from "../state/sidebar";
@@ -25,6 +26,31 @@ export function AccountAction() {
       <If when={signedIn() === false}>
         <ActionButton label={t("account.logIn")} variant="primary" onPress={signIn} />
       </If>
+    </View>
+  );
+}
+
+export function PhoneHeaderAccount() {
+  return (
+    <View class="flex-row items-center gap-2">
+      <If when={signedIn() === false}><AccountAction /></If>
+      <Account compact placement="bottom" align="end" />
+    </View>
+  );
+}
+
+function PhonePageHeader(props: { title: string; root?: boolean }) {
+  return (
+    <View class="shrink-0 pt-[env(safe-area-inset-top)]">
+      <View class={props.root ? "min-h-14 flex-row items-center gap-2 px-4" : "min-h-12 flex-row items-center gap-1 pl-2 pr-4"}>
+        <If when={!props.root}>
+          <IconButton name="chevronLeft" label={t("nav.goBack")} onPress={() => { lightHaptic(); back(); }} />
+        </If>
+        <Text role="header" class={`line-clamp-1 min-w-0 flex-1 font-bold text-foreground ${props.root ? "text-3xl" : "text-lg"}`}>
+          {props.title}
+        </Text>
+        <If when={props.root}><PhoneHeaderAccount /></If>
+      </View>
     </View>
   );
 }
@@ -126,17 +152,21 @@ export function NavControls() {
 }
 
 /** The trailing controls: search and the account's action, and in the
- * title bar, with the sidebar folded away, the account itself, in the
- * corner. */
+ * title bar (or on mobile phones without a sidebar), the account itself, in
+ * the corner. */
 export function TrailingControls() {
   const desktop = () => layout() === "desktop";
+  const phone = () => layout() === "phone" && !terminal;
   return (
     <>
       <If when={desktop() && !terminal}>
         <SearchField />
       </If>
+      <If when={phone() && currentRoute().name !== "search"}>
+        <IconButton name="search" label={t("nav.search")} onPress={() => open(SEARCH)} />
+      </If>
       <AccountAction />
-      <If when={controlsInTitleBar() && !sidebarShown()}>
+      <If when={(controlsInTitleBar() && !sidebarShown()) || phone()}>
         <Account compact placement="bottom" align="end" />
       </If>
     </>
@@ -147,7 +177,15 @@ export function TrailingControls() {
  * page's title when `title` shows, and the account's action. Where the
  * title bar holds the controls (`controlsInTitleBar`), only the title, or
  * a little room above the page. */
-export function PageHeader(props: { title: string; showTitle?: boolean; shown?: () => boolean }) {
+export function PageHeader(props: { title: string; showTitle?: boolean; shown?: () => boolean; root?: boolean }) {
+  return (
+    <If when={phonePageHeader()} else={<ClassicPageHeader title={props.title} showTitle={props.showTitle} shown={props.shown} />}>
+      <PhonePageHeader title={props.title} root={props.root} />
+    </If>
+  );
+}
+
+function ClassicPageHeader(props: { title: string; showTitle?: boolean; shown?: () => boolean }) {
   const desktop = () => layout() === "desktop";
   return (
     <If
@@ -170,7 +208,9 @@ export function PageHeader(props: { title: string; showTitle?: boolean; shown?: 
         class={
           terminal
             ? "items-center gap-1"
-            : "min-h-14 items-center gap-2 px-4 pt-[env(safe-area-inset-top)]"
+            : layout() === "phone"
+              ? "min-h-12 items-center gap-2 px-3 pb-1 pt-[env(safe-area-inset-top)]"
+              : "min-h-14 items-center gap-2 px-4 pt-[env(safe-area-inset-top)]"
         }
       >
         <NavControls />

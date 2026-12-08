@@ -2,21 +2,26 @@
 // Now Playing and the terminal: the transport, the position, the volume,
 // Like and what plays. They read the player store and call its intents.
 
-import { cleanup, createMotion, effect, type Motion, type MotionSpec, reduceMotion, signal, Text, View } from "nsh";
-import { Button } from "nsh/base";
+import { cleanup, createMotion, effect, type Motion, type MotionSpec, reduceMotion, signal, Text, token, View } from "nsh";
+import { Button, Toolbar } from "nsh/base";
 import { t } from "../../i18n";
+import { selectionHaptic } from "../../platform/haptics";
 import { regionItem } from "../ui/regions";
 import { clock } from "../../backend/types";
 import type { PlayMode } from "../../backend/types";
 import { setNowPlayingOpen } from "../../state/overlays";
 import {
+  canNext,
+  canPrevious,
   controlsEnabled,
   cyclePlayMode,
   dragSeek,
   dragVolume,
   hasTrack,
+  isMuted,
+  isPlaying,
   next,
-  player,
+  playMode,
   position,
   positionFill,
   previous,
@@ -25,9 +30,15 @@ import {
   toggle,
   toggleLike,
   toggleMute,
+  trackArtist,
+  trackArtwork,
+  trackDurationMs,
+  trackLiked,
+  trackTitle,
   volumeLevel,
 } from "../../state/player";
 import { ready } from "../../state/session";
+import { phoneLayout } from "../layout";
 import { Digits } from "../ui/digits";
 import { BarSlider, Cover, focusRing, IconButton, PlayButton, terminal } from "../ui/controls";
 import type { IconName } from "../ui/icons";
@@ -46,43 +57,57 @@ function playModeMeta(mode: PlayMode): { icon: IconName; label: string; short: s
 }
 
 /** Previous, play / pause, next and playback mode (centered around play). */
-export function TransportControls(props: { large?: boolean; minimal?: boolean; quiet?: boolean }) {
+export function TransportControls(props: { large?: boolean; minimal?: boolean; quiet?: boolean; phone?: boolean }) {
   const icon = () => (props.large ? 22 : 18);
   const side = () => (props.large ? 18 : 18);
   const usable = () => controlsEnabled();
-  const mode = () => playModeMeta(player().playMode);
-  return (
-    <View class={`flex-row items-center ${terminal ? "" : props.large ? "gap-6" : "gap-4"}`} role="toolbar" accessibilityLabel={t("player.playback")}>
+  const buttons = () => (
+    <>
       <If when={!props.minimal && !terminal}>
         {/* Balances the single mode button on the right so Play stays centred. */}
         <View style={{ width: side() + 16 }} />
       </If>
-      <IconButton name="skipBack" label={t("player.previous")} short={t("player.prevShort")} size={icon()} disabled={!usable() || !player().canPrevious} onPress={previous} />
-      <PlayButton tinted quiet={props.quiet} playing={player().playing} size={props.large ? 56 : 36} disabled={!ready() || !hasTrack()} onPress={toggle} />
-      <IconButton name="skipForward" label={t("player.next")} size={icon()} disabled={!usable() || !player().canNext} onPress={next} />
+      <IconButton name="skipBack" label={t("player.previous")} short={t("player.prevShort")} size={icon()} touchSize={props.phone ? 48 : undefined} disabled={!usable() || !canPrevious()} onPress={previous} />
+      <PlayButton tinted quiet={props.quiet} playing={isPlaying()} size={props.phone ? 64 : props.large ? 56 : 36} disabled={!ready() || !hasTrack()} onPress={toggle} />
+      <IconButton name="skipForward" label={t("player.next")} size={icon()} touchSize={props.phone ? 48 : undefined} disabled={!usable() || !canNext()} onPress={next} />
       <If when={!props.minimal}>
-        <IconButton
-          name={mode().icon}
-          label={mode().label}
-          short={mode().short}
-          size={side()}
-          hint
-          disabled={!usable()}
-          onPress={cyclePlayMode}
-        />
+        <PlayModeButton size={side()} />
       </If>
+    </>
+  );
+  if (props.phone) {
+    return <Toolbar class="items-center gap-6" accessibilityLabel={t("player.playback")}>{buttons()}</Toolbar>;
+  }
+  return (
+    <View class={`flex-row items-center ${terminal ? "" : props.large ? "gap-6" : "gap-4"}`} role="toolbar" accessibilityLabel={t("player.playback")}>
+      {buttons()}
     </View>
+  );
+}
+
+export function PlayModeButton(props: { size?: number }) {
+  const mode = () => playModeMeta(playMode());
+  return (
+    <IconButton
+      name={mode().icon}
+      label={mode().label}
+      short={mode().short}
+      size={props.size}
+      hint
+      disabled={!controlsEnabled()}
+      onPress={() => { selectionHaptic(); cyclePlayMode(); }}
+    />
   );
 }
 
 /** The playback position: a slider with the elapsed and total times beside
  * it (`inline`) or under it. */
 export function SeekBar(props: { inline?: boolean; quiet?: boolean }) {
-  const duration = () => Math.max(1, player().durationMs);
+  const duration = () => Math.max(1, trackDurationMs());
   // The times in LED digits (`Digits`).
-  const times = () => `text-xs text-muted-foreground ${props.quiet ? "opacity-60" : ""}`;
+  const times = () => `text-xs text-muted-foreground ${props.quiet && !phoneLayout() ? "opacity-60" : ""}`;
   const elapsed = () => <Digits class={times()}>{clock(position())}</Digits>;
-  const total = () => <Digits class={times()}>{clock(hasTrack() ? player().durationMs : 0)}</Digits>;
+  const total = () => <Digits class={times()}>{clock(hasTrack() ? trackDurationMs() : 0)}</Digits>;
   const slider = (
     <BarSlider
       tinted
@@ -157,7 +182,7 @@ export function VolumeControl(props: { class?: string; collapsible?: boolean; qu
     >
       <IconButton
         name={icon()}
-        label={player().muted ? t("player.unmute") : t("player.mute")}
+        label={isMuted() ? t("player.unmute") : t("player.mute")}
         disabled={!ready() || !hasTrack()}
         onPress={toggleMute}
       />
@@ -207,10 +232,10 @@ export function LikeButton(props: { size?: number }) {
   const bursting = signal(false);
   let burstId = 0;
   const press = () => {
-    const liking = !player().liked;
+    const liking = !trackLiked();
     toggleLike();
     // Nothing changed (controls locked): nothing moves.
-    if (player().liked !== liking || terminal || reduceMotion()) return;
+    if (trackLiked() !== liking || terminal || reduceMotion()) return;
     const id = ++burstId;
     if (!liking) {
       // As the reference drops its burst: the dots go at once.
@@ -234,10 +259,10 @@ export function LikeButton(props: { size?: number }) {
         <IconButton
           // Always the filled heart: white while not liked, red once it is.
           name="heartFilled"
-          label={player().liked ? t("player.removeLiked") : t("player.saveLiked")}
-          short={player().liked ? t("player.likedShort") : t("player.likeShort")}
+          label={trackLiked() ? t("player.removeLiked") : t("player.saveLiked")}
+          short={trackLiked() ? t("player.likedShort") : t("player.likeShort")}
           size={props.size ?? 18}
-          pressed={player().liked}
+          pressed={trackLiked()}
           pressedColor="liked"
           disabled={!controlsEnabled()}
           onPress={press}
@@ -317,16 +342,18 @@ const NEW_WORDS: MotionSpec = {
 
 /** What plays: the cover (`cover` points; 0 for none), which opens Now
  * Playing when `openable`, the title and the artist. */
-export function NowPlayingSummary(props: { cover?: number; round?: boolean; openable?: boolean; large?: boolean; center?: boolean }) {
+export function NowPlayingSummary(props: { cover?: number; round?: boolean; openable?: boolean; large?: boolean; center?: boolean; mini?: boolean; phoneTitle?: boolean }) {
   // Each new track arrives: the cover, then the words (not the first one
   // shown, which comes in with the player).
   // Made with the first new track.
   const coverIn = lazyMotion();
   const wordsIn = lazyMotion();
-  let shown = `${player().title}|${player().artwork}`;
+  let shown = `${trackTitle()}|${trackArtwork()}`;
   effect(() => {
-    const now = `${player().title}|${player().artwork}`;
-    if (now !== shown && player().title && !terminal) {
+    const title = trackTitle();
+    const artwork = trackArtwork();
+    const now = `${title}|${artwork}`;
+    if (now !== shown && title && !terminal) {
       void coverIn.play(NEW_COVER);
       void wordsIn.play(NEW_WORDS);
     }
@@ -338,16 +365,19 @@ export function NowPlayingSummary(props: { cover?: number; round?: boolean; open
   });
   const cover = () => (
     <View style={coverIn.style}>
-      <Cover src={player().artwork} size={props.cover ?? 56} round={props.round} />
+      <Cover src={trackArtwork()} size={props.cover ?? 56} round={props.round} />
     </View>
   );
   const words = (selectable: boolean) => (
     <View class={`min-w-0 flex-1 gap-0.5 ${props.center ? "items-center" : ""}`} style={wordsIn.style} selectable={selectable}>
-      <Text class={`line-clamp-1 font-semibold text-foreground ${props.large ? "text-3xl font-extrabold" : "text-sm"} ${props.center ? "text-center" : ""}`}>
-        {player().title || t("player.nothingPlaying")}
+      <Text
+        class={`font-semibold text-foreground ${props.phoneTitle ? "line-clamp-2" : props.large ? "line-clamp-1 text-3xl font-extrabold" : "line-clamp-1 text-sm"} ${props.center ? "text-center" : ""}`}
+        style={props.phoneTitle ? { fontSize: Number(token("text-track-title")) } : undefined}
+      >
+        {trackTitle() || t("player.nothingPlaying")}
       </Text>
       <View class={`min-w-0 flex-row items-center gap-2 ${props.center ? "justify-center" : ""}`}>
-        <Text class={`line-clamp-1 min-w-0 shrink text-muted-foreground ${props.large ? "text-base" : "text-xs"} ${props.center ? "text-center" : ""}`}>{player().artist}</Text>
+        <Text class={`line-clamp-1 min-w-0 shrink text-muted-foreground ${props.large ? "text-base" : props.phoneTitle ? "text-sm" : "text-xs"} ${props.center ? "text-center" : ""}`}>{trackArtist()}</Text>
       </View>
     </View>
   );
@@ -367,9 +397,13 @@ export function NowPlayingSummary(props: { cover?: number; round?: boolean; open
       <Button
         ref={regionItem()}
         testID="open-now-playing"
-        accessibilityLabel={t("player.openNowPlayingWithArtist", { title: player().title, artist: player().artist })}
+        accessibilityLabel={props.mini
+          ? t("player.openNowPlaying", { title: trackTitle() })
+          : t("player.openNowPlayingWithArtist", { title: trackTitle(), artist: trackArtist() })}
         onPress={() => setNowPlayingOpen(true)}
-        class={`group min-w-0 flex-1 flex-row items-center gap-3 rounded-full pr-2 active:scale-[0.98] motion-reduce:active:scale-100 ${focusRing}`}
+        class={props.mini
+          ? `group min-h-11 min-w-0 flex-1 flex-row items-center gap-2 rounded-(--radius) active:bg-foreground/10 ${focusRing}`
+          : `group min-w-0 flex-1 flex-row items-center gap-3 rounded-full pr-2 active:scale-[0.98] motion-reduce:active:scale-100 ${focusRing}`}
       >
         <If when={withCover()}>
           <View class="transition duration-150 ease-out group-hover:opacity-85 motion-reduce:transition-none">{cover()}</View>

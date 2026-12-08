@@ -1,5 +1,5 @@
-// The app's one backend, chosen once: the native engine on the desktops and
-// in a terminal, the demo on the web, on phones and when the host asks for
+// The app's one backend, chosen once: the native engine on desktop, terminal
+// and Android. The demo runs on the web, on iOS and when the host asks for
 // it (`host.params.backend === "demo"`, as tests do).
 
 import { host, platform } from "nsh";
@@ -25,9 +25,7 @@ function demo(p: Record<string, unknown>): Backend {
     const options: DemoOptions = {};
     if (typeof p.signedIn === "boolean") options.signedIn = p.signedIn;
     if (typeof p.latency === "number") options.latency = p.latency;
-    // A library as large as a real one, with covers: for performance runs,
-    // and on phones, where the demo is all there is (no engine to log in
-    // with), so it looks like music rather than placeholders.
+    // Use the larger demo library for performance runs and phone previews.
     const phone = platform.os === "ios" || platform.os === "android";
     if (p.demo === "rich" || (phone && p.backend !== "demo")) enrich();
     backend = new DemoBackend(options);
@@ -38,7 +36,8 @@ function demo(p: Record<string, unknown>): Backend {
 
 function choose(): Backend {
   const p = params();
-  const engineWanted = p.backend !== "demo" && platform.desktop && platform.os !== "web";
+  const engineWanted = p.backend !== "demo"
+    && (platform.os === "android" || (platform.desktop && platform.os !== "web"));
   if (engineWanted) {
     try {
       return engineBackend();

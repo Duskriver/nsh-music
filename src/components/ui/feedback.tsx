@@ -6,6 +6,8 @@ import type { JSX } from "nsh";
 import { Button, Toast, type ToastEntry, ToastStack } from "nsh/base";
 import { t } from "../../i18n";
 import { choose, dismiss, dismissNewest, setToastsExpanded, toastContent, toasts } from "../../state/feedback";
+import { phoneLayout } from "../layout";
+import { PHONE_CARD_WIDTH, PHONE_HERO_SIZE, PHONE_LIBRARY_COVER, PHONE_TRACK_COVER, phoneTrackHeightClass } from "../library/phone-metrics";
 import { ActionButton, focusRing, terminal } from "./controls";
 import { REVEAL_IN, REVEAL_OUT, SKELETON_PULSE } from "./motion";
 import { EASE_CLASS } from "./tokens";
@@ -17,14 +19,14 @@ function ToastItem(props: { entry: ToastEntry }) {
       transitionStatus={props.entry.status}
       accessibilityLabel={content()?.text ?? ""}
       onDismissRequest={() => dismiss(props.entry.id)}
-      swipeDirection={terminal ? null : "right"}
+      swipeDirection={terminal ? null : phoneLayout() ? "down" : "right"}
       class={
         terminal
           ? "flex-1 flex-row items-center gap-2 px-1"
           : `flex-row items-center gap-2.5 rounded-(--radius-card) border border-border bg-popover px-4 py-3 shadow-xl transition-all ${EASE_CLASS.springGentle} motion-reduce:transition-none`
       }
-      startingClass="opacity-0 translate-y-8 scale-90"
-      endingClass="opacity-0 translate-x-12 scale-95"
+      startingClass={phoneLayout() ? "opacity-0 translate-y-8 scale-90 motion-reduce:translate-y-0 motion-reduce:scale-100" : "opacity-0 translate-y-8 scale-90"}
+      endingClass={phoneLayout() ? "opacity-0 translate-y-8 scale-95 motion-reduce:translate-y-0 motion-reduce:scale-100" : "opacity-0 translate-x-12 scale-95"}
       swipingClass="transition-none"
     >
       <Text class={terminal ? "flex-1 text-foreground" : "flex-1 text-sm font-medium text-popover-foreground"}>{content()?.text ?? ""}</Text>
@@ -32,7 +34,7 @@ function ToastItem(props: { entry: ToastEntry }) {
         {(action) => (
           <Button
             onPress={() => choose(props.entry.id, "secondary")}
-            class={`rounded-full px-2.5 py-1 active:opacity-60 ${terminal ? "" : "border border-border bg-secondary"} ${focusRing}`}
+            class={`rounded-full px-2.5 py-1 active:opacity-60 ${terminal ? "" : "border border-border bg-secondary"} ${phoneLayout() ? "min-h-11 min-w-11 items-center justify-center" : ""} ${focusRing}`}
           >
             <Text class={terminal ? "text-muted-foreground" : "text-xs font-semibold text-foreground"}>
               {terminal ? `[${action().label}]` : action().label}
@@ -44,7 +46,7 @@ function ToastItem(props: { entry: ToastEntry }) {
         {(action) => (
           <Button
             onPress={() => choose(props.entry.id)}
-            class={`rounded-full px-3 py-1 active:opacity-60 ${terminal ? "" : "bg-primary"} ${focusRing}`}
+            class={`rounded-full px-3 py-1 active:opacity-60 ${terminal ? "" : "bg-primary"} ${phoneLayout() ? "min-h-11 min-w-11 items-center justify-center" : ""} ${focusRing}`}
           >
             <Text class={terminal ? "font-bold text-primary" : "text-sm font-bold text-primary-foreground"}>
               {terminal ? `[${action().label}]` : action().label}
@@ -59,9 +61,10 @@ function ToastItem(props: { entry: ToastEntry }) {
 /** The toasts: at the bottom, inside the safe area, above the player (a
  * terminal's on its bottom row). */
 export function Toaster(props: { bottomOffset?: number }) {
+  const centered = () => phoneLayout() || windowSize().width < 640;
   const stack = (
     <ToastStack
-      placement={windowSize().width < 640 ? "bottomCenter" : "bottomRight"}
+      placement={centered() ? "bottomCenter" : "bottomRight"}
       class={terminal ? undefined : "w-90 max-w-full"}
       onExpandedChange={({ expanded }) => setToastsExpanded(expanded)}
       onCancel={dismissNewest}
@@ -81,7 +84,7 @@ export function Toaster(props: { bottomOffset?: number }) {
         bottom: 0,
         paddingHorizontal: 16,
         paddingBottom: safeArea().bottom + (props.bottomOffset ?? 16),
-        alignItems: windowSize().width < 640 ? "center" : "flex-end",
+        alignItems: centered() ? "center" : "flex-end",
       }}
     >
       {stack}
@@ -245,16 +248,26 @@ function Leaving(props: { leaving: boolean; onGone: () => void; children: JSX.El
 
 /** One track row loading, shaped like `TrackRow`: number, cover, title and
  * second line, length. */
-function TrackRowBones(props: { index: number }) {
+function TrackRowBones(props: { index: number; albumOrder?: boolean; compact?: boolean }) {
   // Lines of a few lengths, so the column does not read as a grid.
   const title = ["w-2/5", "w-1/2", "w-1/3", "w-3/5"][props.index % 4];
   const second = ["w-1/4", "w-1/5", "w-1/3", "w-1/4"][props.index % 4];
   return (
-    <View class={terminal ? "h-1" : "mx-3 h-12 flex-row items-center gap-3 px-3"}>
-      <View class="w-6 items-end">
-        <Block class="h-3 w-3" />
-      </View>
-      <Block class="size-9" />
+    <View class={terminal ? "h-1" : phoneLayout() ? `${phoneTrackHeightClass(!!props.compact)} flex-row items-center gap-3 px-4` : "mx-3 h-12 flex-row items-center gap-3 px-3"}>
+      <If when={!phoneLayout() || props.albumOrder}>
+        <View class={phoneLayout() ? "w-6 items-center" : "w-6 items-end"}>
+          <Block class="h-3 w-3" />
+        </View>
+      </If>
+      <If when={!phoneLayout()} else={
+        <If when={!props.albumOrder}>
+          <View class="shrink-0" style={{ width: PHONE_TRACK_COVER, height: PHONE_TRACK_COVER }}>
+            <Block class="size-full rounded-md" />
+          </View>
+        </If>
+      }>
+        <Block class="size-9" />
+      </If>
       <View class="min-w-0 flex-1 gap-1.5">
         <Block class={`h-3 ${title}`} />
         <Block class={`h-2.5 ${second}`} />
@@ -268,22 +281,48 @@ function TrackRowBones(props: { index: number }) {
 
 /** Track rows loading, as a track list lays them out (a page's list, or the
  * songs of a search). */
-export function RowsSkeleton(props: { rows?: number; header?: boolean }) {
+export function RowsSkeleton(props: { rows?: number; header?: boolean; albumOrder?: boolean; compact?: boolean }) {
   const rows = Array.from({ length: props.rows ?? 8 }, (_, i) => i);
   return (
     <View accessibilityLabel="Loading" testID="skeleton">
-      <If when={props.header && !terminal}>
+      <If when={props.header && !terminal && !phoneLayout()}>
         {/* Where the list's header row goes. */}
         <View class="mx-3 mb-1 h-8 border-b border-border/60" />
       </If>
-      <Each of={rows}>{(i) => <TrackRowBones index={i()} />}</Each>
+      <Each of={rows}>{(i) => <TrackRowBones index={i()} albumOrder={props.albumOrder} compact={props.compact} />}</Each>
     </View>
   );
 }
 
 /** A collection's page loading: its header (cover, kind, name, details,
  * play button) over track rows. */
-export function CollectionSkeleton(props: { phone: boolean }) {
+export function CollectionSkeleton(props: { phone: boolean; kind?: string; compact?: boolean }) {
+  if (phoneLayout()) {
+    return (
+      <View accessibilityLabel="Loading" testID="skeleton">
+        <View class="gap-4 pb-3 pt-1">
+          <View class="items-center gap-3 px-4">
+            <View style={{ width: PHONE_HERO_SIZE, height: PHONE_HERO_SIZE }}>
+              <Block class={props.kind === "artist" ? "size-full rounded-full" : "size-full rounded-(--radius-card)"} />
+            </View>
+            <View class="items-center gap-1">
+              <Block class="h-3 w-14" />
+              <Block class="h-6 w-48" />
+              <Block class="h-3 w-40" />
+            </View>
+          </View>
+          <View class="h-12 flex-row items-center gap-2 px-4">
+            <Block class="h-12 flex-1 rounded-full" />
+            <Block class="size-12 rounded-full" />
+            <If when={props.kind === "playlist" || props.kind === "collection"}>
+              <Block class="h-11 w-24 rounded-full" />
+            </If>
+          </View>
+        </View>
+        <RowsSkeleton albumOrder={props.kind === "album"} compact={props.compact} />
+      </View>
+    );
+  }
   return (
     <View accessibilityLabel="Loading" testID="skeleton">
       <View
@@ -317,12 +356,12 @@ export function CardsSkeleton(props: { rows?: number }) {
       <Each of={rows}>
         {() => (
           <View class="gap-2">
-            <Block class="mx-3 h-6 w-48" />
-            <View class="h-[216px] flex-row overflow-hidden pt-1">
+            <Block class={phoneLayout() ? "mx-4 h-6 w-48" : "mx-3 h-6 w-48"} />
+            <View class={phoneLayout() ? "h-[216px] flex-row gap-3 overflow-hidden px-4 pt-1" : "h-[216px] flex-row overflow-hidden pt-1"}>
               <Each of={[0, 1, 2, 3, 4, 5, 6, 7]}>
                 {() => (
-                  <View class="w-36 shrink-0 gap-2 p-2.5">
-                    <Block class="aspect-square w-full rounded-(--radius)" />
+                  <View class={phoneLayout() ? "shrink-0 gap-2" : "w-36 shrink-0 gap-2 p-2.5"} style={phoneLayout() ? { width: PHONE_CARD_WIDTH } : undefined}>
+                    <Block class={phoneLayout() ? "aspect-square w-full rounded-(--radius-card)" : "aspect-square w-full rounded-(--radius)"} />
                     <View class="gap-1.5">
                       <Block class="h-3 w-4/5" />
                       <Block class="h-2.5 w-1/2" />
@@ -340,20 +379,32 @@ export function CardsSkeleton(props: { rows?: number }) {
 
 /** The library loading, shaped like its rows: a round cover and a name (the
  * rail: covers alone). */
-export function LibrarySkeleton(props: { compact: boolean; rows?: number }) {
+export function LibrarySkeleton(props: { compact: boolean; rows?: number; phone?: boolean }) {
   const rows = Array.from({ length: props.rows ?? 6 }, (_, i) => i);
   return (
-    <View accessibilityLabel="Loading" class={terminal ? "" : "px-2 pt-2"} testID="skeleton">
+    <View accessibilityLabel="Loading" class={terminal || props.phone ? "" : "px-2 pt-2"} testID="skeleton">
       <Each of={rows}>
         {(i) => (
-          <View class="pb-1">
-            <View class={`h-11 flex-row items-center gap-3 px-2 ${props.compact ? "justify-center" : ""}`}>
-              <Block class={`${props.compact ? "size-9" : "size-[30px]"} rounded-full`} />
-              <If when={!props.compact}>
-                <Block class={`h-3 ${["w-3/5", "w-2/5", "w-1/2"][i() % 3]}`} />
-              </If>
+          <If when={props.phone} else={
+            <View class="pb-1">
+              <View class={`h-11 flex-row items-center gap-3 px-2 ${props.compact ? "justify-center" : ""}`}>
+                <Block class={`${props.compact ? "size-9" : "size-[30px]"} rounded-full`} />
+                <If when={!props.compact}>
+                  <Block class={`h-3 ${["w-3/5", "w-2/5", "w-1/2"][i() % 3]}`} />
+                </If>
+              </View>
             </View>
-          </View>
+          }>
+            <View class="h-[68px] flex-row items-center gap-3.5 px-4">
+              <View class="shrink-0" style={{ width: PHONE_LIBRARY_COVER, height: PHONE_LIBRARY_COVER }}>
+                <Block class="size-full rounded-md" />
+              </View>
+              <View class="flex-1 gap-1.5">
+                <Block class={`h-3 ${["w-3/5", "w-2/5", "w-1/2"][i() % 3]}`} />
+                <Block class="h-2.5 w-1/3" />
+              </View>
+            </View>
+          </If>
         )}
       </Each>
     </View>
@@ -365,10 +416,10 @@ export function SearchSkeleton() {
   return (
     <View accessibilityLabel="Loading" class={terminal ? "gap-1" : "gap-8"} testID="skeleton">
       <View class="gap-2">
-        <Block class="mx-6 h-6 w-24" />
+        <Block class={phoneLayout() ? "mx-4 h-6 w-24" : "mx-6 h-6 w-24"} />
         <RowsSkeleton rows={4} header />
       </View>
-      <View class="px-3">
+      <View class={phoneLayout() ? "" : "px-3"}>
         <CardsSkeleton rows={1} />
       </View>
     </View>

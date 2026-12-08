@@ -2,7 +2,7 @@
 // app's look. They bring focus, Escape, Android's back and dismissal; the
 // caller owns `open` and follows `onOpenChange`.
 
-import { createMotion, type JSX, type MotionSpec, View } from "nsh";
+import { createMotion, type JSX, type MotionSpec, platform, safeArea, View, windowSize } from "nsh";
 import { AlertDialog, Dialog, Sheet } from "nsh/base";
 import { t } from "../../i18n";
 import { signOut } from "../../state/session";
@@ -36,11 +36,31 @@ const RISE: MotionSpec = {
 /** The scrim behind a modal surface. */
 const BACKDROP = "bg-shell/80";
 
+export function SheetHandle() {
+  return (
+    <View accessibilityElementsHidden class="pointer-events-none h-5 shrink-0 items-center justify-center">
+      <View class="h-1 w-9 rounded-full bg-muted-foreground/50" />
+    </View>
+  );
+}
+
+/** Reserve space on both sides of a centered panel on Android. */
+function androidDialogSize() {
+  const { width, height } = windowSize();
+  const { top, right, bottom, left } = safeArea();
+  return {
+    width: Math.max(0, width - 2 * (Math.max(left, right) + 12)),
+    maxHeight: Math.max(0, height - 2 * (Math.max(top, bottom) + 8)),
+  };
+}
+
 /** A centered dialog. `closeOnEscape` (default true) lets Escape and back
  * close it; `onOpenChange` hears it close. */
 export function AppDialog(props: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
+  /** Whether the first control takes keyboard focus when the dialog opens. */
+  autoFocus?: boolean;
   closeOnEscape?: boolean;
   closeOnBackdropPress?: boolean;
   testID?: string;
@@ -51,9 +71,11 @@ export function AppDialog(props: {
       open={props.open}
       testID={props.testID}
       animation={terminal ? "none" : "fade"}
+      autoFocus={props.autoFocus}
       closeOnEscape={props.closeOnEscape ?? true}
       closeOnBackdropPress={props.closeOnBackdropPress ?? true}
       onOpenChange={(e) => props.onOpenChange(e.open)}
+      style={platform.os === "android" ? androidDialogSize() : undefined}
       class={
         terminal
           ? "m-auto max-h-full w-full max-w-2xl border border-border bg-popover"
@@ -63,7 +85,9 @@ export function AppDialog(props: {
     >
       {/* The panel pops in as the scrim fades. */}
       <If when={!terminal} else={props.children}>
-        <View style={createMotion({ enter: RISE }).style}>{props.children}</View>
+        <View class={platform.os === "android" ? "min-h-0 shrink" : undefined} style={createMotion({ enter: RISE }).style}>
+          {props.children}
+        </View>
       </If>
     </Dialog>
   );
@@ -79,21 +103,26 @@ export function AppSheet(props: {
   full?: boolean;
   closeOnSwipe?: boolean;
   testID?: string;
+  accessibilityLabel?: string;
   children?: JSX.Element;
 }) {
   const panel = () => {
     if (props.full) return "h-full w-full bg-background";
     if (props.side === "left") return "h-full w-80 max-w-full bg-background";
-    return "max-h-full w-full rounded-t-(--radius-panel) bg-popover pb-[env(safe-area-inset-bottom)]";
+    return "max-h-full w-full rounded-t-(--radius-panel) bg-popover pb-[env(safe-area-inset-bottom)] pl-[env(safe-area-inset-left)] pr-[env(safe-area-inset-right)]";
   };
   return (
     <Sheet
       open={props.open}
       side={props.side}
       testID={props.testID}
+      accessibilityLabel={props.accessibilityLabel}
       closeOnSwipe={props.closeOnSwipe ?? false}
       onOpenChange={(e) => props.onOpenChange(e.open)}
       popupClass={panel()}
+      popupStyle={props.side === "left" && platform.os === "android"
+        ? { maxWidth: windowSize().width - safeArea().right }
+        : undefined}
       backdropClass={props.full ? "bg-background" : BACKDROP}
     >
       {/* A side panel reaches the window's top edge: the title bar's band

@@ -4,9 +4,10 @@
 // shortcuts, and installs the desktop integration (`src/platform`). Pages
 // and state live under `src/`.
 
-import { cleanup, keymap, mount, View } from "nsh";
+import { cleanup, keymap, mount, safeArea, signal, View } from "nsh";
 import { layout } from "./src/components/layout";
 import { NowPlayingSheet } from "./src/components/player/now-playing";
+import { MINI_PLAYER_GAP, MINI_PLAYER_HEIGHT } from "./src/components/player/player-bar";
 import { Toaster } from "./src/components/ui/feedback";
 import { TitleBar } from "./src/components/ui/title-bar";
 import { AboutDialog, FirstRunSheet, ShortcutsDialog, SigningInDialog } from "./src/pages/dialogs";
@@ -18,12 +19,12 @@ import { installDesktopShell } from "./src/platform/desktop";
 import { installMediaControls } from "./src/platform/media";
 import { followSystemTheme } from "./src/platform/theme";
 import { checkForUpdates } from "./src/platform/updater";
-import { open, SETTINGS } from "./src/nav";
+import { open, SETTINGS } from "./src/state/nav";
 import { positionAt } from "./src/backend/types";
 import { isDemo } from "./src/state/engine";
 import { announce } from "./src/state/feedback";
 import { setNowPlayingOpen, setShortcutsOpen } from "./src/state/overlays";
-import { next, pause, play, player, previous, seek, toggle } from "./src/state/player";
+import { hasTrack, next, pause, play, player, previous, seek, toggle } from "./src/state/player";
 import { hideOnClose } from "./src/state/settings";
 
 /** How often a long-running app looks for updates again. */
@@ -84,6 +85,13 @@ function Shortcuts() {
 
 function App() {
   if (layout() !== "terminal") installPlatform();
+  const tabsHeight = signal<number | null>(null);
+  const toastOffset = () => {
+    if (layout() !== "phone") return layout() === "desktop" ? 96 : 140;
+    // The toaster already adds the system inset; the measured tab bar includes it.
+    const tabs = Math.max(0, (tabsHeight() ?? 56 + safeArea().bottom) - safeArea().bottom);
+    return tabs + 8 + (hasTrack() ? MINI_PLAYER_HEIGHT + MINI_PLAYER_GAP : 0);
+  };
   return (
     <View class="flex-1 bg-sidebar">
       <Shortcuts />
@@ -96,7 +104,7 @@ function App() {
         <DesktopShell />
       </If>
       <If when={layout() === "phone"}>
-        <PhoneShell />
+        <PhoneShell onTabHeight={tabsHeight.set} />
       </If>
       <If when={layout() === "terminal"}>
         <TerminalShell />
@@ -108,7 +116,7 @@ function App() {
       <ShortcutsDialog />
       <SigningInDialog />
       <FirstRunSheet />
-      <Toaster bottomOffset={layout() === "desktop" ? 96 : 140} />
+      <Toaster bottomOffset={toastOffset()} />
     </View>
   );
 }

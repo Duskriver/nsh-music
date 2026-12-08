@@ -3,7 +3,7 @@
 // window keeps the desktop's at any size: narrow, its sidebar is a rail and
 // its player bar keeps only what fits.
 
-import { platform, windowSize } from "nsh";
+import { computed, platform, windowSize } from "nsh";
 import { sidebarCollapsed } from "../state/sidebar";
 
 export type Layout = "desktop" | "phone" | "terminal";
@@ -34,48 +34,71 @@ const RAIL = 860;
 /** Wider than this, track lists have room for an album column. */
 const ALBUM_COLUMN = 1100;
 
-/** The layout for the window now (tracked). */
-export function layout(): Layout {
+const layoutMemo = computed<Layout>(() => {
   if (platform.idiom === "terminal") return "terminal";
   // A browser's page is as wide as its window: narrow, it is laid out as
   // a phone's (a phone's browser, or a sliver of a desktop's).
   if (!platform.desktop || (platform.os === "web" && windowSize().width < WEB_NARROW)) return "phone";
   return "desktop";
+});
+
+/** The layout for the window now (tracked, memoized across pixel resizes). */
+export function layout(): Layout {
+  return layoutMemo();
 }
 
-/** How the desktop's player bar is laid out (tracked). */
-export const barSize = (): "full" | "compact" | "stacked" => {
-  // The pages' width, which the bar floats over.
-  const w = windowSize().width - sidebarWidth() - (sidebarShown() ? SHELL_GAPS : 2 * 8);
-  return w < STACKED_BAR ? "stacked" : w < COMPACT_BAR ? "compact" : "full";
-};
+/** Compact touch layout, including narrow browser windows. */
+export const phoneLayout = () => layout() === "phone";
+export const phonePageHeader = () => phoneLayout() && platform.os !== "ios";
+export const touchTarget = platform.os === "android" ? 48 : 44;
 
+const railSidebarMemo = computed(() => windowSize().width < RAIL);
 /** Whether the desktop's sidebar is a rail of icons (tracked): the window
  * is too narrow for it open. */
-export const railSidebar = () => windowSize().width < RAIL;
+export const railSidebar = () => railSidebarMemo();
 
+const sidebarShownMemo = computed(() => !sidebarCollapsed());
 /** Whether the desktop's sidebar shows at all (tracked): the user can fold
  * it away entirely. */
-export const sidebarShown = () => !sidebarCollapsed();
+export const sidebarShown = () => sidebarShownMemo();
 
+const openSidebarWidthMemo = computed(() =>
+  railSidebarMemo() ? RAIL_WIDTH : windowSize().width < ALBUM_COLUMN ? SIDEBAR_MIDDLE : SIDEBAR_WIDE,
+);
 /** The desktop sidebar's width when shown, pt (tracked). */
-export const openSidebarWidth = () =>
-  railSidebar() ? RAIL_WIDTH : windowSize().width < ALBUM_COLUMN ? SIDEBAR_MIDDLE : SIDEBAR_WIDE;
+export const openSidebarWidth = () => openSidebarWidthMemo();
 
+const sidebarWidthMemo = computed(() => (sidebarShownMemo() ? openSidebarWidthMemo() : 0));
 /** The desktop sidebar's width now, pt (tracked). */
-export const sidebarWidth = () => (sidebarShown() ? openSidebarWidth() : 0);
+export const sidebarWidth = () => sidebarWidthMemo();
 
+const barSizeMemo = computed<"full" | "compact" | "stacked">(() => {
+  // The pages' width, which the bar floats over.
+  const w = windowSize().width - sidebarWidthMemo() - (sidebarShownMemo() ? SHELL_GAPS : 2 * 8);
+  return w < STACKED_BAR ? "stacked" : w < COMPACT_BAR ? "compact" : "full";
+});
+/** How the desktop's player bar is laid out (tracked). */
+export const barSize = () => barSizeMemo();
+
+const accountMenuWidthMemo = computed(
+  () => (railSidebarMemo() || !sidebarShownMemo() ? SIDEBAR_WIDE : sidebarWidthMemo()) - ACCOUNT_INSET,
+);
 /** The user menu's width, pt (tracked): the account row's, so it opens flush
  * with it; from the rail or the header, the wide sidebar's row. */
-export const accountMenuWidth = () => (railSidebar() || !sidebarShown() ? SIDEBAR_WIDE : sidebarWidth()) - ACCOUNT_INSET;
+export const accountMenuWidth = () => accountMenuWidthMemo();
 
+const wideTracksMemo = computed(() => layoutMemo() === "desktop" && windowSize().width > ALBUM_COLUMN);
 /** Whether there is room for the album column of track lists (tracked). */
-export const wideTracks = () => layout() === "desktop" && windowSize().width > ALBUM_COLUMN;
+export const wideTracks = () => wideTracksMemo();
 
+const pageEndMemo = computed(() =>
+  layoutMemo() === "terminal" ? "" : layoutMemo() === "phone" ? "pb-8" : barSizeMemo() === "stacked" ? "pb-36" : "pb-28",
+);
 /** The room a page leaves at its end: on the desktops the player floats
  * over the bottom of the pages, so their last rows scroll clear of it. */
-export const pageEnd = () => (layout() === "terminal" ? "" : layout() === "phone" ? "pb-8" : barSize() === "stacked" ? "pb-36" : "pb-28");
+export const pageEnd = () => pageEndMemo();
 
+const playerOverlapMemo = computed(() => (layoutMemo() !== "desktop" ? 0 : barSizeMemo() === "stacked" ? 144 : 112));
 /** How much of a page's bottom the floating player covers, points (as
  * `pageEnd`'s room): what the keyboard scrolls a row clear of. */
-export const playerOverlap = () => (layout() !== "desktop" ? 0 : barSize() === "stacked" ? 144 : 112);
+export const playerOverlap = () => playerOverlapMemo();

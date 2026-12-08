@@ -4,16 +4,16 @@
 
 import { hasAppWindow, quitApp } from "../../platform/desktop";
 import { type AnimatedValue, computed, createAnimatedValue, createMotion, effect, fpsEnabled, List, reduceMotion, setFpsEnabled, signal, Text, untracked, View } from "nsh";
-import { Button, Menu, MenuItem, MenuSeparator } from "nsh/base";
+import { Button, MenuSeparator } from "nsh/base";
 import { t } from "../../i18n";
 import type { Item } from "../../backend/types";
 import { libraryQuery, meQuery } from "../../data/queries";
-import { currentRoute, type Route, SETTINGS, switchTo } from "../../nav";
+import { currentRoute, type Route, SETTINGS, switchTo } from "../../state/nav";
 import { NSH_URL, openExternal, REPO_URL } from "../../state/links";
 import { setAboutOpen, setDrawerOpen } from "../../state/overlays";
 import { isCurrentContext, isPlayingContext, player } from "../../state/player";
 import { signedIn, signIn } from "../../state/session";
-import { ActionButton, Cover, focusRing, Hint, IconButton, keyRing, LAYER, menuItem, popupSurface, Pressable, terminal } from "../ui/controls";
+import { ActionButton, Cover, focusRing, Hint, IconButton, keyRing, LAYER, popupSurface, Pressable, terminal } from "../ui/controls";
 import { confirmSignOut } from "../ui/overlays";
 import { createListGroup, createListKeys, KEYS_VIEWABILITY, type ListGroup, type ListKeys } from "../ui/list-keys";
 import { ErrorState, LibrarySkeleton, Reveal } from "../ui/feedback";
@@ -21,9 +21,9 @@ import { Icon, iconMotion, type IconName } from "../ui/icons";
 import { PlayingBars } from "../ui/playing";
 import { createListWave, listItemEntrance, type ListWave, WAVE } from "../ui/motion";
 import { DURATION, EASING, SPRING } from "../ui/tokens";
-import { menuPopupHidden, menuPopupLeaving, menuPopupStyle } from "../ui/menu";
+import { AppMenu, AppMenuItem, menuRow } from "../ui/app-menu";
 import { fallbackIcon } from "./cards";
-import { accountMenuWidth, layout, sidebarShown } from "../layout";
+import { accountMenuWidth, layout, phoneLayout, sidebarShown } from "../layout";
 
 /** Switches to a page from the sidebar, cross-fading rather than
  * sliding (and closes the phone's drawer). */
@@ -97,7 +97,6 @@ function NavItem(props: { icon: IconName; label: string; route: Route; compact: 
   const selected = () => currentRoute().name === props.route.name;
   const hover = iconMotion();
   return (
-    <View onMouseEnter={() => hover.play(props.icon)}>
     <Pressable
       focusable={false}
       accessibilityLabel={props.label}
@@ -106,6 +105,7 @@ function NavItem(props: { icon: IconName; label: string; route: Route; compact: 
         props.keys.pressed(props.index);
         go(props.route);
       }}
+      onMouseEnter={() => hover.play(props.icon)}
       tooltip={props.compact ? <Hint label={props.label} /> : undefined}
       class={
         terminal
@@ -128,7 +128,6 @@ function NavItem(props: { icon: IconName; label: string; route: Route; compact: 
         <Text class={`text-base font-bold ${LAYER} group-hover:translate-x-0.5 ${selected() ? "text-foreground" : "text-muted-foreground group-hover:text-foreground"}`}>{props.label}</Text>
       </If>
     </Pressable>
-    </View>
   );
 }
 
@@ -314,17 +313,17 @@ function SignedOutPrompt(props: { compact: boolean }) {
  * avatar above (so the icons line up under its centre and the labels under
  * the name), the label, and a mark for a page that opens in the browser,
  * or, for a setting (`checked` given), a check while it is on. */
-function Entry(props: { icon: IconName; label: string; external?: boolean; checked?: boolean; onSelect: () => void }) {
+function Entry(props: { icon: IconName; label: string; external?: boolean; checked?: boolean; destructive?: boolean; onSelect: () => void }) {
   const hover = iconMotion();
   return (
-    <MenuItem onSelect={props.onSelect} checked={props.checked} class={terminal ? "px-1 focus:bg-muted" : menuItem}>
+    <AppMenuItem onSelect={props.onSelect} checked={props.checked} destructive={props.destructive} class={terminal ? "px-1 focus:bg-muted" : menuRow()}>
       <View onMouseEnter={() => hover.play(props.icon)} class="flex-1 flex-row items-center gap-2.5">
         <If when={!terminal}>
           <View class="w-8 items-center" style={hover.style}>
-            <Icon name={props.icon} size={16} color="muted-foreground" />
+            <Icon name={props.icon} size={16} color={props.destructive ? "destructive" : "muted-foreground"} />
           </View>
         </If>
-        <Text class="flex-1 text-sm text-popover-foreground">{props.label}</Text>
+        <Text class={`flex-1 text-sm ${props.destructive ? "text-destructive" : "text-popover-foreground"}`}>{props.label}</Text>
         <If when={props.external && !terminal}>
           <Icon name="externalLink" size={14} color="muted-foreground" />
         </If>
@@ -332,7 +331,7 @@ function Entry(props: { icon: IconName; label: string; external?: boolean; check
           <Icon name="check" size={14} color="popover-foreground" />
         </If>
       </View>
-    </MenuItem>
+    </AppMenuItem>
   );
 }
 
@@ -350,14 +349,16 @@ function MenuEntries(props: { name: string; image: string }) {
           </View>
           {/* Log out belongs to the account, so it sits on the account's
               row; an item still, for the menu's keys. It asks first. */}
-          <MenuItem
-            onSelect={() => void confirmSignOut()}
-            accessibilityLabel={t("account.logOut")}
-            tooltip={<Hint label={t("account.logOut")} />}
-            class="size-8 items-center justify-center rounded-(--radius) hover:bg-muted focus:bg-muted active:bg-muted"
-          >
-            <Icon name="logOut" size={16} color="muted-foreground" />
-          </MenuItem>
+          <If when={!phoneLayout()}>
+            <AppMenuItem
+              onSelect={() => void confirmSignOut()}
+              accessibilityLabel={t("account.logOut")}
+              tooltip={<Hint label={t("account.logOut")} />}
+              class="size-8 items-center justify-center rounded-(--radius) hover:bg-muted focus:bg-muted active:bg-muted"
+            >
+              <Icon name="logOut" size={16} color="muted-foreground" />
+            </AppMenuItem>
+          </If>
         </View>
         <Separator />
       </If>
@@ -367,6 +368,10 @@ function MenuEntries(props: { name: string; image: string }) {
       <Entry icon="code" label="NSH" external onSelect={() => openExternal(NSH_URL)} />
       {/* NSH's performance monitor: frame rate, frame and commit costs. */}
       <Entry icon="activity" label={t("account.fps")} checked={fpsEnabled()} onSelect={() => setFpsEnabled(!fpsEnabled())} />
+      <If when={phoneLayout() && signedIn() === true}>
+        <Separator />
+        <Entry icon="logOut" label={t("account.logOutEllipsis")} destructive onSelect={() => void confirmSignOut()} />
+      </If>
       <If when={(signedIn() === true && terminal) || hasAppWindow}>
         <Separator />
       </If>
@@ -394,22 +399,23 @@ export function Account(props: { compact: boolean; placement?: "top" | "bottom";
   const name = () => (signedIn() === true ? me.data()?.name || t("account.account") : "nsh-music");
   const open = signal(false);
   return (
-    <Menu
+    <AppMenu
+      label={t("account.userMenu", { name: name() })}
       open={open()}
-      onOpenChange={(e) => open.set(e.open)}
+      onOpenChange={open.set}
       placement={side()}
       align={align()}
       offset={4}
       popupClass={popupSurface}
       // As wide as the account row, so it opens flush with it.
-      popupStyle={{ ...menuPopupStyle(side(), align()), width: accountMenuWidth() }}
-      popupStartingStyle={menuPopupHidden(side(), align())}
-      popupEndingStyle={menuPopupLeaving(side(), align())}
-      trigger={
+      popupStyle={phoneLayout() ? undefined : { width: accountMenuWidth() }}
+      trigger={(drawer) => (
         <Button
+          onPress={drawer?.onPress}
+          accessibilityState={drawer?.accessibilityState}
           accessibilityLabel={t("account.userMenu", { name: name() })}
           selected={open()}
-          tooltip={props.compact ? <Hint label={name()} /> : undefined}
+          tooltip={props.compact && !phoneLayout() ? <Hint label={name()} /> : undefined}
           class={
             terminal
               ? "px-1 focus:bg-muted"
@@ -435,10 +441,10 @@ export function Account(props: { compact: boolean; placement?: "top" | "bottom";
             </If>
           </If>
         </Button>
-      }
+      )}
     >
       <MenuEntries name={name()} image={me.data()?.image ?? ""} />
-    </Menu>
+    </AppMenu>
   );
 }
 

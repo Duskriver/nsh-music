@@ -4,11 +4,13 @@
 // In a terminal (`terminal`), images do not draw: icon-only controls show a
 // short text label, and covers take no Cells.
 
-import { type Accessor, type AnimatedValue, context, effect, Image, lifecycle, platform, type MotionSpec, reduceMotion, signal, Text, token, untracked, View } from "nsh";
+import { type Accessor, type AnimatedValue, computed, context, effect, Image, lifecycle, platform, type MotionSpec, reduceMotion, signal, Text, token, untracked, View } from "nsh";
 import type { JSX, ViewProps } from "nsh";
 import { Button, Radio, RadioGroup, Slider, Switch, Tooltip } from "nsh/base";
 import { t } from "../../i18n";
+import { selectionHaptic } from "../../platform/haptics";
 import { alpha, tint } from "../../state/tint";
+import { phoneLayout, touchTarget } from "../layout";
 import { Icon, type IconColor, iconMotion, type IconName, SwapIcon } from "./icons";
 import { lazyMotion } from "./motion";
 import { regionItem } from "./regions";
@@ -16,9 +18,10 @@ import { DISTANCE, DURATION, DURATION_CLASS, EASE_CLASS, SCALE, SMOOTH_OUT } fro
 
 /** The app runs in a terminal: Cells and text, no images. */
 export const terminal = platform.idiom === "terminal";
+const touchMin = touchTarget === 48 ? "min-h-12 min-w-12" : "min-h-11 min-w-11";
 
-/** The focus ring every control shares. */
-export const focusRing = "focus:outline focus:outline-2 focus:outline-ring";
+/** The focus ring every control shares (keyboard focus only, never touch taps). */
+export const focusRing = "focus-visible:outline focus-visible:outline-2 focus-visible:outline-ring";
 
 /** The keyboard's highlight on an item of a list that has the focus
  * (`createListKeys`): the focus ring, drawn by the list's choice since its
@@ -37,6 +40,7 @@ export function Pressable(props: {
   disabled?: boolean;
   tooltip?: JSX.Element;
   onPress: () => void;
+  onMouseEnter?: () => void;
   class?: string;
   classList?: Record<string, boolean>;
   style?: ViewProps["style"];
@@ -53,6 +57,7 @@ export function Pressable(props: {
         disabled={props.disabled ?? false}
         tooltip={props.tooltip}
         onPress={props.onPress}
+        onMouseEnter={props.onMouseEnter}
         class={props.class}
         classList={props.classList}
         style={props.style}
@@ -70,6 +75,7 @@ export function Pressable(props: {
       disabled={props.disabled ?? false}
       tooltip={props.tooltip}
       onPress={props.onPress}
+      onMouseEnter={props.onMouseEnter}
       class={props.class}
       classList={props.classList}
       style={props.style}
@@ -126,6 +132,8 @@ export interface IconButtonProps {
   short?: string;
   /** Points (default 18). */
   size?: number;
+  /** The button's square hit area in the phone layout. */
+  touchSize?: number;
   /** A toggle that is on: drawn in the primary color, on a soft disc of it. */
   pressed?: boolean;
   /** The color while `pressed`, instead of the primary color and the dot
@@ -145,6 +153,7 @@ export interface IconButtonProps {
 /** A borderless icon button: brighter on hover, primary while `pressed`. */
 export function IconButton(props: IconButtonProps) {
   const size = () => props.size ?? 18;
+  const extent = () => phoneLayout() ? Math.max(props.touchSize ?? touchTarget, size() + 16) : size() + 16;
   const item = regionItem();
   if (terminal) {
     return (
@@ -165,16 +174,16 @@ export function IconButton(props: IconButtonProps) {
   const on = () => (props.pressed ?? false) && !props.pressedColor;
   const hover = iconMotion();
   return (
-    <View onMouseEnter={() => !props.disabled && hover.play(props.name)}>
     <Button
       ref={item}
       accessibilityLabel={props.label}
       disabled={props.disabled ?? false}
       selected={props.selected ?? false}
       onPress={props.onPress}
-      tooltip={props.hint ? <Hint label={props.label} /> : undefined}
+      onMouseEnter={() => !props.disabled && hover.play(props.name)}
+      tooltip={props.hint && !phoneLayout() ? <Hint label={props.label} /> : undefined}
       class={`group relative items-center justify-center rounded-full disabled:opacity-30 ${focusRing}`}
-      style={{ width: size() + 16, height: size() + 16 }}
+      style={{ width: extent(), height: extent() }}
     >
       {/* Layer 1: a translucent disc that settles in under the pointer and
           deepens as it presses: whatever is behind shows through. A toggle
@@ -197,7 +206,6 @@ export function IconButton(props: IconButtonProps) {
         </View>
       </View>
     </Button>
-    </View>
   );
 }
 
@@ -226,24 +234,21 @@ export function PlayButton(props: {
   }
   const hover = iconMotion();
   return (
-    <View onMouseEnter={() => !props.disabled && hover.play(props.playing ? "pause" : "play")}>
     <Pressable
       focusable={props.focusable}
       accessibilityLabel={label()}
       disabled={props.disabled ?? false}
       onPress={props.onPress}
+      onMouseEnter={() => !props.disabled && hover.play(props.playing ? "pause" : "play")}
       class={`group items-center justify-center overflow-hidden rounded-full ${props.quiet ? "" : "bg-background/80 shadow-md hover:shadow-lg active:shadow-sm"} ${PRESS} ${PRESSED} disabled:opacity-40 ${focusRing}`}
       style={{ width: size(), height: size(), ...(props.tinted || props.quiet ? { backgroundColor: alpha(tint(), props.quiet ? 0.08 : 0.16) } : {}) }}
     >
       {/* A shade that comes in on hover and deepens as it presses. */}
       <View class={`absolute inset-0 rounded-full bg-foreground opacity-0 ${WASH} group-hover:opacity-10 group-active:opacity-15 group-disabled:opacity-0`} />
       <View class={`${PRESS} group-active:scale-[${SCALE.press}] group-disabled:scale-100`}>
-        <View style={hover.style}>
-          <SwapIcon name={props.playing ? "pause" : "play"} t={hover.t()} size={size() * 0.4} color="foreground" hex={props.tinted ? tint() : undefined} />
-        </View>
+        <SwapIcon name={props.playing ? "pause" : "play"} t={hover.t()} size={size() * 0.4} color="foreground" hex={props.tinted ? tint() : undefined} />
       </View>
     </Pressable>
-    </View>
   );
 }
 
@@ -252,6 +257,9 @@ export function PlayButton(props: {
 export function ActionButton(props: {
   label: string;
   variant?: "primary" | "outline";
+  size?: "large";
+  fill?: boolean;
+  icon?: IconName;
   disabled?: boolean;
   onPress: () => void;
 }) {
@@ -279,7 +287,7 @@ export function ActionButton(props: {
       ref={item}
       disabled={props.disabled ?? false}
       onPress={props.onPress}
-      class={`group h-9 items-center justify-center overflow-hidden rounded-full px-5 ${PRESS} ${PRESSED} disabled:opacity-40 ${focusRing} ${
+      class={`group ${props.size === "large" ? "h-12" : phoneLayout() ? touchMin : "h-9"} ${props.fill ? "min-w-0 flex-1 " : ""}${props.icon ? "flex-row gap-2 " : ""}items-center justify-center overflow-hidden rounded-full px-5 ${PRESS} ${PRESSED} disabled:opacity-40 ${focusRing} ${
         primary() ? "bg-foreground shadow-sm hover:shadow-md" : "border border-border bg-secondary hover:border-muted-foreground"
       }`}
     >
@@ -290,6 +298,9 @@ export function ActionButton(props: {
           primary() ? "bg-background" : "bg-foreground"
         }`}
       />
+      <If when={props.icon}>
+        {(icon) => <SwapIcon name={icon()} size={18} color={primary() ? "background" : "foreground"} />}
+      </If>
       <Text class={`text-sm font-bold ${primary() ? "text-background" : "text-foreground"}`} style={label.style}>
         {props.label}
       </Text>
@@ -322,29 +333,40 @@ export function Cover(props: {
   src: string;
   size?: number;
   round?: boolean;
+  cardRadius?: boolean;
   liked?: boolean;
   fallback?: IconName;
   class?: string;
 }) {
   if (terminal) return <View class="hidden" />;
   const pageArtwork = PageArtwork();
-  const showArtwork = () => pageArtwork() && lifecycle() !== "background";
+  const showArtwork = computed(() => pageArtwork() && lifecycle() !== "background");
+  const failedSrc = signal("");
+  const showImage = computed(() => !!props.src && !props.liked);
+  const showFallback = computed(() => !showImage() || failedSrc() === props.src);
   const glyph = () => (props.size ? Math.max(16, props.size * 0.42) : 72);
   return (
     <View
       class={`shrink-0 items-center justify-center overflow-hidden ${props.liked ? "bg-liked" : "bg-secondary"} ${
-        props.round ? "rounded-full" : "rounded-md"
+        props.round ? "rounded-full" : props.cardRadius ? "rounded-(--radius-card)" : "rounded-md"
       } ${props.size ? "" : "aspect-square w-full"} ${props.class ?? ""}`}
       style={props.size ? { width: props.size, height: props.size } : {}}
     >
       <If when={showArtwork()}>
-        <Icon
-          name={props.liked ? "heartFilled" : (props.fallback ?? "music")}
-          size={props.liked ? glyph() : props.size ? Math.max(16, props.size * 0.4) : 40}
-          color={props.liked ? "liked-foreground" : "muted-foreground"}
-        />
-        <If when={props.src && !props.liked}>
-          <Image src={props.src} accessibilityElementsHidden class="absolute inset-0 object-cover" />
+        <If when={showFallback()}>
+          <Icon
+            name={props.liked ? "heartFilled" : (props.fallback ?? "music")}
+            size={props.liked ? glyph() : props.size ? Math.max(16, props.size * 0.4) : 40}
+            color={props.liked ? "liked-foreground" : "muted-foreground"}
+          />
+        </If>
+        <If when={showImage()}>
+          <Image
+            src={props.src}
+            accessibilityElementsHidden
+            class="absolute inset-0 object-cover"
+            onError={() => failedSrc.set(props.src)}
+          />
         </If>
       </If>
     </View>
@@ -385,14 +407,14 @@ export function BarSlider(props: {
       step={0}
       disabled={props.disabled ?? false}
       class={props.class}
-      trackClass="group h-5 justify-center"
+      trackClass={phoneLayout() ? "group h-11 justify-center" : "group h-5 justify-center"}
       // The range fills the track, so both share one centre line.
       // One height at rest and on hover (the taller one): it never jumps.
       indicatorClass={`rounded-full ${props.quiet ? "h-1.5 bg-foreground/8" : "h-2 bg-foreground/12"}`}
       rangeClass={`h-full rounded-full ${props.quiet ? "bg-foreground/35" : "bg-foreground/55"} disabled:bg-muted-foreground ${drawn ? "opacity-0" : ""}`}
-      // No thumb dot: the bar itself is the control (it still takes the
-      // keyboard focus and screen readers through the slider).
-      thumbClass="size-0 opacity-0"
+      thumbClass={phoneLayout()
+        ? `size-3 rounded-full bg-foreground shadow-sm transition-transform ${DURATION_CLASS.fast} ${EASE_CLASS.out} data-dragging:scale-150 disabled:opacity-50 motion-reduce:transition-none motion-reduce:data-dragging:scale-100 ${focusRing}`
+        : "size-0 opacity-0"}
       rangeStyle={
         props.tinted && !props.disabled && !drawn
           ? { backgroundImage: `linear-gradient(90deg, ${alpha(tint(), props.quiet ? 0.2 : 0.3)}, ${alpha(tint(), props.quiet ? 0.4 : 0.6)})` }
@@ -485,9 +507,9 @@ export function SettingSwitch(props: {
       checked={props.checked}
       disabled={props.disabled ?? false}
       accessibilityLabel={props.label}
-      hitSlop={6}
+      hitSlop={phoneLayout() ? 0 : 6}
       onChange={(e) => props.onChange(e.checked)}
-      class={`rounded-full disabled:opacity-40 ${focusRing}`}
+      class={`${phoneLayout() ? `${touchMin} items-center justify-center ` : ""}rounded-full disabled:opacity-40 ${focusRing}`}
       trackClass={`h-6 w-11 rounded-full bg-muted p-0.5 transition-colors ${DURATION_CLASS.fast} ${EASE_CLASS.out} checked:bg-foreground motion-reduce:transition-none`}
       thumbClass={`size-5 rounded-full bg-muted-foreground shadow-sm transition-transform ${DURATION_CLASS.fast} ${EASE_CLASS.smoothOut} checked:translate-x-5 checked:bg-background motion-reduce:transition-none`}
     />
@@ -500,15 +522,22 @@ export function SegmentedControl<T extends string>(props: {
   value: T;
   options: readonly { value: T; label: string; detail?: string }[];
   disabled?: boolean;
+  presentation?: "pills";
+  phoneColumns?: 2;
   onChange: (value: T) => void;
 }) {
+  const pills = () => phoneLayout() && props.presentation === "pills";
+  const grid = () => phoneLayout() && props.phoneColumns === 2;
   return (
     <RadioGroup
       accessibilityLabel={props.label}
+      axis={pills() ? "horizontal" : undefined}
       class={
         terminal
           ? "flex-row flex-wrap gap-2"
-          : "flex-row flex-wrap gap-1 rounded-(--radius-card) border border-border bg-secondary p-1"
+          : pills()
+            ? "w-full flex-row gap-1"
+            : `${grid() ? "grid w-full grid-cols-2" : phoneLayout() ? "w-full flex-row" : "flex-row flex-wrap"} gap-1 rounded-(--radius-card) border border-border bg-secondary p-1`
       }
     >
       <Each of={props.options} key={(opt) => opt.value}>
@@ -521,12 +550,15 @@ export function SegmentedControl<T extends string>(props: {
               disabled={props.disabled ?? false}
               accessibilityLabel={a11y()}
               onChange={(e) => {
-                if (e.checked) props.onChange(opt().value);
+                if (e.checked) {
+                  selectionHaptic();
+                  props.onChange(opt().value);
+                }
               }}
               class={
                 terminal
                   ? "px-1 focus:bg-muted"
-                  : `group min-h-8 flex-row items-center justify-center gap-1.5 rounded-(--radius-inset) px-3 py-1.5 ${PRESS} ${PRESSED} hover:bg-row-hover checked:bg-foreground disabled:opacity-40 ${focusRing}`
+                  : `group ${phoneLayout() ? `${touchMin} ${grid() ? "" : "flex-1"}` : "min-h-8"} flex-row items-center justify-center gap-1.5 ${pills() ? "rounded-full bg-secondary px-2 active:opacity-75" : "rounded-(--radius-inset) px-3 hover:bg-row-hover"} py-1.5 ${PRESS} ${PRESSED} checked:bg-foreground disabled:opacity-40 ${focusRing}`
               }
             >
               <Text
@@ -535,7 +567,7 @@ export function SegmentedControl<T extends string>(props: {
                     ? checked()
                       ? "font-bold text-primary"
                       : "text-foreground"
-                    : "text-xs font-semibold text-muted-foreground group-hover:text-foreground group-checked:text-background"
+                    : `${phoneLayout() ? "min-w-0 shrink text-center " : ""}text-xs font-semibold text-muted-foreground group-hover:text-foreground group-checked:text-background`
                 }
               >
                 {opt().label}
@@ -565,7 +597,7 @@ export function SegmentedControl<T extends string>(props: {
 export function SettingGroup(props: { title: string; style?: ViewProps["style"]; children: JSX.Element }) {
   return (
     <View class={terminal ? "gap-1" : "gap-2"} style={props.style}>
-      <Text role="header" class={terminal ? "font-bold text-muted-foreground" : "px-1 text-xs font-semibold uppercase tracking-wider text-muted-foreground"}>
+      <Text role="header" class={terminal ? "font-bold text-muted-foreground" : `${phoneLayout() ? "" : "px-1 "}text-xs font-semibold uppercase tracking-wider text-muted-foreground`}>
         {props.title}
       </Text>
       <View class={terminal ? "gap-1 border border-border p-1" : "overflow-hidden rounded-(--radius-panel) border border-border bg-card"}>
@@ -606,7 +638,7 @@ export function SettingRow(props: {
           </If>
         </View>
         <If when={props.children}>
-          {(content) => <View class="shrink-0">{content()}</View>}
+          {(content) => <View class={phoneLayout() && props.stacked ? "w-full shrink-0" : "shrink-0"}>{content()}</View>}
         </If>
       </View>
     </View>

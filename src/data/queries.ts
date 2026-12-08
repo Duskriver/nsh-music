@@ -2,7 +2,7 @@
 // in-memory store), with stale-while-revalidate refreshes pushed over
 // `CacheUpdate` and new epochs reloading cleanly on auth transitions.
 
-import { type Accessor, resource, type Resource, signal } from "nsh";
+import { type Accessor, computed, resource, type Resource, signal } from "nsh";
 import {
   cacheRevision,
   type CachedQuery,
@@ -180,14 +180,34 @@ export function meQuery(): CachedQuery<Me> {
   });
 }
 
+const EMPTY_COLORS: string[] = [];
+const coverColorsMemo = new Map<string, string[]>();
+const COVER_COLORS_KEPT = 64;
+
+function rememberCoverColors(src: string, palette: string[]): string[] {
+  coverColorsMemo.delete(src);
+  coverColorsMemo.set(src, palette);
+  while (coverColorsMemo.size > COVER_COLORS_KEPT) {
+    coverColorsMemo.delete(coverColorsMemo.keys().next().value as string);
+  }
+  return palette;
+}
+
 /** A cover's colours (`#rrggbb`), most telling first, or [] while they
  * are not known or the cover has none. */
 export function coverColorsQuery(image: () => string): Accessor<string[]> {
-  const colors = resource(
-    () => image() || null,
-    (src) => backend.coverColors(src).catch(() => [] as string[]),
-  );
-  return () => (image() ? (colors() ?? []) : []);
+  const src = computed(() => image() || null);
+  const colors = resource(src, async (url) => {
+    const cached = coverColorsMemo.get(url);
+    if (cached) return rememberCoverColors(url, cached);
+    const palette = await backend.coverColors(url).catch(() => EMPTY_COLORS);
+    return rememberCoverColors(url, palette.length ? palette : EMPTY_COLORS);
+  });
+  return computed(() => {
+    const url = src();
+    if (!url) return EMPTY_COLORS;
+    return colors() ?? coverColorsMemo.get(url) ?? EMPTY_COLORS;
+  });
 }
 
 /** A cover's leading colour, or "" (see `coverColorsQuery`). */

@@ -3,7 +3,6 @@ nav:
   search: 搜索
   library: 音乐库
   explore: 发现
-  liked: 喜欢
   settings: 设置
   goBack: 返回
   back: 返回
@@ -38,6 +37,9 @@ home:
 
 library:
   error: 音乐库加载失败。
+  all: 全部
+  filter: 筛选音乐库
+  empty: 暂无此类内容
 
 main:
   unavailable: 网易云音乐暂不可用
@@ -46,6 +48,7 @@ search:
   title: 搜索
   placeholder: 想听什么歌曲？
   inputLabel: 搜索音乐
+  clear: 清空搜索
   searching: 搜索中
   emptyTitle: 搜索音乐
   emptyDetail: 查找歌曲、歌手、专辑与歌单。
@@ -64,6 +67,7 @@ collection:
     collection: 歌单
     playlist: 歌单
   discography: 音乐作品
+  shufflePlay: 随机播放
   empty: 暂无内容
   loginRequired: 登录后即可查看此页面。
   error: 页面加载失败。

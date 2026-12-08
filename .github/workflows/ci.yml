@@ -31,27 +31,29 @@ jobs:
       # the hosts nsh generates for it).
       - name: Cache cargo
         uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: native
 
       - name: Setup Node
         uses: actions/setup-node@v4
         with:
           node-version: 22
 
-      # The CLI of the commit Cargo.lock pins: the nightly prebuilt CLI while the tag still points there, otherwise one
+      # The CLI of the commit native/Cargo.lock pins: the nightly prebuilt CLI while the tag still points there, otherwise one
       # built from that commit (`nightly` moves every night).
       - name: Install the locked NSH CLI
         run: bash .github/install-nsh.sh
 
-      # Cargo.lock holds NSH's main at the commit the CLI was built from.
+      # native/Cargo.lock holds NSH's main at the commit the CLI was built from.
       # The nightly tag moves; say so when they part (see CONTRIBUTING.md).
       - name: Compare the CLI with the locked NSH
         run: |
           cli="$(nsh --version | sed -n 's/.*(\([0-9a-f]\{7,\}\)[ )].*/\1/p')"
-          locked="$(grep -A2 '^name = "nsh-core"$' Cargo.lock | sed -n 's/^source = ".*#\([0-9a-f]*\)"$/\1/p')"
-          echo "nsh CLI: $cli, Cargo.lock: $locked"
+          locked="$(grep -A2 '^name = "nsh-core"$' native/Cargo.lock | sed -n 's/^source = ".*#\([0-9a-f]*\)"$/\1/p')"
+          echo "nsh CLI: $cli, native/Cargo.lock: $locked"
           case "$locked" in
             "$cli"*) ;;
-            *) echo "::warning::The nightly nsh CLI ($cli) is not the NSH commit Cargo.lock holds ($locked); run cargo update -p nsh-core." ;;
+            *) echo "::warning::The nightly nsh CLI ($cli) is not the NSH commit native/Cargo.lock holds ($locked); run cargo update --manifest-path native/Cargo.toml -p nsh-core." ;;
           esac
 
       - name: Check i18n

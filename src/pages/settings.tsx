@@ -1,12 +1,12 @@
 // Settings: playback quality & mode, language, appearance, music light,
 // desktop tray behavior, local cache, account and updates.
 
-import { fpsEnabled, Scroll, setFpsEnabled, signal, Text, untracked, View } from "nsh";
-import { Button, Menu, MenuItem, MenuSeparator, Slider } from "nsh/base";
+import { fpsEnabled, Scroll, setFpsEnabled, signal, Text, untracked, View, type ViewRef } from "nsh";
+import { Button, MenuSeparator, Slider } from "nsh/base";
 import { t } from "../i18n";
 import { Version } from "nsh-music/native";
 import type { AudioQuality, PlayMode } from "../backend/types";
-import { layout, pageEnd } from "../components/layout";
+import { layout, pageEnd, phoneLayout, touchTarget } from "../components/layout";
 import type { TrackView } from "../components/library/track-sort";
 import { setTrackView, trackView } from "../components/library/track-sort";
 import { AppPage } from "../components/page";
@@ -14,7 +14,6 @@ import {
   ActionButton,
   Cover,
   focusRing,
-  menuItem,
   popupSurface,
   SegmentedControl,
   SettingGroup,
@@ -23,7 +22,7 @@ import {
   terminal,
 } from "../components/ui/controls";
 import { Icon } from "../components/ui/icons";
-import { menuPopupHidden, menuPopupLeaving, menuPopupStyle } from "../components/ui/menu";
+import { AppMenu, AppMenuItem, menuRow } from "../components/ui/app-menu";
 import { enter } from "../components/ui/motion";
 import { confirmSignOut } from "../components/ui/overlays";
 import { TOOLBAR_EFFECTS } from "../components/ui/toolbar-fx";
@@ -41,14 +40,14 @@ import {
   setAudioCacheLimitGiB,
 } from "../data/cache";
 import { meQuery } from "../data/queries";
-import { currentRoute } from "../nav";
+import { currentRoute } from "../state/nav";
 import { hasAppWindow } from "../platform/desktop";
 import { usingSystemTheme } from "../platform/theme";
 import { checkForUpdates } from "../platform/updater";
 import { isDemo } from "../state/engine";
 import { announce } from "../state/feedback";
 import { lyricsShown, setAboutOpen, setLyricsShown, setShortcutsOpen } from "../state/overlays";
-import { player, setPlayMode, setQuality } from "../state/player";
+import { audioQuality, playMode, setPlayMode, setQuality } from "../state/player";
 import { ready, signedIn, signIn } from "../state/session";
 import {
   appearancePreference,
@@ -102,33 +101,59 @@ function appVersion(): string {
 
 function MusicLightSelect() {
   const open = signal(false);
+  const rows = () => (
+    <Each of={TOOLBAR_EFFECTS} key={(e) => e}>
+      {(effect) => (
+        <AppMenuItem
+          role="menuitemradio"
+          checked={!lightRandom() && lightEffect() === effect()}
+          onSelect={() => setLight(effect())}
+          class={`group ${menuRow()} gap-2.5`}
+          indicatorClass="hidden"
+        >
+          <Text class="font-mono text-xs tabular-nums text-muted-foreground">
+            {String(TOOLBAR_EFFECTS.indexOf(effect()) + 1).padStart(2, "0")}
+          </Text>
+          <Text class="line-clamp-1 flex-1 text-sm text-popover-foreground group-checked:font-semibold">
+            {effectLabel(effect())}
+          </Text>
+          <If when={!lightRandom() && lightEffect() === effect()}>
+            <Icon name="check" size={12} color="foreground" />
+          </If>
+          <If when={lightRandom() && lightEffect() === effect()}>
+            <Icon name="shuffle" size={12} color="muted-foreground" />
+          </If>
+        </AppMenuItem>
+      )}
+    </Each>
+  );
   return (
-    <Menu
+    <AppMenu
+      label={t("settings.musicLight.a11y", { name: lightName() })}
       open={open()}
-      onOpenChange={(e) => open.set(e.open)}
+      onOpenChange={open.set}
       placement="bottom"
       align="end"
       offset={6}
       popupClass={`w-52 ${popupSurface}`}
-      popupStyle={menuPopupStyle("bottom", "end")}
-      popupStartingStyle={menuPopupHidden("bottom", "end")}
-      popupEndingStyle={menuPopupLeaving("bottom", "end")}
-      trigger={
+      trigger={(drawer) => (
         <Button
+          onPress={drawer?.onPress}
+          accessibilityState={drawer?.accessibilityState}
           accessibilityLabel={t("settings.musicLight.a11y", { name: lightName() })}
           selected={open()}
-          class={`h-9 flex-row items-center gap-2 rounded-full border border-border bg-secondary px-4 transition duration-180 ease-out hover:border-muted-foreground hover:bg-row-hover active:scale-[0.97] selected:border-muted-foreground selected:bg-muted motion-reduce:transition-none ${focusRing}`}
+          class={`${phoneLayout() ? (touchTarget === 48 ? "min-h-12" : "min-h-11") : "h-9"} flex-row items-center gap-2 rounded-full border border-border bg-secondary px-4 transition duration-180 ease-out hover:border-muted-foreground hover:bg-row-hover active:scale-[0.97] selected:border-muted-foreground selected:bg-muted motion-reduce:transition-none ${focusRing}`}
         >
           <Text class="text-sm font-semibold text-foreground">{lightName()}</Text>
           <Icon name="chevronDown" size={14} color="muted-foreground" />
         </Button>
-      }
+      )}
     >
-      <MenuItem
+      <AppMenuItem
         role="menuitemradio"
         checked={lightRandom()}
         onSelect={() => setLight("random")}
-        class={`group ${menuItem} gap-2.5`}
+        class={`group ${menuRow()} gap-2.5`}
         indicatorClass="hidden"
       >
         <View class="w-[15px] items-start">
@@ -138,35 +163,12 @@ function MusicLightSelect() {
         <If when={lightRandom()}>
           <Icon name="check" size={12} color="foreground" />
         </If>
-      </MenuItem>
+      </AppMenuItem>
       <MenuSeparator class="-mx-1 my-1 h-px bg-border" />
-      <Scroll class="max-h-72">
-        <Each of={TOOLBAR_EFFECTS} key={(e) => e}>
-          {(effect) => (
-            <MenuItem
-              role="menuitemradio"
-              checked={!lightRandom() && lightEffect() === effect()}
-              onSelect={() => setLight(effect())}
-              class={`group ${menuItem} gap-2.5`}
-              indicatorClass="hidden"
-            >
-              <Text class="font-mono text-xs tabular-nums text-muted-foreground">
-                {String(TOOLBAR_EFFECTS.indexOf(effect()) + 1).padStart(2, "0")}
-              </Text>
-              <Text class="line-clamp-1 flex-1 text-sm text-popover-foreground group-checked:font-semibold">
-                {effectLabel(effect())}
-              </Text>
-              <If when={!lightRandom() && lightEffect() === effect()}>
-                <Icon name="check" size={12} color="foreground" />
-              </If>
-              <If when={lightRandom() && lightEffect() === effect()}>
-                <Icon name="shuffle" size={12} color="muted-foreground" />
-              </If>
-            </MenuItem>
-          )}
-        </Each>
-      </Scroll>
-    </Menu>
+      <If when={phoneLayout()} else={<Scroll class="max-h-72">{rows()}</Scroll>}>
+        {rows()}
+      </If>
+    </AppMenu>
   );
 }
 
@@ -175,6 +177,7 @@ export function SettingsPage() {
   const clearingAudio = signal(false);
   const clearingMeta = signal(false);
   const audioLimitDraft = signal<number | null>(null);
+  const limitUsageLabel = signal<ViewRef>();
   const displayedAudioLimit = () => audioLimitDraft() ?? audioCacheLimitGiB();
   const checkingUpdate = signal(false);
   const compactLayout = () => layout() !== "desktop" || terminal;
@@ -253,13 +256,15 @@ export function SettingsPage() {
         class="flex-1"
         contentClass={terminal ? "gap-2 px-1 pb-4" : `mx-auto w-full max-w-2xl gap-6 px-4 pt-2 ${pageEnd()}`}
       >
-        <Text
-          role="header"
-          class={terminal ? "font-bold text-foreground" : "px-1 text-3xl font-extrabold text-foreground"}
-          style={titleIn}
-        >
-          {t("settings.title")}
-        </Text>
+        <If when={!phoneLayout()}>
+          <Text
+            role="header"
+            class={terminal ? "font-bold text-foreground" : "px-1 text-3xl font-extrabold text-foreground"}
+            style={titleIn}
+          >
+            {t("settings.title")}
+          </Text>
+        </If>
 
         <SettingGroup title={t("settings.sections.playback")} style={playbackIn}>
           <SettingRow
@@ -270,8 +275,9 @@ export function SettingsPage() {
           >
             <SegmentedControl
               label={t("settings.audioQuality.title")}
-              value={player().quality}
+              value={audioQuality()}
               options={qualityOptions()}
+              phoneColumns={2}
               disabled={!ready()}
               onChange={setQuality}
             />
@@ -283,7 +289,7 @@ export function SettingsPage() {
           >
             <SegmentedControl
               label={t("settings.playMode.title")}
-              value={player().playMode}
+              value={playMode()}
               options={playModeOptions()}
               disabled={!ready()}
               onChange={setPlayMode}
@@ -403,14 +409,15 @@ export function SettingsPage() {
           >
             <Slider
               accessibilityLabel={t("settings.cache.limit")}
+              accessibilityDescribedBy={limitUsageLabel() ?? null}
               value={displayedAudioLimit()}
               min={0}
               max={AUDIO_CACHE_MAX_GIB}
               step={AUDIO_CACHE_STEP_GIB}
-              trackClass="h-8 justify-center"
+              trackClass={phoneLayout() ? "h-11 justify-center" : "h-8 justify-center"}
               indicatorClass="h-2 rounded-full bg-foreground/12"
               rangeClass="h-full rounded-full bg-foreground/55"
-              thumbClass={`size-4 rounded-full border border-border bg-foreground ${focusRing}`}
+              thumbClass={`${phoneLayout() ? "size-5" : "size-4"} rounded-full border border-border bg-foreground ${focusRing}`}
               onChange={({ value }) => {
                 if (typeof value === "number") audioLimitDraft.set(value);
               }}
@@ -421,7 +428,9 @@ export function SettingsPage() {
                 audioLimitDraft.set(null);
               }}
             >
-              <Text class="text-xs text-muted-foreground">{limitUsageText()}</Text>
+              <View ref={limitUsageLabel} accessibilityElementsHidden>
+                <Text class="text-xs text-muted-foreground">{limitUsageText()}</Text>
+              </View>
             </Slider>
           </SettingRow>
           <SettingRow
@@ -469,10 +478,10 @@ export function SettingsPage() {
           <SettingRow
             stacked={compactLayout()}
             title={t("settings.help.title")}
-            description={t("settings.help.description")}
+            description={phoneLayout() ? undefined : t("settings.help.description")}
           >
             <View class="flex-row flex-wrap gap-2">
-              <ActionButton label={t("settings.help.shortcuts")} onPress={() => setShortcutsOpen(true)} />
+              <If when={!phoneLayout()}><ActionButton label={t("settings.help.shortcuts")} onPress={() => setShortcutsOpen(true)} /></If>
               <ActionButton label={t("account.aboutEllipsis")} onPress={() => setAboutOpen(true)} />
             </View>
           </SettingRow>

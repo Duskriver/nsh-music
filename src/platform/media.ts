@@ -15,10 +15,10 @@
 //     raise: shell.showWindow, // installDesktopShell's handle
 //   });
 //
-// Off the desktops it does nothing. On Windows the controls start once the
-// app's window exists (SMTC needs one).
+// Android's engine owns its media session separately from the activity.
+// On Windows the controls start once the app's window exists (SMTC needs one).
 
-import { cleanup, effect } from "nsh";
+import { cleanup, effect, platform } from "nsh";
 import { MediaControls } from "nsh-music/native";
 
 /** What the media controls read from the player (store.player() fits). */
@@ -68,6 +68,7 @@ export function needsPlaybackUpdate(
  * component goes. Returns whether this platform has them.
  */
 export function installMediaControls(opts: MediaControlsOptions): boolean {
+  if (platform.os === "android") return false;
   let controls: MediaControls;
   try {
     controls = new MediaControls();

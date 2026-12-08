@@ -3,14 +3,15 @@
 // current track at the new quality, and is remembered between runs (`state/player`).
 
 import { Text, View, signal } from "nsh";
-import { Button, Menu, MenuItem } from "nsh/base";
+import { Button } from "nsh/base";
+import { phoneLayout, touchTarget } from "../layout";
 import { t } from "../../i18n";
 import type { AudioQuality } from "../../backend/types";
-import { player, setQuality } from "../../state/player";
+import { audioQuality, setQuality } from "../../state/player";
 import { ready } from "../../state/session";
-import { focusRing, Hint, LAYER, menuItem, popupSurface, terminal } from "../ui/controls";
+import { focusRing, Hint, LAYER, popupSurface, terminal } from "../ui/controls";
 import { Icon } from "../ui/icons";
-import { menuPopupHidden, menuPopupLeaving, menuPopupStyle } from "../ui/menu";
+import { AppMenu, AppMenuItem, menuRow } from "../ui/app-menu";
 import { regionItem } from "../ui/regions";
 
 interface QualityOption {
@@ -28,32 +29,32 @@ const QUALITIES: QualityOption[] = [
 
 export function QualityMenu(props: { placement: "top" | "bottom" }) {
   const open = signal(false);
-  const current = () => QUALITIES.find((q) => q.id === player().quality) ?? QUALITIES[1];
+  const current = () => QUALITIES.find((q) => q.id === audioQuality()) ?? QUALITIES[1];
   const currentLabel = () => t(`player.quality.${current().id}`);
   const label = () => t("player.quality.label", { label: currentLabel() });
 
   return (
-    <Menu
+    <AppMenu
+      label={label()}
       open={open()}
-      onOpenChange={(e) => open.set(e.open)}
+      onOpenChange={open.set}
       placement={props.placement}
       align="end"
       offset={6}
       popupClass={`w-56 ${popupSurface}`}
-      popupStyle={menuPopupStyle(props.placement, "end")}
-      popupStartingStyle={menuPopupHidden(props.placement, "end")}
-      popupEndingStyle={menuPopupLeaving(props.placement, "end")}
-      trigger={
+      trigger={(drawer) => (
         <Button
+          onPress={drawer?.onPress}
+          accessibilityState={drawer?.accessibilityState}
           ref={regionItem()}
           accessibilityLabel={label()}
           selected={open()}
           disabled={!ready()}
-          tooltip={open() ? undefined : <Hint label={t("player.quality.tooltip", { label: currentLabel(), detail: current().detail })} />}
+          tooltip={open() || phoneLayout() ? undefined : <Hint label={t("player.quality.tooltip", { label: currentLabel(), detail: current().detail })} />}
           class={
             terminal
               ? "px-1 focus:bg-muted"
-              : `group relative h-7 items-center justify-center rounded-full px-2.5 disabled:opacity-40 ${focusRing}`
+              : `group relative ${phoneLayout() ? (touchTarget === 48 ? "size-12" : "size-11") : "h-7"} items-center justify-center rounded-full px-2.5 disabled:opacity-40 ${focusRing}`
           }
         >
           <If when={terminal}>
@@ -68,28 +69,28 @@ export function QualityMenu(props: { placement: "top" | "bottom" }) {
             </View>
           </If>
         </Button>
-      }
+      )}
     >
       <Each of={QUALITIES} key={(q) => q.id}>
         {(q) => (
-          <MenuItem
+          <AppMenuItem
             role="menuitemradio"
-            checked={player().quality === q().id}
+            checked={audioQuality() === q().id}
             onSelect={() => setQuality(q().id)}
-            class={terminal ? "px-1 focus:bg-muted" : `group ${menuItem} gap-2`}
+            class={terminal ? "px-1 focus:bg-muted" : `group ${menuRow()} gap-2`}
             indicatorClass={terminal ? undefined : "hidden"}
           >
             <Text class="w-8 font-mono text-xs text-muted-foreground">{q().badge}</Text>
             <Text class="line-clamp-1 flex-1 text-sm text-popover-foreground group-checked:font-semibold">{t(`player.quality.${q().id}`)}</Text>
             <Text class="text-xs text-muted-foreground">{q().detail}</Text>
             <View class="w-4 items-end">
-              <If when={!terminal && player().quality === q().id}>
+              <If when={!terminal && audioQuality() === q().id}>
                 <Icon name="check" size={12} color="foreground" />
               </If>
             </View>
-          </MenuItem>
+          </AppMenuItem>
         )}
       </Each>
-    </Menu>
+    </AppMenu>
   );
 }

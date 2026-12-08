@@ -1,59 +1,58 @@
-// The phone's shell: the pages full width, the
-// mini player, and tabs for the library (first: its drawer opens from
-// the left, with the whole sidebar), Explore (the
-// home page) and Liked Songs. iOS and Android get the
-// system's tab bar and header; elsewhere the app draws its own.
+// The phone's shell: full-screen pages in the navigation stack, the mini
+// player, and bottom tabs for Explore, Search and Library. iOS uses its system tab bar;
+// Android and mobile web use `AppTabs`.
 
-import { platform, Text, View } from "nsh";
+import { cleanup, effect, platform, Text, View } from "nsh";
 import { Tab, Tabs } from "nsh/base";
 import { t } from "../i18n";
-import { BackHandler, isAvailable as mobile, TabBar } from "nsh/mobile";
-import { Sidebar } from "../components/library/sidebar";
+import { BackHandler, TabBar } from "nsh/mobile";
 import { MiniPlayer } from "../components/player/player-bar";
-import { focusRing } from "../components/ui/controls";
+import { focusRing, LAYER } from "../components/ui/controls";
 import { Icon, type IconName } from "../components/ui/icons";
-import { AppSheet } from "../components/ui/overlays";
-import { currentRoot, HOME, LIKED, nav, openRoot } from "../nav";
-import { drawerOpen, setDrawerOpen } from "../state/overlays";
+import { selectionHaptic } from "../platform/haptics";
+import { canBack, currentRoot, HOME, LIBRARY, SEARCH, switchRoot, type Route } from "../state/nav";
 import { MainStack } from "./main";
 
-type TabId = "home" | "liked" | "library";
-
-const tabs = (): { id: TabId; label: string; icon: IconName; symbol: string }[] => [
-  { id: "library", label: t("nav.library"), icon: "library", symbol: "books.vertical" },
-  { id: "home", label: t("nav.explore"), icon: "compass", symbol: "safari" },
-  { id: "liked", label: t("nav.liked"), icon: "heart", symbol: "heart" },
+const tabs = (): { root: Route; label: string; icon: IconName; symbol: string }[] => [
+  { root: HOME, label: t("nav.explore"), icon: "compass", symbol: "safari" },
+  { root: SEARCH, label: t("nav.search"), icon: "search", symbol: "magnifyingglass" },
+  { root: LIBRARY, label: t("nav.library"), icon: "library", symbol: "books.vertical" },
 ];
 
-/** The tab that shows now (tracked). */
-function selectedTab(): TabId {
-  if (drawerOpen()) return "library";
-  return currentRoot() === LIKED ? "liked" : "home";
+function selectedTab(): Route {
+  const root = currentRoot();
+  return root === LIBRARY || root === SEARCH ? root : HOME;
 }
 
-function choose(id: TabId) {
-  if (id === "library") {
-    setDrawerOpen(!drawerOpen());
-    return;
-  }
-  setDrawerOpen(false);
-  openRoot(id === "home" ? HOME : LIKED);
+function choose(root: Route) {
+  if (root !== selectedTab()) selectionHaptic();
+  switchRoot(root);
 }
 
-/** The app's tabs, where the system has no tab bar (the web). */
+/** The app's tabs on Android and the web. */
 function AppTabs() {
   return (
-    <Tabs class="flex-row items-stretch border-t border-border bg-player px-2 pt-1 pb-[env(safe-area-inset-bottom)]">
-      <Each of={tabs()} key={(tab) => tab.id}>
+    <Tabs
+      class="shrink-0 flex-row items-stretch border-t border-border bg-player pt-1 pb-[env(safe-area-inset-bottom)]"
+      style={{
+        paddingLeft: "calc(env(safe-area-inset-left) + 8px)",
+        paddingRight: "calc(env(safe-area-inset-right) + 8px)",
+      }}
+    >
+      <Each of={tabs()} key={(tab) => tab.root.name}>
         {(tab) => (
           <Tab
-            selected={selectedTab() === tab().id}
+            selected={selectedTab() === tab().root}
             accessibilityLabel={tab().label}
-            onPress={() => choose(tab().id)}
-            class={`group min-h-12 flex-1 items-center justify-center gap-1 rounded-(--radius) py-2 active:opacity-60 ${focusRing}`}
+            onPress={() => choose(tab().root)}
+            class={`group min-h-12 flex-1 items-center justify-center gap-1 rounded-(--radius) py-1 active:opacity-60 ${focusRing}`}
           >
-            <Icon name={tab().icon} size={24} color={selectedTab() === tab().id ? "foreground" : "muted-foreground"} />
-            <Text class="text-xs font-medium text-muted-foreground group-selected:text-foreground">{tab().label}</Text>
+            <View class={`h-8 w-14 items-center justify-center rounded-full group-selected:bg-accent ${LAYER}`}>
+              <Icon name={tab().icon} size={22} color={selectedTab() === tab().root ? "accent-foreground" : "muted-foreground"} />
+            </View>
+            <Text class="text-xs font-medium text-muted-foreground group-selected:font-semibold group-selected:text-accent-foreground">
+              {tab().label}
+            </Text>
           </Tab>
         )}
       </Each>
@@ -61,39 +60,32 @@ function AppTabs() {
   );
 }
 
-export function PhoneShell() {
-  // Android's back: from another root (Liked Songs), back goes Home before
-  // it leaves.
-  if (mobile) BackHandler.on("press", () => {
-    if (drawerOpen()) {
-      setDrawerOpen(false);
+export function PhoneShell(props: { onTabHeight: (height: number) => void }) {
+  // The sheet and stack handle native back directly. Only another tab's
+  // root needs to intercept it and return to Explore.
+  if (platform.os === "android") effect(() => {
+    if (canBack() || currentRoot() === HOME) return;
+    cleanup(BackHandler.on("press", () => {
+      switchRoot(HOME);
       return true;
-    }
-    if (nav.routes().length === 1 && currentRoot() !== HOME) {
-      openRoot(HOME);
-      return true;
-    }
-    return false;
+    }));
   });
   return (
-    <View class="flex-1">
+    <View class="flex-1 bg-sidebar">
       <MainStack />
       <MiniPlayer />
-      <If
-        when={mobile}
-        else={<AppTabs />}
-      >
-        <TabBar
-          items={tabs().map((tab) => ({ title: tab.label, icon: platform.select({ ios: tab.symbol }) ?? null }))}
-          selectedIndex={tabs().findIndex((tab) => tab.id === selectedTab())}
-          onChange={({ index }) => choose(tabs()[index].id)}
-        />
-      </If>
-      <AppSheet open={drawerOpen()} onOpenChange={setDrawerOpen} side="left" testID="drawer">
-        <View class="flex-1 p-2 pt-[env(safe-area-inset-top)] pb-[env(safe-area-inset-bottom)]">
-          <Sidebar />
-        </View>
-      </AppSheet>
+      <View class="shrink-0" onLayout={(e) => props.onTabHeight(e.bounds.size.height)}>
+        <If when={platform.os === "ios"} else={<AppTabs />}>
+          <TabBar
+            items={tabs().map((tab) => ({ title: tab.label, icon: tab.symbol }))}
+            selectedIndex={tabs().findIndex((tab) => tab.root === selectedTab())}
+            onChange={({ index }) => {
+              const tab = tabs()[index];
+              if (tab) choose(tab.root);
+            }}
+          />
+        </If>
+      </View>
     </View>
   );
 }

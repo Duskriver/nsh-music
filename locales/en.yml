@@ -3,7 +3,6 @@ nav:
   search: Search
   library: Library
   explore: Explore
-  liked: Liked
   settings: Settings
   goBack: Go back
   back: Back
@@ -38,6 +37,9 @@ home:
 
 library:
   error: Your library didn't load.
+  all: All
+  filter: Filter your library
+  empty: Nothing in this category yet
 
 main:
   unavailable: NetEase Cloud Music is unavailable
@@ -46,6 +48,7 @@ search:
   title: Search
   placeholder: What do you want to play?
   inputLabel: Search music
+  clear: Clear search
   searching: Searching
   emptyTitle: Search music
   emptyDetail: Find songs, artists, albums and playlists.
@@ -64,6 +67,7 @@ collection:
     collection: Playlist
     playlist: Playlist
   discography: Discography
+  shufflePlay: Shuffle play
   empty: Nothing here yet
   loginRequired: Log in to view this page.
   error: This page didn't load.

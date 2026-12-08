@@ -320,19 +320,24 @@ export function SwapIcon(props: IconProps) {
   });
   const size = () => props.size ?? 24;
   const blur = (amount: number) => (amount > 0 ? `blur(${amount.toFixed(2)}px)` : undefined);
+  const incomingStyle = () => {
+    const motionStyle = incoming.style;
+    const filter = blur(BLUR.small * (1 - step() / BLUR_STEPS));
+    if (!motionStyle && !filter) return undefined;
+    return filter ? { ...motionStyle, filter } : motionStyle;
+  };
   return (
     <View class="items-center justify-center" style={{ width: size(), height: size() }}>
-      <View style={incoming.style}>
-        <View style={{ filter: blur(BLUR.small * (1 - step() / BLUR_STEPS)) }}>
-          <Icon name={props.name} size={size()} color={props.color} hex={props.hex} t={props.t} />
-        </View>
+      <View style={incomingStyle()}>
+        <Icon name={props.name} size={size()} color={props.color} hex={props.hex} t={props.t} />
       </View>
       <If when={leaving()}>
         {(was) => (
-          <View class="absolute inset-0 items-center justify-center" style={outgoing.style}>
-            <View style={{ filter: was().swap ? blur((BLUR.small * step()) / BLUR_STEPS) : undefined }}>
-              <Icon name={was().name} size={size()} hex={was().hex} />
-            </View>
+          <View
+            class="absolute inset-0 items-center justify-center"
+            style={was().swap ? { ...outgoing.style, filter: blur((BLUR.small * step()) / BLUR_STEPS) } : outgoing.style}
+          >
+            <Icon name={was().name} size={size()} hex={was().hex} />
           </View>
         )}
       </If>

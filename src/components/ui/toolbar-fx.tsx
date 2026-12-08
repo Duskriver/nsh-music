@@ -11,7 +11,7 @@
 // systems, the demo) effects run at a resting level; paused, they hold
 // still; with reduced motion they rest. In a terminal: a plain box.
 
-import { Animated, type AnimatedValue, cleanup, createAnimatedValue, Easing, effect, type JSX, lifecycle, reduceMotion, Shader, signal, token, View } from "nsh";
+import { Animated, type AnimatedValue, cleanup, computed, createAnimatedValue, Easing, effect, type JSX, lifecycle, reduceMotion, Shader, signal, token, View } from "nsh";
 import { audioLevels, liveValues, ZERO_FRAME } from "../../platform/audio";
 import { alpha } from "../../state/tint";
 import { terminal } from "./controls";
@@ -813,7 +813,7 @@ function lightVisible(): boolean {
  * the size. */
 function lightUniforms(props: { effect: ToolbarEffect; colors: string[]; playing: boolean }) {
   const audio = audioLevels();
-  const on = () => props.playing && lightVisible() && !reduceMotion();
+  const on = computed(() => props.playing && lightVisible() && !reduceMotion());
   const live = liveValues(SLOTS);
   // Time moves the light while it plays, metered or not: the colours
   // travel round every 24 s; the clock wraps every ten minutes, where no
@@ -825,26 +825,29 @@ function lightUniforms(props: { effect: ToolbarEffect; colors: string[]; playing
   // silence), two native loops move it, nothing from JS per frame.
   const phase = createAnimatedValue(0);
   const clock = createAnimatedValue(0);
+  // Whether the music's frames come now: the clock then steps with them.
+  const fed = signal(false);
   let started = 0;
   effect(() => {
     if (!on()) {
+      started = 0;
       phase.set(0);
       clock.set(0);
-      started = 0;
       return;
     }
+    if (started === 0) started = Date.now();
+    // Stop the fallback display-rate loops while live 60 Hz audio frames
+    // are driving `v[PHASE]` and `v[CLOCK]`.
+    if (fed()) return;
     const loop = (value: AnimatedValue, toValue: number, seconds: number) => {
       value.set(0);
       const run = Animated.loop(Animated.timing(value, { toValue, duration: seconds * 1000, easing: Easing.linear }));
       void run.start();
       return run;
     };
-    started = Date.now();
     const runs = [loop(phase, 1, PHASE_S), loop(clock, CLOCK_S, CLOCK_S)];
     cleanup(() => runs.forEach((r) => r.stop()));
   });
-  // Whether the music's frames come now: the clock then steps with them.
-  const fed = signal(false);
   let lastFrame = 0;
   let watch: ReturnType<typeof setTimeout> | null = null;
   const watchFrames = () => {
@@ -977,7 +980,7 @@ export function PlayerGlass(props: {
 /** The music's light along the bottom of its parent (`absolute`, first
  * child), the crests reaching up to `reach` points. Only that strip is
  * drawn: the rest of the page costs nothing. */
-export function MusicLight(props: { effect: ToolbarEffect; colors: string[]; hasTrack: boolean; playing: boolean; reach: number }) {
+export function MusicLight(props: { effect: ToolbarEffect; colors: string[]; hasTrack: boolean; playing: boolean; reach: number; strength?: number }) {
   if (terminal) return <View class="hidden" />;
   const light = lightUniforms(props);
   // Each effect its own height (only that strip is drawn).
@@ -991,7 +994,7 @@ export function MusicLight(props: { effect: ToolbarEffect; colors: string[]; has
         paused={!light.on()}
         class="absolute inset-x-0 bottom-0"
         style={{ height: Math.ceil(reach() + 24) }}
-        uniforms={light.uniforms({ strength: 0.7, radius: 0, reach: reach() })}
+        uniforms={light.uniforms({ strength: props.strength ?? 0.7, radius: 0, reach: reach() })}
       />
     </If>
   );

@@ -1,4 +1,5 @@
 /target
+/native/target
 /.nsh
 /scratch
 *.log

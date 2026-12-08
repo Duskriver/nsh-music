@@ -3,11 +3,11 @@
 // line plays from it. Lyrics with no times show as plain words, all alike.
 // With none, the cover can keep their place (`cover`).
 
-import { cleanup, effect, List, type ListRef, reduceMotion, signal, Text, untracked, View } from "nsh";
+import { cleanup, computed, effect, List, type ListRef, reduceMotion, signal, Text, untracked, View } from "nsh";
 import { t } from "../../i18n";
 import { lineAt, type Lyrics, positionAt } from "../../backend/types";
 import { lyricsQuery } from "../../data/queries";
-import { controlsEnabled, player, seek } from "../../state/player";
+import { controlsEnabled, currentTrackUri, player, seek, trackArtwork } from "../../state/player";
 import { Cover, focusRing, keyRing, Pressable, terminal } from "../ui/controls";
 import { ErrorState, Spinner } from "../ui/feedback";
 import { createListGroup, createListKeys, KEYS_VIEWABILITY } from "../ui/list-keys";
@@ -46,12 +46,12 @@ function NoLyrics(props: { text: string; cover?: boolean }) {
     const fitted = Math.floor(Math.min(COVER_MAX, width - 16, height - CAPTION));
     return fitted < COVER_MIN ? 0 : fitted;
   };
-  const shown = () => !!props.cover && !terminal && !!player().artwork && size() > 0;
+  const shown = () => !!props.cover && !terminal && !!trackArtwork() && size() > 0;
   return (
     <View class="flex-1" onLayout={(e) => room.set({ width: e.bounds.size.width, height: e.bounds.size.height })}>
       <If when={shown()} else={<Note text={props.text} />}>
         <View class="flex-1 items-center justify-center gap-4 px-6" testID="lyrics-cover" style={enter("zoomIn", 60)}>
-          <Cover src={player().artwork} size={size()} class="rounded-2xl shadow-xl" />
+          <Cover src={trackArtwork()} size={size()} class="rounded-2xl shadow-xl" />
           <Text class="text-center text-sm font-semibold text-muted-foreground">{props.text}</Text>
         </View>
       </If>
@@ -63,8 +63,8 @@ function NoLyrics(props: { text: string; cover?: boolean }) {
  * plays, a spinner while they load, Retry when they don't, a note when the
  * song has none. `large`: a wide window's size. `cover`: the cover in the
  * lyrics' place when there are none (where it shows nowhere else). */
-export function LyricsView(props: { large?: boolean; cover?: boolean }) {
-  const track = () => (player().trackUri);
+export function LyricsView(props: { large?: boolean; cover?: boolean; compact?: boolean }) {
+  const track = currentTrackUri;
   const query = lyricsQuery(track);
   // Only the lyrics of this track: the query keeps the last track's while it
   // loads the next.
@@ -95,7 +95,7 @@ export function LyricsView(props: { large?: boolean; cover?: boolean }) {
         >
           {(l) => (
             <If when={l().lines.length > 0} else={<NoLyrics text={t("player.lyrics.empty")} cover={props.cover} />}>
-              <LyricLines lyrics={l()} large={props.large} />
+              <LyricLines lyrics={l()} large={props.large} compact={props.compact} />
             </If>
           )}
         </If>
@@ -104,14 +104,20 @@ export function LyricsView(props: { large?: boolean; cover?: boolean }) {
   );
 }
 
-function LyricLines(props: { lyrics: Lyrics; large?: boolean }) {
+function LyricLines(props: { lyrics: Lyrics; large?: boolean; compact?: boolean }) {
   // The line sung now: worked out when the player says where it is, then
   // again just as the next line starts (the shown position ticks only once
-  // a second, too late for a line).
+  // a second, too late for a line). Only timing-relevant fields trigger a
+  // reschedule, so volume/like/playMode/quality changes don't disturb it.
   const current = signal(-1);
+  const timingKey = computed(() => {
+    const p = player();
+    return `${p.trackUri}|${p.positionMs}|${p.at}|${p.playing}|${Boolean(p.buffering)}|${p.durationMs}`;
+  });
   effect(() => {
     const lyrics = props.lyrics;
-    const p = player();
+    timingKey();
+    const p = untracked(player);
     let timer: ReturnType<typeof setTimeout> | null = null;
     const step = () => {
       const at = positionAt(p, Date.now());
@@ -165,6 +171,7 @@ function LyricLines(props: { lyrics: Lyrics; large?: boolean }) {
   const tone = (index: number) => {
     if (!props.lyrics.synced) return "text-foreground";
     const now = current();
+    if (props.compact) return index === now ? "text-foreground font-bold" : "text-muted-foreground";
     if (index === now) return "text-foreground";
     // The line sung now stands out: the rest step well back, the lines
     // still to come less than the ones sung already.
@@ -174,7 +181,7 @@ function LyricLines(props: { lyrics: Lyrics; large?: boolean }) {
     <List
       each={props.lyrics.lines}
       keyExtractor={(_, index) => String(index)}
-      estimatedItemSize={terminal ? 16 : props.large ? 40 : 36}
+      estimatedItemSize={terminal ? 16 : props.compact ? 44 : props.large ? 40 : 36}
       ref={(node) => {
         list = node;
         keys?.ref(node);
@@ -191,9 +198,9 @@ function LyricLines(props: { lyrics: Lyrics; large?: boolean }) {
       scrollbar={false}
       class="flex-1"
       contentClass="px-3"
-      header={terminal ? undefined : () => <View class="h-16" />}
+      header={terminal ? undefined : () => <View class={props.compact ? "h-4" : "h-16"} />}
       footer={() => (
-        <View class={terminal ? "px-1" : "gap-2 px-3 pb-40 pt-8"}>
+        <View class={terminal ? "px-1" : props.compact ? "gap-2 px-3 pb-24 pt-4" : "gap-2 px-3 pb-40 pt-8"}>
           <If when={props.lyrics.provider}>
             <Text class="text-xs text-muted-foreground">{t("player.lyrics.providedBy", { provider: props.lyrics.provider })}</Text>
           </If>
@@ -211,7 +218,7 @@ function LyricLines(props: { lyrics: Lyrics; large?: boolean }) {
             keys?.pressed(index());
             seekLine(index());
           }}
-          class={terminal ? `px-1 selected:bg-secondary ${keys?.isActive(index()) ? keyRing : ""}` : `rounded-(--radius) px-3 py-1.5 transition duration-200 ease-out hover:bg-foreground/5 disabled:hover:bg-transparent motion-reduce:transition-none ${focusRing}`}
+          class={terminal ? `px-1 selected:bg-secondary ${keys?.isActive(index()) ? keyRing : ""}` : `${props.compact ? "min-h-11 justify-center active:bg-foreground/10 " : ""}rounded-(--radius) px-3 py-1.5 transition duration-200 ease-out hover:bg-foreground/5 disabled:hover:bg-transparent motion-reduce:transition-none ${focusRing}`}
         >
           <Text class={`font-semibold leading-normal tracking-tight transition duration-300 ease-out motion-reduce:transition-none ${size()} ${tone(index())}`}>
             {line()?.words ?? ""}

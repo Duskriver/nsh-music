@@ -4,12 +4,12 @@
   "version": "0.1.7",
   "build": 7,
   "icon": {
-    "macos": "icon-macos.png",
-    "windows": "icon.png",
-    "linux": "icon.png",
-    "ios": "icon.png",
-    "android": "icon.png",
-    "web": "icon.png"
+    "macos": "assets/icon-macos.png",
+    "windows": "assets/icon.png",
+    "linux": "assets/icon.png",
+    "ios": "assets/icon.png",
+    "android": "assets/icon.png",
+    "web": "assets/icon.png"
   },
   "appearance": "system",
   "theme": "theme.json",
@@ -19,8 +19,16 @@
       "height": 52
     }
   },
-  "rust": ".",
-  "minRuntime": "0.7.0",
+  "rust": "native",
+  "minRuntime": "0.8.0",
+  "android": {
+    "targetSdk": 36,
+    "permissions": ["FOREGROUND_SERVICE", "FOREGROUND_SERVICE_MEDIA_PLAYBACK", "WAKE_LOCK", "POST_NOTIFICATIONS"],
+    "application": [
+      "<service android:name=\"io.github.duskriver.nshmusic.PlaybackService\" android:exported=\"false\" android:foregroundServiceType=\"mediaPlayback\" />"
+    ],
+    "libraries": ["target/android/nsh-music-media.jar"]
+  },
   "updater": {
     "github": "Duskriver/nsh-music"
   },

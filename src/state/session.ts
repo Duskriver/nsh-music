@@ -5,7 +5,7 @@
 import { effect, signal, untracked } from "nsh";
 import { cleanupLegacyCacheStorage } from "../data/cache";
 import { resetSessionQueryState } from "../data/queries";
-import { resetNav } from "../nav";
+import { resetNav } from "./nav";
 import { backend } from "./engine";
 import { notify, report } from "./feedback";
 import { closeOverlays } from "./overlays";
@@ -37,7 +37,8 @@ effect(() => {
     lastSignedIn = signedIn;
     if (signedIn === false) {
       account.set(null);
-      resetSessionQueryState();
+      // The query module initializes its own empty state on startup.
+      if (was !== null) resetSessionQueryState();
     } else if (signedIn === true) {
       const peek = backend.peekMe();
       if (peek?.data.id) account.set(peek.data.id);

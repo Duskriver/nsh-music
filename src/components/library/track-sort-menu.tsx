@@ -1,11 +1,12 @@
 // The control above a playlist's tracks that picks their order and view.
 
 import { signal, Text, View } from "nsh";
-import { Button, Menu, MenuItem, MenuSeparator } from "nsh/base";
+import { Button, MenuSeparator } from "nsh/base";
+import { phoneLayout } from "../layout";
 import { t } from "../../i18n";
-import { focusRing, menuItem, popupSurface, terminal } from "../ui/controls";
+import { focusRing, popupSurface, terminal } from "../ui/controls";
 import { Icon, type IconColor } from "../ui/icons";
-import { menuPopupHidden, menuPopupLeaving, menuPopupStyle } from "../ui/menu";
+import { AppMenu, AppMenuItem, menuRow } from "../ui/app-menu";
 import { chooseSort, directionOf, setTrackView, sortLabel, TRACK_SORT_IDS, trackReversed, trackSort, trackView, type TrackView, viewLabel } from "./track-sort";
 
 const VIEW_IDS: readonly TrackView[] = ["compact", "list"];
@@ -34,25 +35,25 @@ export function TrackSortMenu() {
   const open = signal(false);
   const label = () => sortLabel(trackSort());
   return (
-    <View class={terminal ? "flex-row justify-end px-1" : "mx-3 flex-row justify-end px-3 pb-1"}>
-      <Menu
+    <View class={terminal ? "flex-row justify-end px-1" : phoneLayout() ? "shrink-0 flex-row" : "mx-3 flex-row justify-end px-3 pb-1"}>
+      <AppMenu
+        label={label()}
         open={open()}
-        onOpenChange={(e) => open.set(e.open)}
+        onOpenChange={open.set}
         placement="bottom"
         align="end"
         offset={6}
         popupClass={`w-48 ${popupSurface}`}
-        popupStyle={menuPopupStyle("bottom", "end")}
-        popupStartingStyle={menuPopupHidden("bottom", "end")}
-        popupEndingStyle={menuPopupLeaving("bottom", "end")}
-        trigger={
+        trigger={(drawer) => (
           <Button
+            onPress={drawer?.onPress}
+            accessibilityState={drawer?.accessibilityState}
             accessibilityLabel={spoken() ? t("sort.labelDir", { label: label(), direction: spoken() }) : t("sort.label", { label: label() })}
             selected={open()}
             class={
               terminal
                 ? "px-1 focus:bg-muted selected:bg-muted"
-                : `group h-7 flex-row items-center gap-1 rounded-(--radius-inset) px-2 transition duration-200 ease-out hover:bg-row-hover selected:bg-secondary motion-reduce:transition-none ${focusRing}`
+                : `group ${phoneLayout() ? "h-11 min-w-11 rounded-full bg-secondary px-3 active:bg-muted" : "h-7 rounded-(--radius-inset) px-2 hover:bg-row-hover"} flex-row items-center gap-1 transition duration-200 ease-out selected:bg-secondary motion-reduce:transition-none ${focusRing}`
             }
           >
             <Text class="text-xs font-medium text-muted-foreground group-hover:text-foreground">{terminal ? `${label()} ${arrow()}`.trim() : label()}</Text>
@@ -61,15 +62,15 @@ export function TrackSortMenu() {
               <Icon name="chevronDown" size={12} color="muted-foreground" />
             </If>
           </Button>
-        }
+        )}
       >
         <Heading label={t("sort.sortBy")} />
         {TRACK_SORT_IDS.map((id) => (
-          <MenuItem
+          <AppMenuItem
             onSelect={() => chooseSort(id)}
             checked={trackSort() === id}
             accessibilityLabel={trackSort() === id && spoken() ? t("sort.itemDir", { label: sortLabel(id), direction: spoken() }) : sortLabel(id)}
-            class={menuItem}
+            class={menuRow()}
           >
             <Text class="flex-1 text-sm text-popover-foreground">{sortLabel(id)}</Text>
             <If when={trackSort() === id}>
@@ -78,21 +79,21 @@ export function TrackSortMenu() {
             <If when={trackSort() === id && !terminal}>
               <Icon name="check" size={14} color="popover-foreground" />
             </If>
-          </MenuItem>
+          </AppMenuItem>
         ))}
         <If when={!terminal}>
           <MenuSeparator class="my-1 h-px bg-border" />
           <Heading label={t("sort.viewAs")} />
           {VIEW_IDS.map((id) => (
-            <MenuItem onSelect={() => setTrackView(id)} checked={trackView() === id} class={menuItem}>
+            <AppMenuItem onSelect={() => setTrackView(id)} checked={trackView() === id} class={menuRow()}>
               <Text class="flex-1 text-sm text-popover-foreground">{viewLabel(id)}</Text>
               <If when={trackView() === id}>
                 <Icon name="check" size={14} color="popover-foreground" />
               </If>
-            </MenuItem>
+            </AppMenuItem>
           ))}
         </If>
-      </Menu>
+      </AppMenu>
     </View>
   );
 }

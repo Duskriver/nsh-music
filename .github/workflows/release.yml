@@ -46,6 +46,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: release-${{ matrix.target }}
+          workspaces: native
 
       # Windows builds use Inno Setup 6 (`ISCC.exe`) so `nsh package` emits both the portable `.zip` and `-setup.exe`.
       - name: Ensure Inno Setup 6 (Windows)
@@ -68,26 +69,26 @@ jobs:
           if (-not $iscc) { throw 'ISCC.exe not found after installing Inno Setup 6' }
           "ISCC_PATH=$iscc" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
 
-      # The CLI of the commit Cargo.lock pins: the nightly prebuilt CLI while the tag still points there, otherwise one
+      # The CLI of the commit native/Cargo.lock pins: the nightly prebuilt CLI while the tag still points there, otherwise one
       # built from that commit (`nightly` moves every night).
       - name: Install the locked NSH CLI
         run: bash .github/install-nsh.sh
 
       # The hosts the CLI generates call the API of the commit it was built from, and the app's crate links the one
-      # Cargo.lock holds (see CONTRIBUTING.md). The nightly tag moves with NSH's main, so it can part from the lock:
-      # a release then stops (move the lock with `cargo update -p nsh-core --precise <nightly hash>` and tag again);
+      # native/Cargo.lock holds (see CONTRIBUTING.md). The nightly tag moves with NSH's main, so it can part from the lock:
+      # a release then stops (move the lock with `cargo update --manifest-path native/Cargo.toml -p nsh-core --precise <nightly hash>` and tag again);
       # a run by hand only warns. Checked in every job: the nightly can move between them.
       - name: Compare the CLI with the locked NSH
         run: |
           # Windows checkouts may end lines with CRLF.
           cli="$(nsh --version | tr -d '\r' | sed -n 's/.*(\([0-9a-f]\{7,\}\)[ )].*/\1/p')"
-          locked="$(tr -d '\r' < Cargo.lock | grep -A2 '^name = "nsh-core"$' | sed -n 's/^source = ".*#\([0-9a-f]*\)"$/\1/p')"
-          echo "nsh CLI: $cli, Cargo.lock: $locked"
+          locked="$(tr -d '\r' < native/Cargo.lock | grep -A2 '^name = "nsh-core"$' | sed -n 's/^source = ".*#\([0-9a-f]*\)"$/\1/p')"
+          echo "nsh CLI: $cli, native/Cargo.lock: $locked"
           [ -n "$cli" ] && [ -n "$locked" ] || { echo "::error::Could not read the CLI or the locked NSH commit."; exit 1; }
           case "$locked" in
             "$cli"*) ;;
             *)
-              message="The nightly nsh CLI ($cli) is not the NSH commit Cargo.lock holds ($locked); run cargo update -p nsh-core --precise <nightly hash>."
+              message="The nightly nsh CLI ($cli) is not the NSH commit native/Cargo.lock holds ($locked); run cargo update --manifest-path native/Cargo.toml -p nsh-core --precise <nightly hash>."
               if [ "$GITHUB_REF_TYPE" = tag ]; then echo "::error::$message"; exit 1; fi
               echo "::warning::$message" ;;
           esac
@@ -100,27 +101,27 @@ jobs:
           args=(--build "$GITHUB_RUN_NUMBER")
           [ "$GITHUB_REF_TYPE" != tag ] || args+=(--app-version "${GITHUB_REF_NAME#v}")
           out="$RUNNER_TEMP/out"
-          mkdir -p assets
+          mkdir -p release-assets
           nsh package --target "$TARGET" -o "$out" "${args[@]}"
           ls -l "$out"
           # The installers' archive, and the versioned one for the updater.
           case "$TARGET" in
-            linux) mv "$out/nsh-music.tar.gz" "assets/$ASSET"; mv "$out"/nsh-music-*.tar.gz assets/ ;;
+            linux) mv "$out/nsh-music.tar.gz" "release-assets/$ASSET"; mv "$out"/nsh-music-*.tar.gz release-assets/ ;;
             windows)
               # Assembled in the PowerShell step below so `.iss` and zip paths avoid MSYS path translation.
               ;;
             macos)
-              ditto -c -k --keepParent "$out/nsh-music.app" "assets/$ASSET"
+              ditto -c -k --keepParent "$out/nsh-music.app" "release-assets/$ASSET"
               dmg_dir="$RUNNER_TEMP/dmg"
               mkdir -p "$dmg_dir"
               cp -R "$out/nsh-music.app" "$dmg_dir/"
               ln -s /Applications "$dmg_dir/Applications"
-              hdiutil create -volname "NSH Music" -srcfolder "$dmg_dir" -ov -format UDZO "assets/nsh-music-macos-arm64.dmg"
+              hdiutil create -volname "NSH Music" -srcfolder "$dmg_dir" -ov -format UDZO "release-assets/nsh-music-macos-arm64.dmg"
               rm -rf "$dmg_dir"
-              mv "$out"/nsh-music-*.tar.gz assets/
+              mv "$out"/nsh-music-*.tar.gz release-assets/
               ;;
           esac
-          ls -l assets
+          ls -l release-assets
 
       - name: Assemble Windows setup and portable packages
         if: matrix.target == 'windows'
@@ -141,13 +142,13 @@ jobs:
           & $env:ISCC_PATH /Q "/O$out" $iss
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-          Move-Item -Force (Join-Path $out 'nsh-music-setup.exe') 'assets\nsh-music-windows-x86_64-setup.exe'
-          Get-ChildItem -Path $out -Filter 'nsh-music-*.zip' | Move-Item -Force -Destination 'assets\'
+          Move-Item -Force (Join-Path $out 'nsh-music-setup.exe') 'release-assets\nsh-music-windows-x86_64-setup.exe'
+          Get-ChildItem -Path $out -Filter 'nsh-music-*.zip' | Move-Item -Force -Destination 'release-assets\'
 
           # Ship the isolated launcher only inside the portable zip, keeping the installed copy clean.
           Copy-Item -Force 'scripts\nsh-music-portable.cmd' (Join-Path $out 'nsh-music\nsh-music-portable.cmd')
-          Compress-Archive -Path (Join-Path $out 'nsh-music') -DestinationPath (Join-Path 'assets' $env:ASSET) -Force
-          Get-ChildItem -Path 'assets' | Format-Table Name, Length -AutoSize
+          Compress-Archive -Path (Join-Path $out 'nsh-music') -DestinationPath (Join-Path 'release-assets' $env:ASSET) -Force
+          Get-ChildItem -Path 'release-assets' | Format-Table Name, Length -AutoSize
 
       - name: Verify the macOS package
         if: matrix.target == 'macos'
@@ -155,7 +156,7 @@ jobs:
           ASSET: ${{ matrix.asset }}
         run: |
           app="$RUNNER_TEMP/verify/nsh-music.app"
-          ditto -x -k "assets/$ASSET" "$RUNNER_TEMP/verify"
+          ditto -x -k "release-assets/$ASSET" "$RUNNER_TEMP/verify"
           executable=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$app/Contents/Info.plist")
           lipo "$app/Contents/MacOS/$executable" -verify_arch arm64
           codesign --verify --deep --strict "$app"
@@ -166,9 +167,9 @@ jobs:
           ASSET: ${{ matrix.asset }}
           INSTALLER: ${{ matrix.installer }}
         run: |
-          (cd assets && { command -v sha256sum > /dev/null && sha256sum "$ASSET" || shasum -a 256 "$ASSET"; } > sha256sums)
+          (cd release-assets && { command -v sha256sum > /dev/null && sha256sum "$ASSET" || shasum -a 256 "$ASSET"; } > sha256sums)
           python=python3; command -v python3 > /dev/null || python=python
-          (cd assets && exec "$python" -m http.server 8765 > /dev/null 2>&1) &
+          (cd release-assets && exec "$python" -m http.server 8765 > /dev/null 2>&1) &
           server=$!
           trap 'kill "$server" 2> /dev/null || true' EXIT
           sleep 2
@@ -180,7 +181,7 @@ jobs:
               test -f "$LOCALAPPDATA/Programs/nsh-music/nsh-music-portable.cmd"
               rm -rf "$LOCALAPPDATA/Programs/nsh-music"
               powershell -NoProfile -Command '
-                $p = Start-Process -FilePath "assets/nsh-music-windows-x86_64-setup.exe" -ArgumentList "/VERYSILENT","/SUPPRESSMSGBOXES","/NORESTART" -Wait -PassThru
+                $p = Start-Process -FilePath "release-assets/nsh-music-windows-x86_64-setup.exe" -ArgumentList "/VERYSILENT","/SUPPRESSMSGBOXES","/NORESTART" -Wait -PassThru
                 if ($p.ExitCode -ne 0) { exit $p.ExitCode }
               '
               test -f "$LOCALAPPDATA/Programs/nsh-music/nsh-music.exe"
@@ -210,12 +211,12 @@ jobs:
               test -x "$HOME/.local/bin/nsh-music"
               ls "$HOME"/.local/share/applications/*.desktop ;;
           esac
-          rm assets/sha256sums
+          rm release-assets/sha256sums
 
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.asset }}
-          path: assets/
+          path: release-assets/
           if-no-files-found: error
 
   publish:
@@ -234,12 +235,12 @@ jobs:
         run: bash .github/install-nsh.sh
       - uses: actions/download-artifact@v4
         with:
-          path: assets
+          path: release-assets
           merge-multiple: true
       # Release file names are lowercase (nsh names the updater's archives after the app, nsh-music-<version>-...).
       - name: Lowercase asset names
         run: |
-          cd assets
+          cd release-assets
           for f in *; do l=$(printf '%s' "$f" | tr '[:upper:]' '[:lower:]'); [ "$f" = "$l" ] || mv "$f" "$l"; done
           ls -l
       # The app fetches `releases/latest/download/latest.json` and the versioned archives it names (nsh/updater).
@@ -249,18 +250,18 @@ jobs:
           jq --arg version "$version" '.version = $version' nsh.json > "$RUNNER_TEMP/nsh.json"
           mv "$RUNNER_TEMP/nsh.json" nsh.json
           archives=()
-          for f in assets/nsh-music-"$version"-*.tar.gz assets/nsh-music-"$version"-*.zip; do
+          for f in release-assets/nsh-music-"$version"-*.tar.gz release-assets/nsh-music-"$version"-*.zip; do
             [ -f "$f" ] && archives+=("$f")
           done
           if [ ${#archives[@]} -gt 0 ]; then
-            nsh update-manifest "${archives[@]}" --out assets
+            nsh update-manifest "${archives[@]}" --out release-assets
           fi
       - name: Publish the release
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
-          cd assets
+          cd release-assets
           sha256sum * > sha256sums
           cat sha256sums
 

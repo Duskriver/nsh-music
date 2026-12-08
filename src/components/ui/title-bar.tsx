@@ -11,7 +11,7 @@
 
 import { type JSX, Text, View } from "nsh";
 import { isAvailable as hasWindow, titleBar } from "nsh/desktop";
-import { Logo } from "../../ui/logo";
+import { Logo } from "./logo";
 import { layout } from "../layout";
 import { terminal } from "./controls";
 

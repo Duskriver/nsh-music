@@ -28,6 +28,7 @@ export interface TranslationParams {
   "collection.kind.collection": Record<never, never>;
   "collection.kind.playlist": Record<never, never>;
   "collection.loginRequired": Record<never, never>;
+  "collection.shufflePlay": Record<never, never>;
   "collection.trackHeader.album": Record<never, never>;
   "collection.trackHeader.title": Record<never, never>;
   "dialogs.about.builtWithNsh": Record<never, never>;
@@ -65,7 +66,10 @@ export interface TranslationParams {
   "dialogs.signingIn.title": Record<never, never>;
   "home.error": Record<never, never>;
   "home.title": Record<never, never>;
+  "library.all": Record<never, never>;
+  "library.empty": Record<never, never>;
   "library.error": Record<never, never>;
+  "library.filter": Record<never, never>;
   "main.unavailable": Record<never, never>;
   "nav.back": Record<never, never>;
   "nav.closeWindow": Record<never, never>;
@@ -78,7 +82,6 @@ export interface TranslationParams {
   "nav.header": Record<never, never>;
   "nav.home": Record<never, never>;
   "nav.library": Record<never, never>;
-  "nav.liked": Record<never, never>;
   "nav.search": Record<never, never>;
   "nav.settings": Record<never, never>;
   "nav.yourLibrary": Record<never, never>;
@@ -144,6 +147,7 @@ export interface TranslationParams {
   "player.volume": Record<never, never>;
   "search.albums": Record<never, never>;
   "search.artists": Record<never, never>;
+  "search.clear": Record<never, never>;
   "search.emptyDetail": Record<never, never>;
   "search.emptyTitle": Record<never, never>;
   "search.error": Record<never, never>;
