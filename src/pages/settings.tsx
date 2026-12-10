@@ -93,9 +93,9 @@ const densityOptions = (): { value: TrackView; label: string }[] => [
 
 function appVersion(): string {
   try {
-    return Version.crateVersion() || "0.1.7";
+    return Version.crateVersion() || "0.1.8";
   } catch {
-    return "0.1.7";
+    return "0.1.8";
   }
 }
 

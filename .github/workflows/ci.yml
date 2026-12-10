@@ -50,7 +50,7 @@ jobs:
           cli_line="$(nsh --version | tr -d '\r')"
           cli_ver="$(printf '%s' "$cli_line" | sed -n 's/^nsh \([^ ]*\).*/\1/p')"
           cli_sha="$(printf '%s' "$cli_line" | sed -n 's/.*(\([0-9a-f]\{7,\}\)[ )].*/\1/p')"
-          lock_block="$(tr -d '\r' < native/Cargo.lock | awk '/^\[\[package\]\]$/{p=0} /^name = "nsh-core"$/{p=1} p{print} p && /^source = /{exit}')"
+          lock_block="$(awk '{sub(/\r$/, "")} /^\[\[package\]\]$/{p=0} /^name = "nsh-core"$/{p=1} p{print} p && /^source = /{exit}' native/Cargo.lock)"
           locked_ver="$(printf '%s\n' "$lock_block" | sed -n 's/^version = "\(.*\)"$/\1/p')"
           locked_sha="$(printf '%s\n' "$lock_block" | sed -n 's/^source = ".*#\([0-9a-f]*\)"$/\1/p')"
           echo "nsh CLI: $cli_ver (${cli_sha:-release}), native/Cargo.lock: $locked_ver (${locked_sha:-crates.io})"

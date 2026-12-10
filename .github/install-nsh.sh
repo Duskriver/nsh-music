@@ -10,7 +10,7 @@
 set -euo pipefail
 
 repository=longbridge/nsh
-lock_block="$(tr -d '\r' < native/Cargo.lock | awk '/^\[\[package\]\]$/{p=0} /^name = "nsh-core"$/{p=1} p{print} p && /^source = /{exit}')"
+lock_block="$(awk '{sub(/\r$/, "")} /^\[\[package\]\]$/{p=0} /^name = "nsh-core"$/{p=1} p{print} p && /^source = /{exit}' native/Cargo.lock)"
 lock_version="$(printf '%s\n' "$lock_block" | sed -n 's/^version = "\(.*\)"$/\1/p')"
 lock_source="$(printf '%s\n' "$lock_block" | sed -n 's/^source = "\(.*\)"$/\1/p')"
 
