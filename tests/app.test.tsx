@@ -267,7 +267,9 @@ test("mobile shelves and track rows share their gutter and a collection can shuf
   const sort = `${playlist} >> role:button[Sort tracks: Custom order]`;
   expect(app.layout(sort)?.height).toBe(44);
   await app.press(sort);
-  await app.press("role:menuitemcheckbox[Compact]");
+  const compact = "role:menuitemcheckbox[Compact]";
+  await app.press(compact);
+  await app.waitUntil(() => !app.shows(compact));
   await app.waitUntil(() => app.layout(track)?.height === 48);
   await app.press(`${playlist} >> role:button[Shuffle play]`);
   await app.waitFor("id:mini-player >> role:button[Pause]");
