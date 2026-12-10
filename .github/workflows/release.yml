@@ -235,7 +235,8 @@ jobs:
         run: |
           args=(--build "$GITHUB_RUN_NUMBER")
           [ -z "$RELEASE_TAG" ] || args+=(--app-version "${RELEASE_TAG#v}")
-          out="$RUNNER_TEMP/tui"
+          # Git Bash tar treats a drive-letter path as a remote archive name.
+          out=target/release-tui
           nsh package --target tui -o "$out" "${args[@]}"
           archive="$out/nsh-music.tar.gz"
           files=$(tar -tzf "$archive")
