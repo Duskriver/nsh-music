@@ -74,24 +74,31 @@ jobs:
       - name: Install the locked NSH CLI
         run: bash .github/install-nsh.sh
 
-      # The hosts the CLI generates call the API of the commit it was built from, and the app's crate links the one
-      # native/Cargo.lock holds (see CONTRIBUTING.md). The nightly tag moves with NSH's main, so it can part from the lock:
-      # a release then stops (move the lock with `cargo update --manifest-path native/Cargo.toml -p nsh-core --precise <nightly hash>` and tag again);
-      # a run by hand only warns. Checked in every job: the nightly can move between them.
+      # Verify the installed CLI matches native/Cargo.lock's nsh-core (version or Git commit).
       - name: Compare the CLI with the locked NSH
         run: |
           # Windows checkouts may end lines with CRLF.
-          cli="$(nsh --version | tr -d '\r' | sed -n 's/.*(\([0-9a-f]\{7,\}\)[ )].*/\1/p')"
-          locked="$(tr -d '\r' < native/Cargo.lock | grep -A2 '^name = "nsh-core"$' | sed -n 's/^source = ".*#\([0-9a-f]*\)"$/\1/p')"
-          echo "nsh CLI: $cli, native/Cargo.lock: $locked"
-          [ -n "$cli" ] && [ -n "$locked" ] || { echo "::error::Could not read the CLI or the locked NSH commit."; exit 1; }
-          case "$locked" in
-            "$cli"*) ;;
-            *)
-              message="The nightly nsh CLI ($cli) is not the NSH commit native/Cargo.lock holds ($locked); run cargo update --manifest-path native/Cargo.toml -p nsh-core --precise <nightly hash>."
-              if [ "$GITHUB_REF_TYPE" = tag ]; then echo "::error::$message"; exit 1; fi
-              echo "::warning::$message" ;;
-          esac
+          cli_line="$(nsh --version | tr -d '\r')"
+          cli_ver="$(printf '%s' "$cli_line" | sed -n 's/^nsh \([^ ]*\).*/\1/p')"
+          cli_sha="$(printf '%s' "$cli_line" | sed -n 's/.*(\([0-9a-f]\{7,\}\)[ )].*/\1/p')"
+          lock_block="$(tr -d '\r' < native/Cargo.lock | awk '/^\[\[package\]\]$/{p=0} /^name = "nsh-core"$/{p=1} p{print} p && /^source = /{exit}')"
+          locked_ver="$(printf '%s\n' "$lock_block" | sed -n 's/^version = "\(.*\)"$/\1/p')"
+          locked_sha="$(printf '%s\n' "$lock_block" | sed -n 's/^source = ".*#\([0-9a-f]*\)"$/\1/p')"
+          echo "nsh CLI: $cli_ver (${cli_sha:-release}), native/Cargo.lock: $locked_ver (${locked_sha:-crates.io})"
+          [ -n "$cli_ver" ] && [ -n "$locked_ver" ] || { echo "::error::Could not read the CLI or the locked NSH version."; exit 1; }
+          if [ -n "$locked_sha" ]; then
+            case "$locked_sha" in
+              "$cli_sha"*) ;;
+              *)
+                message="The nightly nsh CLI ($cli_sha) is not the NSH commit native/Cargo.lock holds ($locked_sha)."
+                if [ "$GITHUB_REF_TYPE" = tag ]; then echo "::error::$message"; exit 1; fi
+                echo "::warning::$message" ;;
+            esac
+          elif [ "$cli_ver" != "$locked_ver" ]; then
+            message="The nsh CLI ($cli_ver) does not match native/Cargo.lock's nsh-core ($locked_ver)."
+            if [ "$GITHUB_REF_TYPE" = tag ]; then echo "::error::$message"; exit 1; fi
+            echo "::warning::$message"
+          fi
 
       - name: Package
         env:

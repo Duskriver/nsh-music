@@ -19,8 +19,7 @@
       "height": 52
     }
   },
-  "rust": "native",
-  "minRuntime": "0.8.0",
+  "minRuntime": "0.9.0",
   "android": {
     "targetSdk": 36,
     "permissions": ["FOREGROUND_SERVICE", "FOREGROUND_SERVICE_MEDIA_PLAYBACK", "WAKE_LOCK", "POST_NOTIFICATIONS"],
@@ -33,6 +32,10 @@
     "github": "Duskriver/nsh-music"
   },
   "dependencies": {
+    "nsh-app-nsh-music": {
+      "path": "native",
+      "targets": ["macos", "windows", "linux", "ios", "android"]
+    },
     "nsh-icon-tabler": "^0.2.2",
     "nsh-icon": "^0.2.2"
   }

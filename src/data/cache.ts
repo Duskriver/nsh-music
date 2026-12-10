@@ -3,7 +3,7 @@
 // flashes on cached pages, stale entries revalidate silently in background via
 // `CacheUpdate` notifications, and `Storage` holds no cached pages.
 
-import { type Accessor, resource, type Signal, signal, Storage, untracked } from "nsh";
+import { type Accessor, computed, resource, type Signal, signal, Storage, untracked } from "nsh";
 import type { Backend, CacheEntryKind, CacheStats, CacheUpdate, CachedValue } from "../backend/types";
 import { backend } from "../state/engine";
 
@@ -11,7 +11,7 @@ export const GIB = 1024 * 1024 * 1024;
 export const MIB = 1024 * 1024;
 export const KIB = 1024;
 
-export const AUDIO_CACHE_DEFAULT_GIB = 1;
+export const AUDIO_CACHE_DEFAULT_GIB = 0.5;
 export const AUDIO_CACHE_MAX_GIB = 8;
 export const AUDIO_CACHE_STEP_GIB = 0.5;
 export const META_CACHE_LIMIT_BYTES = 64 * MIB;
@@ -158,44 +158,50 @@ export function nativeQuery<T>(options: NativeQueryOptions<T>): CachedQuery<T> {
   const revalidator = options.revalidator ?? backend;
   const revOf = options.revision ?? cacheRevision;
   let forceNextKey: string | null = null;
-
-  const loaded = resource(
-    () => {
-      const s = source();
-      if (!s) return null;
-      const ek = target(s.key);
-      return { key: s.key, epoch: s.epoch, rev: revOf(ek.kind, ek.key)() };
-    },
-    async (s) => {
-      const force = forceNextKey === s.key;
-      forceNextKey = null;
-      if (!force) {
-        const hit = peek(s.key);
-        if (hit) {
-          if (!hit.fresh) {
-            const ek = target(s.key);
-            void revalidator.revalidate(ek.kind, ek.key || null).catch((error) => {
-              console.warn("nsh-music: background revalidate failed:", String(error));
-            });
-          }
-          return { key: s.key, epoch: s.epoch, rev: s.rev, v: hit.data };
-        }
-      }
-      const v = await fetcher(s.key, force);
-      return { key: s.key, epoch: s.epoch, rev: s.rev, v };
-    },
-  );
-
-  const data = (): T | undefined => {
+  const current = computed(() => {
     const s = source();
-    if (!s) return undefined;
+    if (!s) return null;
     const ek = target(s.key);
     const rev = revOf(ek.kind, ek.key)();
+    let cached: CachedValue<T> | null | undefined;
+    return {
+      key: s.key,
+      epoch: s.epoch,
+      rev,
+      peek: () => {
+        if (cached === undefined) cached = untracked(() => peek(s.key));
+        return cached;
+      },
+    };
+  });
+
+  const loaded = resource(current, async (s) => {
+    const force = forceNextKey === s.key;
+    forceNextKey = null;
+    if (!force) {
+      const hit = s.peek();
+      if (hit) {
+        if (!hit.fresh) {
+          const ek = target(s.key);
+          void revalidator.revalidate(ek.kind, ek.key || null).catch((error) => {
+            console.warn("nsh-music: background revalidate failed:", String(error));
+          });
+        }
+        return { key: s.key, epoch: s.epoch, rev: s.rev, v: hit.data };
+      }
+    }
+    const v = await fetcher(s.key, force);
+    return { key: s.key, epoch: s.epoch, rev: s.rev, v };
+  });
+
+  const data = (): T | undefined => {
+    const s = current();
+    if (!s) return undefined;
     const fresh = loaded();
-    if (fresh && fresh.key === s.key && fresh.epoch === s.epoch && fresh.rev === rev) {
+    if (fresh && fresh.key === s.key && fresh.epoch === s.epoch && fresh.rev === s.rev) {
       return fresh.v;
     }
-    return peek(s.key)?.data;
+    return s.peek()?.data;
   };
 
   const busy = () => {

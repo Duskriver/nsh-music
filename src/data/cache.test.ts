@@ -29,13 +29,17 @@ async function until(condition: () => boolean, timeout = 2000) {
 }
 
 test("fresh synchronous peek skips both fetcher and revalidate", async () => {
+  let peeks = 0;
   let fetches = 0;
   let revalidates = 0;
   const source = signal<QuerySource | null>({ key: "home", epoch: 0 });
 
   const query = nativeQuery<{ greeting: string }>({
     source,
-    peek: () => ({ data: { greeting: "cached-fresh" }, fresh: true }),
+    peek: () => {
+      peeks += 1;
+      return { data: { greeting: "cached-fresh" }, fresh: true };
+    },
     target: () => ({ kind: "home", key: "" }),
     fetcher: async () => {
       fetches += 1;
@@ -50,7 +54,9 @@ test("fresh synchronous peek skips both fetcher and revalidate", async () => {
 
   expect(query.data()).toEqual({ greeting: "cached-fresh" });
   expect(query.loading()).toBe(false);
+  expect(query.data()).toEqual({ greeting: "cached-fresh" });
   await tick(20);
+  expect(peeks).toBe(1);
   expect(fetches).toBe(0);
   expect(revalidates).toBe(0);
 });
@@ -96,12 +102,16 @@ test("stale peek shows at once, revalidates once, and updates silently on CacheU
 
 test("cache miss fetches cleanly and manual refetch passes force=true", async () => {
   let cached: { greeting: string } | null = null;
+  let peeks = 0;
   const calls: Array<{ key: string; force: boolean }> = [];
   const source = signal<QuerySource | null>({ key: "home", epoch: 0 });
 
   const query = nativeQuery<{ greeting: string }>({
     source,
-    peek: () => (cached ? { data: cached, fresh: true } : null),
+    peek: () => {
+      peeks += 1;
+      return cached ? { data: cached, fresh: true } : null;
+    },
     target: () => ({ kind: "home", key: "" }),
     revision: (kind, key) => cacheRevision(kind, key),
     fetcher: async (key, force) => {
@@ -116,6 +126,7 @@ test("cache miss fetches cleanly and manual refetch passes force=true", async ()
   expect(query.data()).toBeUndefined();
   expect(query.loading()).toBe(true);
   await until(() => query.data()?.greeting === "loaded-once");
+  expect(peeks).toBe(1);
   expect(calls).toEqual([{ key: "home", force: false }]);
 
   query.refetch();

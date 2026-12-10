@@ -692,7 +692,7 @@ test("settings opens from the user menu and shortcut, and updates preferences", 
   await app.press("role:button[Clear audio]");
   await app.waitFor("Audio cache is empty.");
   expect(app.enabled("role:button[Clear audio]")).toBe(false);
-  expect(app.accessibility("role:adjustable[Audio cache limit]")?.description).toBe("0 B used · 1 GB limit");
+  expect(app.accessibility("role:adjustable[Audio cache limit]")?.description).toBe("0 B used · 0.5 GB limit");
 
   await app.waitFor("role:button[Clear data]");
   expect(app.enabled("role:button[Clear data]")).toBe(true);

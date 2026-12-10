@@ -34,12 +34,12 @@ pub const META_CACHE_LIMIT_BYTES: u64 = 24 * 1024 * 1024;
 /// Built-in metadata and lyrics cache budget (64 MiB).
 #[cfg(not(target_os = "android"))]
 pub const META_CACHE_LIMIT_BYTES: u64 = 64 * 1024 * 1024;
-/// Default user-configurable audio disk cache budget (256 MiB on Android, 1 GiB on desktop).
+/// Default user-configurable audio disk cache budget (256 MiB).
 #[cfg(target_os = "android")]
 pub const DEFAULT_AUDIO_CACHE_LIMIT_BYTES: u64 = 256 * 1024 * 1024;
-/// Default user-configurable audio disk cache budget (1 GiB).
+/// Default user-configurable audio disk cache budget (512 MiB).
 #[cfg(not(target_os = "android"))]
-pub const DEFAULT_AUDIO_CACHE_LIMIT_BYTES: u64 = 1024 * 1024 * 1024;
+pub const DEFAULT_AUDIO_CACHE_LIMIT_BYTES: u64 = 512 * 1024 * 1024;
 /// Maximum user-configurable audio disk cache budget (8 GiB).
 pub const MAX_AUDIO_CACHE_LIMIT_BYTES: u64 = 8 * 1024 * 1024 * 1024;
 
@@ -313,7 +313,7 @@ impl CacheStore {
             let cleaner = Arc::clone(&store);
             let _ = std::thread::Builder::new()
                 .name("nsh-music-cache-gc".into())
-                .spawn(move || cleaner.cleanup_orphan_audio_files());
+                .spawn(move || cleaner.maintain_audio_cache());
         }
 
         store
@@ -896,7 +896,8 @@ impl CacheStore {
             return None;
         }
         let seq = self.part_seq.fetch_add(1, Ordering::Relaxed);
-        let file_name = format!("{track_id}_{}_{tag}_{seq}.part", quality.as_str());
+        let pid = std::process::id();
+        let file_name = format!("{track_id}_{}_{tag}_{pid}_{seq}.part", quality.as_str());
         let path = self.audio_dir.join(&file_name);
         self.active_parts.lock().unwrap().insert(file_name.clone());
         Some(PartGuard {
@@ -1196,11 +1197,14 @@ impl CacheStore {
         self.publish_stats(conn);
     }
 
-    fn cleanup_orphan_audio_files(&self) {
+    fn maintain_audio_cache(&self) {
         if !self.audio_disk_enabled {
             return;
         }
         let conn = self.conn.lock().unwrap();
+        // An upgrade can lower the default without changing a saved preference.
+        self.evict_audio_locked(&conn, self.audio_limit_bytes(), None);
+        self.publish_stats(&conn);
         let known: HashSet<String> = {
             let mut stmt = match conn.prepare("SELECT file_name FROM audio_entries") {
                 Ok(s) => s,
@@ -1551,6 +1555,51 @@ mod tests {
         assert_eq!(recovered.stats().meta_count, 0.0);
 
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn startup_applies_the_default_limit_to_an_existing_audio_cache() {
+        let dir = test_dir("default-audio-limit");
+        let store = CacheStore::open(&dir);
+        let track_size = DEFAULT_AUDIO_CACHE_LIMIT_BYTES;
+        store.set_audio_limit_bytes(2 * track_size).unwrap();
+
+        for id in ["11", "22"] {
+            let quality = AudioQuality::default();
+            let part = store.begin_audio_part(id, quality, "test").unwrap();
+            let part_path = part.path().to_path_buf();
+            fs::File::create(&part_path).unwrap().set_len(track_size).unwrap();
+            store.commit_audio(
+                part,
+                CommitAudioRequest {
+                    track_id: id.into(),
+                    requested_quality: quality,
+                    actual_tier: "standard".into(),
+                    ext: "mp3".into(),
+                    mime_type: "audio/mpeg".into(),
+                    part_path,
+                    byte_len: track_size,
+                    clear_gen: store.audio_clear_gen(),
+                },
+            ).unwrap();
+        }
+
+        let reopened = CacheStore::open(&dir);
+        reopened.maintain_audio_cache();
+        assert_eq!(reopened.stats().audio_bytes, (2 * track_size) as f64);
+
+        // Simulate an existing cache from an installation using the old default.
+        {
+            let conn = reopened.conn.lock().unwrap();
+            conn.execute("DELETE FROM settings WHERE key = ?1", [AUDIO_LIMIT_SETTING_KEY]).unwrap();
+            conn.execute("UPDATE audio_entries SET last_accessed_at = 0 WHERE track_id = '11'", []).unwrap();
+        }
+        let upgraded = CacheStore::open(&dir);
+        upgraded.maintain_audio_cache();
+        assert_eq!(upgraded.stats().audio_bytes, track_size as f64);
+        assert!(!upgraded.has_audio("11", AudioQuality::default()));
+        assert!(upgraded.has_audio("22", AudioQuality::default()));
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

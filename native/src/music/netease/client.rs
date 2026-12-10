@@ -50,7 +50,7 @@ const STREAM_TTL: Duration = Duration::from_secs(600);
 const TRACK_CACHE_MAX: usize = 2000;
 const STREAM_PREBUFFER_BYTES: usize = 32 * 1024;
 const STREAM_CHUNK_BYTES: usize = 32 * 1024;
-const STREAM_MEMORY_BYTES: usize = 512 * 1024;
+const STREAM_MEMORY_BYTES: usize = 256 * 1024;
 const PLAYLIST_PREVIEW_LIMIT: usize = 1000;
 const SONG_DETAIL_BATCH: usize = 400;
 const SONG_DETAIL_CONCURRENCY: usize = 4;
@@ -134,12 +134,28 @@ pub(super) enum DownloadOutcome {
     Cancelled,
 }
 
+trait StreamIo: Read + Write + Seek {}
+impl<T: Read + Write + Seek> StreamIo for T {}
+
+enum StreamStorage {
+    CacheFile(fs::File),
+    Spool(tempfile::SpooledTempFile),
+}
+
+impl StreamStorage {
+    fn io(&mut self) -> &mut dyn StreamIo {
+        match self {
+            Self::CacheFile(file) => file,
+            Self::Spool(spool) => spool,
+        }
+    }
+}
+
 struct StreamBufferInner {
-    data: tempfile::SpooledTempFile,
+    data: Option<StreamStorage>,
     downloaded: u64,
     eof: bool,
     error: Option<EngineError>,
-    cancelled: bool,
     total_len: Option<u64>,
 }
 
@@ -160,14 +176,17 @@ impl Drop for StallGuard<'_> {
 }
 
 impl StreamBuffer {
-    fn new(total_len: Option<u64>, directory: PathBuf) -> Arc<Self> {
+    fn new(total_len: Option<u64>, directory: PathBuf, cache_file: Option<fs::File>) -> Arc<Self> {
+        let data = cache_file.map_or_else(
+            || StreamStorage::Spool(tempfile::spooled_tempfile_in(STREAM_MEMORY_BYTES, &directory)),
+            StreamStorage::CacheFile,
+        );
         Arc::new(StreamBuffer {
             inner: Mutex::new(StreamBufferInner {
-                data: tempfile::spooled_tempfile_in(STREAM_MEMORY_BYTES, &directory),
+                data: Some(data),
                 downloaded: 0,
                 eof: false,
                 error: None,
-                cancelled: false,
                 total_len,
             }),
             directory,
@@ -178,9 +197,7 @@ impl StreamBuffer {
 
     fn cancel(&self) {
         let mut inner = self.inner.lock().unwrap();
-        if !inner.cancelled {
-            inner.cancelled = true;
-            inner.data = tempfile::spooled_tempfile_in(STREAM_MEMORY_BYTES, &self.directory);
+        if inner.data.take().is_some() {
             self.stalled.store(false, Ordering::Release);
             self.cvar.notify_all();
         }
@@ -191,23 +208,38 @@ impl StreamBuffer {
     }
 
     fn is_cancelled(&self) -> bool {
-        self.inner.lock().unwrap().cancelled
+        self.inner.lock().unwrap().data.is_none()
     }
 
-    fn push_chunk(&self, chunk: &[u8]) -> io::Result<()> {
+    fn push_chunk(&self, chunk: &[u8]) -> io::Result<bool> {
         let mut inner = self.inner.lock().unwrap();
-        if inner.cancelled {
-            return Ok(());
-        }
         let end = inner.downloaded;
-        if !inner.data.is_rolled() && end + chunk.len() as u64 > STREAM_MEMORY_BYTES as u64 {
+        let Some(data) = inner.data.as_mut() else { return Ok(false) };
+        if matches!(data, StreamStorage::Spool(spool) if !spool.is_rolled())
+            && end + chunk.len() as u64 > STREAM_MEMORY_BYTES as u64
+        {
             fs::create_dir_all(&self.directory)?;
         }
-        inner.data.seek(SeekFrom::Start(end))?;
-        inner.data.write_all(chunk)?;
+        let file = data.io();
+        if let Err(error) = file.seek(SeekFrom::Start(end)).and_then(|_| file.write_all(chunk)) {
+            let StreamStorage::CacheFile(file) = data else { return Err(error) };
+            // Keep playback alive if cache writes fail but a scratch buffer is available.
+            let mut spool = tempfile::spooled_tempfile_in(STREAM_MEMORY_BYTES, &self.directory);
+            if end + chunk.len() as u64 > STREAM_MEMORY_BYTES as u64 {
+                fs::create_dir_all(&self.directory)?;
+                spool.roll()?;
+            }
+            file.seek(SeekFrom::Start(0))?;
+            if io::copy(&mut file.take(end), &mut spool)? != end {
+                return Err(error);
+            }
+            spool.write_all(chunk)?;
+            *data = StreamStorage::Spool(spool);
+        }
+        let cache_backed = matches!(data, StreamStorage::CacheFile(_));
         inner.downloaded += chunk.len() as u64;
         self.cvar.notify_all();
-        Ok(())
+        Ok(cache_backed)
     }
 
     fn finish_eof(&self) {
@@ -226,7 +258,7 @@ impl StreamBuffer {
         let mut inner = self.inner.lock().unwrap();
         loop {
             let wait = limits.remaining(Duration::from_millis(50))?;
-            if inner.cancelled {
+            if inner.data.is_none() {
                 return Err(EngineError::new(ErrorCode::Internal, "音频加载已取消"));
             }
             if let Some(error) = &inner.error {
@@ -259,11 +291,11 @@ impl StreamCancelHandle {
 
     pub(super) fn download_error(&self) -> Option<EngineError> {
         let state = self.buffer.inner.lock().unwrap();
-        if state.cancelled { None } else { state.error.clone() }
+        if state.data.is_none() { None } else { state.error.clone() }
     }
 }
 
-/// A seekable HTTP stream that spills to a temporary file past its memory budget.
+/// A seekable HTTP stream backed by the cache part or a bounded temporary spool.
 pub struct ProgressiveStreamReader {
     buffer: Arc<StreamBuffer>,
     pos: u64,
@@ -276,13 +308,13 @@ impl Read for ProgressiveStreamReader {
         }
         let mut inner = self.buffer.inner.lock().unwrap();
         loop {
-            if inner.cancelled {
-                return Ok(0);
-            }
-            if self.pos < inner.downloaded {
-                let n = (inner.downloaded - self.pos).min(buf.len() as u64) as usize;
-                inner.data.seek(SeekFrom::Start(self.pos))?;
-                inner.data.read_exact(&mut buf[..n])?;
+            let downloaded = inner.downloaded;
+            let Some(data) = inner.data.as_mut() else { return Ok(0) };
+            if self.pos < downloaded {
+                let n = (downloaded - self.pos).min(buf.len() as u64) as usize;
+                let file = data.io();
+                file.seek(SeekFrom::Start(self.pos))?;
+                file.read_exact(&mut buf[..n])?;
                 self.pos += n as u64;
                 return Ok(n);
             }
@@ -312,12 +344,12 @@ impl Seek for ProgressiveStreamReader {
                 let end = if let Some(total) = inner.total_len {
                     total
                 } else {
-                    while !inner.eof && !inner.cancelled && inner.error.is_none() {
+                    while !inner.eof && inner.data.is_some() && inner.error.is_none() {
                         self.buffer.stalled.store(true, Ordering::Release);
                         let _guard = StallGuard(&self.buffer.stalled);
                         inner = self.buffer.cvar.wait(inner).unwrap();
                     }
-                    if inner.cancelled {
+                    if inner.data.is_none() {
                         return Err(io::Error::new(io::ErrorKind::BrokenPipe, "stream cancelled"));
                     }
                     if let Some(ref err) = inner.error {
@@ -1359,12 +1391,15 @@ impl NetEaseClient {
         self.song_details_with_fallback(ids, &[], generation, RequestLimits::default())
     }
 
-    fn fetch_song_detail_batch(&self, chunk: &[u64], generation: u64, limits: RequestLimits<'_>) -> Result<Value, EngineError> {
+    fn fetch_song_detail_batch(
+        &self, chunk: &[u64], generation: u64, limits: RequestLimits<'_>,
+    ) -> Result<SongDetailBatch, EngineError> {
         let c_arr: Vec<Value> = chunk.iter().map(|num| json!({ "id": num })).collect();
         let mut params = HashMap::new();
         let c_str = serde_json::to_string(&c_arr).unwrap_or_default();
         params.insert("c", json!(c_str));
-        self.request_for_session_with_limits("/api/v3/song/detail", &params, true, generation, limits)
+        let response = self.request_for_session_with_limits("/api/v3/song/detail", &params, true, generation, limits)?;
+        Ok(SongDetailBatch::from_response(&response))
     }
 
     fn song_details_with_fallback(
@@ -1380,19 +1415,20 @@ impl NetEaseClient {
         }
 
         // Deduplicate numeric IDs for batching while preserving the full `ids` order below.
-        let mut seen_req = HashSet::with_capacity(ids.len());
-        let unique_nums: Vec<u64> = ids
-            .iter()
-            .filter_map(|id| id.parse::<u64>().ok())
-            .filter(|&num| seen_req.insert(num))
-            .collect();
+        let unique_nums: Vec<u64> = {
+            let mut seen = HashSet::with_capacity(ids.len());
+            ids.iter()
+                .filter_map(|id| id.parse::<u64>().ok())
+                .filter(|&num| seen.insert(num))
+                .collect()
+        };
 
         let chunks: Vec<&[u64]> = unique_nums.chunks(SONG_DETAIL_BATCH).collect();
-        let batch_results: Vec<Result<Value, EngineError>> = if chunks.len() <= 1 {
+        let batch_results: Vec<Result<SongDetailBatch, EngineError>> = if chunks.len() <= 1 {
             chunks.into_iter().map(|c| self.fetch_song_detail_batch(c, generation, limits)).collect()
         } else {
             let next_idx = AtomicUsize::new(0);
-            let slots: Vec<Mutex<Option<Result<Value, EngineError>>>> =
+            let slots: Vec<Mutex<Option<Result<SongDetailBatch, EngineError>>>> =
                 (0..chunks.len()).map(|_| Mutex::new(None)).collect();
             let workers = chunks.len().min(SONG_DETAIL_CONCURRENCY);
             std::thread::scope(|scope| {
@@ -1419,29 +1455,15 @@ impl NetEaseClient {
                 .collect()
         };
 
-        let mut songs_by_id: HashMap<String, Value> = HashMap::with_capacity(unique_nums.len());
-        let mut privs_by_id: HashMap<String, (i64, i64)> = HashMap::with_capacity(unique_nums.len());
-        for res in batch_results {
-            let mut res = res?;
-            if let Some(privs) = res.get("privileges").and_then(Value::as_array) {
-                for p in privs {
-                    if let Some(id) = p.get("id").and_then(value_id_str) {
-                        let st = p.get("st").and_then(Value::as_i64).unwrap_or(0);
-                        let pl = p.get("pl").and_then(Value::as_i64).unwrap_or(0);
-                        privs_by_id.insert(id, (st, pl));
-                    }
-                }
-            }
-            if let Some(Value::Array(songs)) = res.as_object_mut().and_then(|obj| obj.remove("songs")) {
-                for s in songs {
-                    if let Some(id) = s.get("id").and_then(value_id_str) {
-                        songs_by_id.insert(id, s);
-                    }
-                }
-            }
+        let mut songs_by_id = HashMap::with_capacity(unique_nums.len());
+        let mut playable_by_id = HashMap::with_capacity(unique_nums.len());
+        for batch in batch_results {
+            let batch = batch?;
+            songs_by_id.extend(batch.tracks);
+            playable_by_id.extend(batch.playable);
         }
 
-        let tracks = build_tracks_from_details(ids, &songs_by_id, &privs_by_id, originals);
+        let tracks = build_tracks_from_details(ids, songs_by_id, &playable_by_id, originals);
         limits.remaining(API_TIMEOUT)?;
         let _session = self.lock_session(generation)?;
         if self.cache.meta_gen() == meta_gen {
@@ -2932,10 +2954,37 @@ fn unavailable_track(id_str: &str) -> Track {
     }
 }
 
+/// Compact each response before retaining it alongside other batches.
+struct SongDetailBatch {
+    tracks: Vec<(String, Track)>,
+    playable: Vec<(String, bool)>,
+}
+
+impl SongDetailBatch {
+    fn from_response(response: &Value) -> Self {
+        let tracks = response["songs"].as_array().into_iter().flatten()
+            .filter_map(|song| {
+                let id = song.get("id").and_then(value_id_str)?;
+                let track = track_from_json(&id, song, false);
+                Some((id, track))
+            })
+            .collect();
+        let playable = response["privileges"].as_array().into_iter().flatten()
+            .filter_map(|privilege| {
+                let id = privilege.get("id").and_then(value_id_str)?;
+                let st = privilege.get("st").and_then(Value::as_i64).unwrap_or(0);
+                let pl = privilege.get("pl").and_then(Value::as_i64).unwrap_or(0);
+                Some((id, st >= 0 && pl > 0))
+            })
+            .collect();
+        Self { tracks, playable }
+    }
+}
+
 fn build_tracks_from_details(
     ids: &[String],
-    songs_by_id: &HashMap<String, Value>,
-    privs_by_id: &HashMap<String, (i64, i64)>,
+    mut songs_by_id: HashMap<String, Track>,
+    playable_by_id: &HashMap<String, bool>,
     originals: &[Value],
 ) -> Vec<Track> {
     let fallback_by_id: HashMap<String, &Value> = originals
@@ -2943,19 +2992,26 @@ fn build_tracks_from_details(
         .filter_map(|s| s.get("id").and_then(value_id_str).map(|id| (id, s)))
         .collect();
 
-    let mut seen_uids = HashSet::with_capacity(ids.len());
-    let mut tracks = Vec::with_capacity(ids.len());
+    let mut first_by_id = HashMap::<&str, usize>::with_capacity(ids.len());
+    let mut tracks: Vec<Track> = Vec::with_capacity(ids.len());
     for (idx, raw_id) in ids.iter().enumerate() {
-        let mut track = if let Some(s) = songs_by_id.get(raw_id) {
-            track_from_json(raw_id, s, privs_by_id.get(raw_id).copied(), false)
+        if let Some(&first) = first_by_id.get(raw_id.as_str()) {
+            let mut track = tracks[first].clone();
+            track.uid = format!("{raw_id}#{idx}");
+            tracks.push(track);
+            continue;
+        }
+        first_by_id.insert(raw_id, idx);
+        let track = if let Some(mut track) = songs_by_id.remove(raw_id) {
+            if let Some(&playable) = playable_by_id.get(raw_id) {
+                track.playable = playable;
+            }
+            track
         } else if let Some(s) = fallback_by_id.get(raw_id) {
-            track_from_json(raw_id, s, None, true)
+            track_from_json(raw_id, s, true)
         } else {
             unavailable_track(raw_id)
         };
-        if !seen_uids.insert(raw_id.clone()) {
-            track.uid = format!("{raw_id}#{idx}");
-        }
         tracks.push(track);
     }
     tracks
@@ -2992,12 +3048,7 @@ fn first_track_cover(tracks: &[Track]) -> String {
         .unwrap_or_default()
 }
 
-fn track_from_json(
-    id_str: &str,
-    s: &Value,
-    priv_entry: Option<(i64, i64)>,
-    force_unavailable: bool,
-) -> Track {
+fn track_from_json(id_str: &str, s: &Value, force_unavailable: bool) -> Track {
     let name = s
         .get("name")
         .and_then(Value::as_str)
@@ -3039,8 +3090,6 @@ fn track_from_json(
 
     let playable = if force_unavailable {
         false
-    } else if let Some((st, pl)) = priv_entry {
-        st >= 0 && pl > 0
     } else if let Some(p) = s.get("privilege") {
         let st = p.get("st").and_then(Value::as_i64).unwrap_or(0);
         let pl = p.get("pl").and_then(Value::as_i64).unwrap_or(0);
@@ -3382,11 +3431,6 @@ impl NetEaseClient {
         let hint = audio_hint_from_url_or_mime(stream_url, mime_type.as_deref());
         let playback_dir = self.cache.playback_dir()
             .unwrap_or_else(|| self.session_file.with_file_name("playback"));
-        let buffer = StreamBuffer::new(total_len, playback_dir);
-        let cancel = StreamCancelHandle { buffer: Arc::clone(&buffer) };
-        let bg_buffer = Arc::clone(&buffer);
-        let mut body_reader = resp.into_body().into_reader();
-
         let cache = Arc::clone(&self.cache);
         let audio_limit = cache.audio_limit_bytes();
         let (track_uri, selection, actual_tier) = cache_target;
@@ -3400,9 +3444,19 @@ impl NetEaseClient {
                 return None;
             }
             let part = cache.begin_audio_part(track_id, selection.quality, "play")?;
-            let writer = BufWriter::new(fs::File::create(part.path()).ok()?);
-            Some((track_id.to_string(), actual_tier.to_string(), writer, part))
+            let file = fs::OpenOptions::new().read(true).write(true).create_new(true).open(part.path()).ok()?;
+            Some((file, (track_id.to_string(), actual_tier.to_string(), part)))
         })();
+        let (cache_file, disk_job) = match disk_job {
+            Some((file, job)) => (Some(file), Some(job)),
+            None => (None, None),
+        };
+        // Playback keeps the same open file across promotion or unlinking when
+        // the cache quota changes. Only downloads without a part need a spool.
+        let buffer = StreamBuffer::new(total_len, playback_dir, cache_file);
+        let cancel = StreamCancelHandle { buffer: Arc::clone(&buffer) };
+        let bg_buffer = Arc::clone(&buffer);
+        let mut body_reader = resp.into_body().into_reader();
         let url_hint = hint.clone();
         let mime_for_commit = mime_type.clone().unwrap_or_default();
 
@@ -3459,15 +3513,14 @@ impl NetEaseClient {
                             if disk_job.is_some() && !fits_cache(read_total) {
                                 disk_job = None;
                             }
-                            if let Err(err) = bg_buffer.push_chunk(&chunk[..n]) {
-                                break DownloadOutcome::Failed(EngineError::new(
-                                    ErrorCode::Internal, format!("写入音频播放缓冲失败: {err}"),
-                                ));
-                            }
-                            if let Some((_, _, ref mut writer, _)) = disk_job
-                                && writer.write_all(&chunk[..n]).is_err()
-                            {
-                                disk_job = None;
+                            match bg_buffer.push_chunk(&chunk[..n]) {
+                                Ok(true) => {}
+                                Ok(false) => disk_job = None,
+                                Err(err) => {
+                                    break DownloadOutcome::Failed(EngineError::new(
+                                        ErrorCode::Internal, format!("写入音频播放缓冲失败: {err}"),
+                                    ));
+                                }
                             }
                         }
                         Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
@@ -3486,17 +3539,14 @@ impl NetEaseClient {
                     bg_buffer.finish_error(error.clone());
                 }
                 if matches!(outcome, DownloadOutcome::Complete) && !cancelled() && fits_cache(read_total) {
-                    if let Some((track_id, actual_tier, mut writer, part)) = disk_job {
-                        let complete = writer.flush().is_ok();
-                        drop(writer);
-                        if complete {
-                            let part_path = part.path().to_path_buf();
-                            let ext = sniffed_ext
-                                .map(ToString::to_string)
-                                .or(url_hint)
-                                .unwrap_or_else(|| "mp3".to_string());
-                            if validate_audio_part(&part_path, read_total, &ext)
-                                && let Err(err) = cache.commit_audio_if(
+                    if let Some((track_id, actual_tier, part)) = disk_job.take() {
+                        let part_path = part.path().to_path_buf();
+                        let ext = sniffed_ext
+                            .map(ToString::to_string)
+                            .or(url_hint)
+                            .unwrap_or_else(|| "mp3".to_string());
+                        if validate_audio_part(&part_path, read_total, &ext)
+                            && let Err(err) = cache.commit_audio_if(
                                 part,
                                 CommitAudioRequest {
                                     track_id,
@@ -3509,14 +3559,13 @@ impl NetEaseClient {
                                     clear_gen,
                                 },
                                 &cancelled,
-                            ) {
-                                log::warn!("failed to commit audio cache entry: {err}");
-                            }
+                            )
+                        {
+                            log::warn!("failed to commit audio cache entry: {err}");
                         }
                     }
-                } else {
-                    drop(disk_job);
                 }
+                drop(disk_job);
 
                 if let Some(cb) = on_done.take() {
                     cb(outcome);
@@ -4280,6 +4329,10 @@ mod tests {
 
             let audio_dir = root.join("cache/audio");
             assert!(fs::read_dir(&audio_dir).unwrap().next().is_some());
+            assert!(matches!(
+                &stream.reader.buffer.inner.lock().unwrap().data,
+                Some(StreamStorage::CacheFile(_))
+            ));
             client.cache.set_audio_limit_bytes(next_limit).unwrap();
             advance.send(()).unwrap();
             let mut received = vec![0; STREAM_CHUNK_BYTES * 2];
@@ -4292,6 +4345,10 @@ mod tests {
             assert_eq!(stream.reader.read_to_end(&mut received).unwrap(), STREAM_CHUNK_BYTES);
             assert!(complete.recv_timeout(Duration::from_secs(2)).unwrap());
             assert_eq!(client.cache.has_audio("42", selection.quality), next_limit >= total);
+            stream.reader.seek(SeekFrom::Start(0)).unwrap();
+            let mut signature = [0; 4];
+            stream.reader.read_exact(&mut signature).unwrap();
+            assert_eq!(&signature, b"RIFF");
             drop(client);
             let _ = fs::remove_dir_all(root);
         }
@@ -4565,7 +4622,7 @@ mod tests {
             "fee": 1,
             "privilege": { "st": 0, "pl": 320000 }
         });
-        let track = track_from_json("99", &raw, None, false);
+        let track = track_from_json("99", &raw, false);
         assert!(track.album_uri.is_empty());
         assert!(track.playable);
         assert_eq!(track.release_date, "2024-01-01T00:00:00Z");
@@ -4597,16 +4654,19 @@ mod tests {
     #[test]
     fn build_tracks_preserves_order_placeholders_and_unique_duplicate_uids() {
         let ids = vec!["10".to_string(), "20".to_string(), "30".to_string(), "10".to_string()];
-        let mut songs_by_id = HashMap::new();
-        songs_by_id.insert(
-            "10".to_string(),
-            json!({ "id": 10, "name": "Newest", "ar": [{ "name": "A" }], "al": { "id": 1, "name": "Al" }, "dt": 1000 }),
-        );
-        let mut privs_by_id = HashMap::new();
-        privs_by_id.insert("10".to_string(), (0, 320000));
+        let batch = SongDetailBatch::from_response(&json!({
+            "songs": [{ "id": 10, "name": "Newest", "ar": [{ "name": "A" }],
+                        "al": { "id": 1, "name": "Al" }, "dt": 1000, "fee": 1 }],
+            "privileges": [{ "id": 10, "st": 0, "pl": 320000 }],
+        }));
         let originals = vec![json!({ "id": 20, "name": "Fallback", "ar": [{ "name": "B" }], "al": { "id": 2, "name": "Al2" }, "dt": 2000 })];
 
-        let tracks = build_tracks_from_details(&ids, &songs_by_id, &privs_by_id, &originals);
+        let tracks = build_tracks_from_details(
+            &ids,
+            batch.tracks.into_iter().collect(),
+            &batch.playable.into_iter().collect(),
+            &originals,
+        );
         assert_eq!(tracks.len(), 4);
         assert_eq!(tracks[0].name, "Newest");
         assert_eq!(tracks[0].uid, "10");
@@ -4633,7 +4693,7 @@ mod tests {
     #[test]
     fn progressive_stream_reader_streams_seeks_and_cancels() {
         let directory = test_dir("progressive-reader");
-        let buffer = StreamBuffer::new(Some(10), directory.clone());
+        let buffer = StreamBuffer::new(Some(10), directory.clone(), None);
         let mut reader = ProgressiveStreamReader {
             buffer: Arc::clone(&buffer),
             pos: 0,
@@ -4659,7 +4719,7 @@ mod tests {
         handle.join().unwrap();
 
         // Cancellation unblocks a waiting reader immediately with EOF.
-        let stalled = StreamBuffer::new(None, directory.clone());
+        let stalled = StreamBuffer::new(None, directory.clone(), None);
         let mut stalled_reader = ProgressiveStreamReader {
             buffer: Arc::clone(&stalled),
             pos: 0,
@@ -4676,11 +4736,27 @@ mod tests {
     }
 
     #[test]
+    fn failed_cache_write_falls_back_to_the_playback_spool() {
+        let root = tempfile::tempdir().unwrap();
+        let cache_path = root.path().join("audio.part");
+        fs::write(&cache_path, []).unwrap();
+        let readonly = fs::File::open(cache_path).unwrap();
+        let buffer = StreamBuffer::new(Some(5), root.path().join("playback"), Some(readonly));
+        assert!(!buffer.push_chunk(b"audio").unwrap());
+        buffer.finish_eof();
+
+        let mut reader = ProgressiveStreamReader { buffer, pos: 0 };
+        let mut received = Vec::new();
+        reader.read_to_end(&mut received).unwrap();
+        assert_eq!(received, b"audio");
+    }
+
+    #[test]
     fn large_progressive_stream_spills_to_disk_and_can_seek_back() {
         let root = test_dir("large-progressive-reader");
         let directory = tempfile::tempdir_in(&root).unwrap();
         let spool_dir = directory.path().join("playback");
-        let buffer = StreamBuffer::new(None, spool_dir.clone());
+        let buffer = StreamBuffer::new(None, spool_dir.clone(), None);
         let mut reader = ProgressiveStreamReader { buffer: Arc::clone(&buffer), pos: 0 };
         let chunk = [0x22; STREAM_CHUNK_BYTES];
         let mut first_chunk = chunk;
@@ -4689,12 +4765,18 @@ mod tests {
         for _ in 1..STREAM_MEMORY_BYTES / STREAM_CHUNK_BYTES {
             buffer.push_chunk(&chunk).unwrap();
         }
-        assert!(!buffer.inner.lock().unwrap().data.is_rolled());
+        assert!(matches!(
+            &buffer.inner.lock().unwrap().data,
+            Some(StreamStorage::Spool(spool)) if !spool.is_rolled()
+        ));
         assert!(!spool_dir.exists());
 
         let disk_bytes = 32 * 1024 * 1024;
         buffer.push_chunk(&[0x33; STREAM_CHUNK_BYTES]).unwrap();
-        assert!(buffer.inner.lock().unwrap().data.is_rolled());
+        assert!(matches!(
+            &buffer.inner.lock().unwrap().data,
+            Some(StreamStorage::Spool(spool)) if spool.is_rolled()
+        ));
         reader.seek(SeekFrom::Start((STREAM_MEMORY_BYTES - 1) as u64)).unwrap();
         let mut boundary = [0; 2];
         reader.read_exact(&mut boundary).unwrap();
@@ -4713,7 +4795,7 @@ mod tests {
         assert_eq!(byte, [0x11]);
 
         buffer.cancel();
-        assert!(!buffer.inner.lock().unwrap().data.is_rolled());
+        assert!(buffer.inner.lock().unwrap().data.is_none());
         assert_eq!(reader.read(&mut byte).unwrap(), 0);
         drop(directory);
         fs::remove_dir_all(root).unwrap();

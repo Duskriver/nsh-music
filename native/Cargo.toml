@@ -17,11 +17,10 @@ application = [
 # The app's UI set (a library the CLI links into its generated hosts).
 
 [dependencies]
-# NSH's main branch, at the commit Cargo.lock holds: the one the `nsh` CLI was
-# built from (`nsh --version` prints it). The CLI builds its hosts from the same
-# Git checkout; move the lock with `cargo update -p nsh-core` together with the
-# CLI. See CONTRIBUTING.md.
-nsh-core = { git = "https://github.com/longbridge/nsh", branch = "main" }
+# Linked as a path nshm (`nsh.json` `"dependencies"`) with per-target filtering,
+# so `nsh-core` uses a crates.io version requirement that `nsh` patches to match
+# whichever CLI (release, nightly, or local checkout) is building the app.
+nsh-core = "0.9"
 log = "0.4"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -59,8 +58,8 @@ notify = "9"
 windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_System_Threading"] }
 
 [dev-dependencies]
-nsh-engine = { git = "https://github.com/longbridge/nsh", branch = "main" }
-nsh-testing = { git = "https://github.com/longbridge/nsh", branch = "main" }
+nsh-engine = "0.9"
+nsh-testing = "0.9"
 
 [profile.release]
 opt-level = "z"

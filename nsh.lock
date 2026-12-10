@@ -2,6 +2,12 @@
   "version": 2,
   "packages": [
     {
+      "name": "nsh-app-nsh-music",
+      "version": "0.1.7",
+      "path": "native",
+      "module": "nsh-music/native"
+    },
+    {
       "name": "nsh-icon",
       "version": "0.2.4",
       "source": "crates.io",

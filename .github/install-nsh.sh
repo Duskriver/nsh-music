@@ -1,23 +1,57 @@
 #!/usr/bin/env bash
-# Installs the NSH CLI built from the commit native/Cargo.lock pins nsh-core to, and adds it to GITHUB_PATH.
+# Installs the NSH CLI matching native/Cargo.lock's nsh-core, and adds it to GITHUB_PATH.
 #
-# native/Cargo.toml follows NSH (`branch = "main"`, `tag = "nightly"`, or a release tag); native/Cargo.lock holds the exact commit.
-# The prebuilt nightly (or release) CLI is used while that tag still points at the locked commit. `nightly` moves
-# every night, so once it has moved on, the CLI is built from the locked commit instead, the way `install.sh --source`
-# builds main: a checkout's CLI builds its hosts and runtimes from that same checkout.
+# When native/Cargo.lock takes nsh-core from crates.io, the matching release CLI (`vX.Y.Z`)
+# is installed directly. When it pins nsh-core to a Git commit, the prebuilt nightly (or tag)
+# CLI is used while that tag still points at the locked commit, otherwise the CLI is built
+# from that commit.
 #
 # Runs on Linux, macOS and Windows (Git Bash) from the repository's root.
 set -euo pipefail
 
 repository=longbridge/nsh
-lock_source="$(tr -d '\r' < native/Cargo.lock | grep -A2 '^name = "nsh-core"$' | sed -n 's/^source = "\(.*\)"$/\1/p')"
+lock_block="$(tr -d '\r' < native/Cargo.lock | awk '/^\[\[package\]\]$/{p=0} /^name = "nsh-core"$/{p=1} p{print} p && /^source = /{exit}')"
+lock_version="$(printf '%s\n' "$lock_block" | sed -n 's/^version = "\(.*\)"$/\1/p')"
+lock_source="$(printf '%s\n' "$lock_block" | sed -n 's/^source = "\(.*\)"$/\1/p')"
+
+path_entry() {
+  if command -v cygpath > /dev/null 2>&1; then cygpath -w "$1"; else printf '%s\n' "$1"; fi
+}
+
+install_prebuilt() {
+  local version="$1"
+  echo "Installing the prebuilt NSH CLI of $version"
+  case "$(uname -s)" in
+    MINGW* | MSYS* | CYGWIN*)
+      NSH_VERSION="$version" pwsh -NoProfile -Command 'irm https://nsh.dev/install.ps1 | iex'
+      path_entry "$LOCALAPPDATA/nsh/bin" >> "$GITHUB_PATH"
+      ;;
+    *)
+      curl -fsSL https://nsh.dev/install.sh | NSH_VERSION="$version" sh
+      echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      ;;
+  esac
+}
+
+case "$lock_source" in
+  registry+*)
+    if [ -z "$lock_version" ]; then
+      echo "::error::native/Cargo.lock has no version for nsh-core."
+      exit 1
+    fi
+    echo "native/Cargo.lock: nsh-core $lock_version (crates.io)"
+    install_prebuilt "v$lock_version"
+    exit 0
+    ;;
+esac
+
 locked="${lock_source##*#}"
 tag="$(printf '%s' "$lock_source" | sed -n 's/.*[?&]tag=\([^&#]*\).*/\1/p')"
 if [ -z "$tag" ]; then
   tag="nightly"
 fi
 if [ -z "$lock_source" ] || ! printf '%s' "$locked" | grep -Eq '^[0-9a-f]{40}$'; then
-  echo "::error::native/Cargo.lock does not pin nsh-core to a Git commit ($lock_source)."
+  echo "::error::native/Cargo.lock does not pin nsh-core to a crates.io version or Git commit ($lock_source)."
   exit 1
 fi
 
@@ -25,22 +59,8 @@ fi
 tagged="$(git ls-remote "https://github.com/$repository.git" "refs/tags/$tag" "refs/tags/$tag^{}" | tail -n 1 | cut -f1)"
 echo "native/Cargo.lock: nsh-core at $locked (tag $tag, now at ${tagged:-unknown})"
 
-path_entry() {
-  if command -v cygpath > /dev/null 2>&1; then cygpath -w "$1"; else printf '%s\n' "$1"; fi
-}
-
 if [ -n "$tagged" ] && [ "$tagged" = "$locked" ]; then
-  echo "Installing the prebuilt NSH CLI of $tag"
-  case "$(uname -s)" in
-    MINGW* | MSYS* | CYGWIN*)
-      NSH_VERSION="$tag" pwsh -NoProfile -Command 'irm https://nsh.dev/install.ps1 | iex'
-      path_entry "$LOCALAPPDATA/nsh/bin" >> "$GITHUB_PATH"
-      ;;
-    *)
-      curl -fsSL https://nsh.dev/install.sh | NSH_VERSION="$tag" sh
-      echo "$HOME/.local/bin" >> "$GITHUB_PATH"
-      ;;
-  esac
+  install_prebuilt "$tag"
   exit 0
 fi
 

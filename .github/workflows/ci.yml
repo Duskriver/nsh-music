@@ -44,17 +44,24 @@ jobs:
       - name: Install the locked NSH CLI
         run: bash .github/install-nsh.sh
 
-      # native/Cargo.lock holds NSH's main at the commit the CLI was built from.
-      # The nightly tag moves; say so when they part (see CONTRIBUTING.md).
+      # Verify the installed CLI matches native/Cargo.lock's nsh-core (version or Git commit).
       - name: Compare the CLI with the locked NSH
         run: |
-          cli="$(nsh --version | sed -n 's/.*(\([0-9a-f]\{7,\}\)[ )].*/\1/p')"
-          locked="$(grep -A2 '^name = "nsh-core"$' native/Cargo.lock | sed -n 's/^source = ".*#\([0-9a-f]*\)"$/\1/p')"
-          echo "nsh CLI: $cli, native/Cargo.lock: $locked"
-          case "$locked" in
-            "$cli"*) ;;
-            *) echo "::warning::The nightly nsh CLI ($cli) is not the NSH commit native/Cargo.lock holds ($locked); run cargo update --manifest-path native/Cargo.toml -p nsh-core." ;;
-          esac
+          cli_line="$(nsh --version | tr -d '\r')"
+          cli_ver="$(printf '%s' "$cli_line" | sed -n 's/^nsh \([^ ]*\).*/\1/p')"
+          cli_sha="$(printf '%s' "$cli_line" | sed -n 's/.*(\([0-9a-f]\{7,\}\)[ )].*/\1/p')"
+          lock_block="$(tr -d '\r' < native/Cargo.lock | awk '/^\[\[package\]\]$/{p=0} /^name = "nsh-core"$/{p=1} p{print} p && /^source = /{exit}')"
+          locked_ver="$(printf '%s\n' "$lock_block" | sed -n 's/^version = "\(.*\)"$/\1/p')"
+          locked_sha="$(printf '%s\n' "$lock_block" | sed -n 's/^source = ".*#\([0-9a-f]*\)"$/\1/p')"
+          echo "nsh CLI: $cli_ver (${cli_sha:-release}), native/Cargo.lock: $locked_ver (${locked_sha:-crates.io})"
+          if [ -n "$locked_sha" ]; then
+            case "$locked_sha" in
+              "$cli_sha"*) ;;
+              *) echo "::warning::The nightly nsh CLI ($cli_sha) is not the NSH commit native/Cargo.lock holds ($locked_sha)." ;;
+            esac
+          elif [ "$cli_ver" != "$locked_ver" ]; then
+            echo "::warning::The nsh CLI ($cli_ver) does not match native/Cargo.lock's nsh-core ($locked_ver)."
+          fi
 
       - name: Check i18n
         run: node scripts/i18n.mjs check
