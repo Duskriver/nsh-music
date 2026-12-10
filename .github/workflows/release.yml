@@ -274,8 +274,9 @@ jobs:
           sdkmanager=$(find "$ANDROID_HOME/cmdline-tools" -path '*/bin/sdkmanager' -type f | sort -V | tail -n 1)
           [ -n "$sdkmanager" ] || { echo '::error::Android SDK command-line tools are missing'; exit 1; }
           "$sdkmanager" --sdk_root="$ANDROID_HOME" 'platforms;android-36' 'build-tools;36.0.0' 'ndk;28.2.13676358'
-      - name: Install clang for QuickJS
-        run: sudo apt-get update && sudo apt-get install -y clang libclang-dev
+      # NSH first links the app's Rust modules on the Linux host to describe their exports.
+      - name: Install clang and ALSA for the Linux build host
+        run: sudo apt-get update && sudo apt-get install -y clang libclang-dev libasound2-dev
       - name: Install the locked NSH CLI
         run: bash .github/install-nsh.sh
       - name: Build and verify the signed Android APK
