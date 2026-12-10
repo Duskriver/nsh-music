@@ -406,13 +406,6 @@ pub struct Player {
     pub can_previous: bool,
 }
 
-impl Player {
-    /// Whether a track is loaded in the player.
-    pub fn has_track(&self) -> bool {
-        !self.title.is_empty()
-    }
-}
-
 /// Where the session is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, PropEnum)]
 pub enum HealthStatus {

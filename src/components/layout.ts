@@ -3,10 +3,26 @@
 // window keeps the desktop's at any size: narrow, its sidebar is a rail and
 // its player bar keeps only what fits.
 
-import { computed, platform, windowSize } from "nsh";
-import { sidebarCollapsed } from "../state/sidebar";
+import { computed, platform, signal, Storage, windowSize } from "nsh";
 
-export type Layout = "desktop" | "phone" | "terminal";
+type Layout = "desktop" | "phone" | "terminal";
+
+const SIDEBAR_KEY = "visual:sidebar-collapsed";
+const collapsed = signal(false);
+
+Storage.getItem(SIDEBAR_KEY)
+  .then((saved) => collapsed.set(saved === "1"))
+  .catch(() => {});
+
+/** Whether the sidebar is folded by the user (tracked). */
+export const sidebarCollapsed = () => collapsed();
+
+/** Folds the sidebar, or opens it again, and remembers it. */
+export function toggleSidebar(): void {
+  const next = !collapsed();
+  collapsed.set(next);
+  Storage.setItem(SIDEBAR_KEY, next ? "1" : "0").catch(() => {});
+}
 
 /** With the pages narrower than this, the desktop's player bar is compact:
  * one row, what plays on the left, the transport on the right, no position
@@ -69,8 +85,6 @@ const openSidebarWidthMemo = computed(() =>
 export const openSidebarWidth = () => openSidebarWidthMemo();
 
 const sidebarWidthMemo = computed(() => (sidebarShownMemo() ? openSidebarWidthMemo() : 0));
-/** The desktop sidebar's width now, pt (tracked). */
-export const sidebarWidth = () => sidebarWidthMemo();
 
 const barSizeMemo = computed<"full" | "compact" | "stacked">(() => {
   // The pages' width, which the bar floats over.
@@ -102,3 +116,15 @@ const playerOverlapMemo = computed(() => (layoutMemo() !== "desktop" ? 0 : barSi
 /** How much of a page's bottom the floating player covers, points (as
  * `pageEnd`'s room): what the keyboard scrolls a row clear of. */
 export const playerOverlap = () => playerOverlapMemo();
+
+/** Geometry shared by mobile content and its loading views. */
+export const PHONE_CARD_WIDTH = 148;
+export const PHONE_CARD_GAP = 12;
+export const PHONE_CARD_STEP = PHONE_CARD_WIDTH + PHONE_CARD_GAP;
+export const PHONE_HERO_SIZE = 184;
+export const PHONE_LIBRARY_COVER = 52;
+export const PHONE_LIBRARY_ROW = 68;
+export const PHONE_TRACK_COVER = 46;
+
+export const phoneTrackHeight = (compact: boolean) => (compact ? 48 : 60);
+export const phoneTrackHeightClass = (compact: boolean) => (compact ? "h-12" : "h-15");

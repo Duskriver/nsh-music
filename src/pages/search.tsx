@@ -13,13 +13,11 @@ import { IconButton, SectionTitle, terminal } from "../components/ui/controls";
 import { EmptyState, ErrorState, Reveal, SearchSkeleton, Spinner } from "../components/ui/feedback";
 import { createListWave } from "../components/ui/motion";
 import { createListGroup, createListKeys } from "../components/ui/list-keys";
-import { currentRoute, rootOpens } from "../state/nav";
+import { currentRoute, rootOpens, searchQuery as query } from "../state/nav";
 import { Icon } from "../components/ui/icons";
 import { backend } from "../state/engine";
 import { playTrack } from "../state/player";
 import { dataEpoch, ready } from "../state/session";
-
-import { query } from "../state/search";
 
 /** Milliseconds of quiet typing before a search runs. */
 const DEBOUNCE = 280;

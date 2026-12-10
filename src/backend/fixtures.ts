@@ -55,7 +55,7 @@ const QUIET_FIELDS: ArtistSeed = { id: "quietfields", name: "The Quiet Fields" }
 const MIRA_VALE: ArtistSeed = { id: "miravale", name: "Mira Vale" };
 const LOW_HARBOR: ArtistSeed = { id: "lowharbor", name: "Low Harbor" };
 
-export const ARTISTS = [QUIET_FIELDS, MIRA_VALE, LOW_HARBOR];
+const ARTISTS = [QUIET_FIELDS, MIRA_VALE, LOW_HARBOR];
 
 const ALBUMS: AlbumSeed[] = [
   {

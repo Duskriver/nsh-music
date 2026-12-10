@@ -196,8 +196,8 @@ fn extract_quoted_literals(text: &str) -> Vec<String> {
                 }
                 j += 1;
             }
-            if closed {
-                if let Ok(s) = std::str::from_utf8(&bytes[start..j]) {
+            if closed
+                && let Ok(s) = std::str::from_utf8(&bytes[start..j]) {
                     let looks_like_key = s.contains('.')
                         && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
                     if looks_like_key || q == b'"' {
@@ -206,7 +206,6 @@ fn extract_quoted_literals(text: &str) -> Vec<String> {
                         continue;
                     }
                 }
-            }
             i += 1;
         } else {
             i += 1;

@@ -2,12 +2,7 @@
 // Translation keys, required `%{param}` arguments, and locales are generated
 // from `locales/*` by `node scripts/i18n.mjs generate`.
 
-import {
-  addTranslations,
-  availableLocales,
-  setLocale,
-  t,
-} from "nsh/i18n";
+import { setLocale, t } from "nsh/i18n";
 import type {
   AppLocale,
   NoParamTranslationKey,
@@ -15,7 +10,7 @@ import type {
   TranslationParams,
 } from "./translations.generated";
 
-export { addTranslations, availableLocales, setLocale, t };
+export { setLocale, t };
 export type { AppLocale, NoParamTranslationKey, TranslationKey, TranslationParams };
 
 type UntypedT = (key: string, options?: { locale?: string; [name: string]: unknown }) => string;

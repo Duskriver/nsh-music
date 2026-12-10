@@ -3,14 +3,7 @@
 // so they read over whatever light the cover gives the bar behind them.
 // `vivid` turns a cover colour into a control colour, should one be wanted.
 
-import { signal, token } from "nsh";
-
-const cover = signal("");
-
-/** Sets the cover's colour (`#rrggbb`, or "" when unknown). */
-export function setCoverTint(hex: string): void {
-  cover.set(hex);
-}
+import { token } from "nsh";
 
 function parse(hex: string): [number, number, number] | null {
   const m = /^#?([0-9a-f]{6})$/i.exec(hex.trim());
@@ -60,22 +53,6 @@ export function vivid(hex: string): string | null {
 /** The controls' colour now (tracked). */
 export function tint(): string {
   return String(token("foreground"));
-}
-
-/** A deeper shade of the tint, for gradients' start. */
-export function tintDeep(): string {
-  const rgb = parse(tint());
-  if (!rgb) return tint();
-  const [h, s, l] = hsl(rgb);
-  return fromHsl(h, s, Math.max(0.25, l - 0.18));
-}
-
-/** Black or white, whichever reads on the tint. */
-export function onTint(): string {
-  const rgb = parse(tint());
-  if (!rgb) return "#000000";
-  const lum = (0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2]) / 255;
-  return lum > 0.55 ? "#0b0c0d" : "#ffffff";
 }
 
 /** A colour with an alpha (0..1), multiplied into any it has: a

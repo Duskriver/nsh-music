@@ -26,6 +26,9 @@ export const SETTINGS: Route = { name: "settings" };
 /** The stack (made once: it keeps its pages across hot updates). */
 export const nav = createNavStack<Route>([HOME]);
 
+/** Shared search input value kept across the desktop header and search page. */
+export const searchQuery = signal("");
+
 /** How pages come and go for the change being made: the sidebar's choice
  * is a switch between places (a cross-fade), Back, Forward and opening a
  * card move through the stack (the slide). Each page reads it as it is
@@ -117,7 +120,7 @@ export function switchTo(route: Route): void {
  * every page visited: past this, the oldest go once the new page is in.
  * Their data stays cached, so going to one again shows it at once; only
  * Back no longer reaches it. Mobile keeps fewer mounted pages to save RAM. */
-export const MAX_PAGES = platform.desktop ? 4 : 2;
+const MAX_PAGES = platform.desktop ? 4 : 2;
 /** After a push's slide, so trimming the bottom does not disturb it. */
 const TRIM_AFTER_MS = 600;
 let trimTimer: ReturnType<typeof setTimeout> | null = null;
@@ -251,7 +254,7 @@ export const rootOpens = () => rootOpenCount();
 
 /** Makes `root` (`HOME`, `SEARCH`, `LIBRARY`) the stack's root: back to it
  * when it is already, else the stack replaced; nothing ahead. */
-export function openRoot(root: Route): void {
+function openRoot(root: Route): void {
   cancelPendingSwitch();
   batch(() => {
     rootOpenCount.update((n) => n + 1);

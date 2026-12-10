@@ -742,25 +742,8 @@ const LIGHTS = {
 export type ToolbarEffect = keyof typeof LIGHTS;
 
 /** How many of the cover's colours each effect uses (up to four). */
-const COLORS: Record<ToolbarEffect, number> = { spectrum: 3, ribbons: 3, bars: 3, aurora: 3, wave: 3, halo: 3, mountains: 3, mesh: 3, particles: 3, strings: 3, orb: 3, dots: 3, grid: 3, current: 3 };
+const EFFECT_COLORS = 3;
 
-/** Each effect's name, for the switch. */
-export const EFFECT_NAMES: Record<ToolbarEffect, string> = {
-  spectrum: "Spectrum",
-  ribbons: "Ribbons",
-  bars: "Bars",
-  aurora: "Aurora",
-  wave: "Wave",
-  halo: "Halo",
-  mountains: "Mountains",
-  mesh: "Mesh",
-  particles: "Particles",
-  strings: "Strings",
-  orb: "Orb",
-  dots: "Dots",
-  grid: "Grid",
-  current: "Current",
-};
 export const TOOLBAR_EFFECTS = Object.keys(LIGHTS) as ToolbarEffect[];
 
 /** How far up each effect reaches in Now Playing, as a share of the room it
@@ -906,8 +889,7 @@ function lightUniforms(props: { effect: ToolbarEffect; colors: string[]; playing
   const bands = (from: number) => [v[BAND0 + from], v[BAND0 + from + 1], v[BAND0 + from + 2], v[BAND0 + from + 3]];
   const palette = () => {
     const given = props.colors.length ? props.colors : [String(token("primary"))];
-    const n = COLORS[props.effect];
-    const at = (i: number) => given[Math.min(i, n - 1) % given.length];
+    const at = (i: number) => given[Math.min(i, EFFECT_COLORS - 1) % given.length];
     return { c0: at(0), c1: at(1), c2: at(2), c3: at(3) };
   };
   return {

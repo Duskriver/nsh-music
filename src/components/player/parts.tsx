@@ -39,8 +39,7 @@ import {
 } from "../../state/player";
 import { ready } from "../../state/session";
 import { phoneLayout } from "../layout";
-import { Digits } from "../ui/digits";
-import { BarSlider, Cover, focusRing, IconButton, PlayButton, terminal } from "../ui/controls";
+import { BarSlider, Cover, Digits, focusRing, IconButton, PlayButton, terminal } from "../ui/controls";
 import type { IconName } from "../ui/icons";
 import { lazyMotion } from "../ui/motion";
 import { DURATION, EASING, SCALE, SPRING } from "../ui/tokens";

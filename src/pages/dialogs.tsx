@@ -4,13 +4,12 @@
 
 import { Image, keymap, Scroll, Text, View, windowSize } from "nsh";
 import { type NoParamTranslationKey, t } from "../i18n";
-import { ActionButton, IconButton, terminal, TextLink } from "../components/ui/controls";
+import { ActionButton, IconButton, Logo, terminal, TextLink } from "../components/ui/controls";
 import { AppDialog, AppSheet } from "../components/ui/overlays";
 import { NSH_URL, openExternal, REPO_URL } from "../state/links";
 import { aboutOpen, finishFirstRun, firstRunOpen, setAboutOpen, setShortcutsOpen, shortcutsOpen } from "../state/overlays";
 import { REGION_KEYS, type RegionName } from "../components/ui/regions";
 import { cancelSignIn, health, signedIn, signIn } from "../state/session";
-import { Logo } from "../components/ui/logo";
 
 const REGION_LABEL_KEY: Record<RegionName, NoParamTranslationKey> = {
   sidebar: "dialogs.shortcuts.goToSidebar",

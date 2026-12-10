@@ -7,15 +7,13 @@ import { Input, Toolbar } from "nsh/base";
 import { t } from "../i18n";
 import { lightHaptic } from "../platform/haptics";
 import { Region } from "./ui/regions";
-import { back, canBack, canForward, currentRoute, forward, open, SEARCH } from "../state/nav";
+import { back, canBack, canForward, currentRoute, forward, open, SEARCH, searchQuery as query } from "../state/nav";
 import { DISTANCE, SPRING } from "./ui/tokens";
-import { query } from "../state/search";
 import { Icon } from "./ui/icons";
 import { signedIn, signIn } from "../state/session";
-import { layout, phonePageHeader, sidebarShown } from "./layout";
+import { layout, phonePageHeader, sidebarCollapsed, sidebarShown, toggleSidebar } from "./layout";
 import { Account } from "./library/sidebar";
 import { closeMainWindow, hasAppWindow } from "../platform/desktop";
-import { sidebarCollapsed, toggleSidebar } from "../state/sidebar";
 import { ActionButton, IconButton, terminal } from "./ui/controls";
 import { controlsInTitleBar } from "./ui/title-bar";
 

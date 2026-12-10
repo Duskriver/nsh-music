@@ -6,13 +6,12 @@ import { type Item, opens } from "../../backend/types";
 import { open } from "../../state/nav";
 import { isCurrentTrack, isPlaying, isPlayingContext, playItem, toggleCollection } from "../../state/player";
 import { ready } from "../../state/session";
-import { phoneLayout } from "../layout";
+import { PHONE_CARD_GAP, PHONE_CARD_STEP, PHONE_CARD_WIDTH, phoneLayout } from "../layout";
 import { Cover, focusRing, keyRing, PlayButton, Pressable, SectionTitle, terminal } from "../ui/controls";
 import { createListKeys, KEYS_VIEWABILITY, type ListGroup, type ListKeys } from "../ui/list-keys";
 import type { IconName } from "../ui/icons";
 import { listItemEntrance, type ListWave, onMobileScrollEnd, onMobileScrollStart, WAVE } from "../ui/motion";
 import { PlayingBars } from "../ui/playing";
-import { PHONE_CARD_GAP, PHONE_CARD_STEP, PHONE_CARD_WIDTH } from "./phone-metrics";
 
 /** The glyph an item shows while it has no image. */
 export function fallbackIcon(kind: string): IconName {
@@ -34,7 +33,7 @@ export function activate(item: Item): void {
 // corner (29 and 11 in a 144pt card).
 const PHI = (1 + Math.sqrt(5)) / 2;
 /** A card's width where nothing sizes it (a row), pt. */
-export const CARD_WIDTH = 144;
+const CARD_WIDTH = 144;
 const playSize = (card: number) => Math.round((card - 2 * 10) / PHI ** 3);
 const playInset = (card: number) => Math.round(playSize(card) / PHI ** 2);
 

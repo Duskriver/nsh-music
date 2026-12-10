@@ -11,12 +11,11 @@
 
 import { type JSX, Text, View } from "nsh";
 import { isAvailable as hasWindow, titleBar } from "nsh/desktop";
-import { Logo } from "./logo";
 import { layout } from "../layout";
-import { terminal } from "./controls";
+import { Logo, terminal } from "./controls";
 
 /** Whether this window's title bar is the app's to draw. */
-export const drawsTitleBar = hasWindow && !terminal;
+const drawsTitleBar = hasWindow && !terminal;
 
 /** The title bar area the app draws (reactive): its height and the widths
  * the window controls take at each end; all 0 where it draws none (full

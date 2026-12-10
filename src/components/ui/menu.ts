@@ -18,7 +18,7 @@ import { DISTANCE, SPRING, springCss } from "./tokens";
 
 /** The morph's own spring curves: opening settles with a light physical
  * pop; closing leaves swiftly without bounce. */
-export const MENU_EASE = {
+const MENU_EASE = {
   open: springCss(SPRING.pop),
   close: springCss(SPRING.exit),
 } as const;

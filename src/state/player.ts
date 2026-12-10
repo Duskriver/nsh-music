@@ -514,7 +514,7 @@ function picked(trackUri: string, contextUri: string, track?: Track): Partial<Pl
 }
 
 /** Plays a whole collection. */
-export function playCollection(uri: string): void {
+function playCollection(uri: string): void {
   clearTrackPending();
   lastPick.set({ trackUri: "", contextUri: uri, title: "" });
   send({ contextUri: uri, playing: true, buffering: backend.kind === "engine", positionMs: 0, at: Date.now() }, () => backend.playContext(uri, null));

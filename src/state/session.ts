@@ -80,9 +80,6 @@ export const ready = () => backend.health().status === "ready";
 /** Whether an account is signed in; null while unknown (tracked). */
 export const signedIn = () => backend.signedIn();
 
-/** The signed-in account's id, null until known (tracked). */
-export const accountId = () => account();
-
 /** Cache scope identifier (`uid` or `"signed-out"`, or `null` while auth is unknown). */
 export function cacheAccount(): string | null {
   const s = backend.signedIn();

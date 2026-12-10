@@ -48,7 +48,7 @@ export function mix(a: string, b: string, t: number): string {
 }
 
 /** WCAG relative luminance, 0 (black) to 1 (white). */
-export function luminance(hex: string): number {
+function luminance(hex: string): number {
   const rgb = parseHex(hex);
   if (!rgb) return 0;
   const [r, g, b] = rgb.map((v) => {

@@ -1,7 +1,7 @@
 // The player as each shell shows it: the desktop's bar, the phone's mini
 // player and the terminal's status rows. All are made of `parts.tsx`.
 
-import { effect, signal, Text, token, View, windowSize } from "nsh";
+import { signal, Text, token, View, windowSize } from "nsh";
 import { Toolbar } from "nsh/base";
 import { t } from "../../i18n";
 import { nowPlayingOpen, openLyrics, setShortcutsOpen } from "../../state/overlays";
@@ -9,7 +9,7 @@ import { canNext, controlsEnabled, hasTrack, isPlaying, next, positionFill, togg
 import { ready } from "../../state/session";
 import { IconButton, PlayButton } from "../ui/controls";
 import { coverColorsQuery } from "../../data/queries";
-import { alpha, setCoverTint, tint, vivid } from "../../state/tint";
+import { alpha, tint, vivid } from "../../state/tint";
 import { lightEffect } from "../../state/visual";
 import { LightMenu } from "./light-menu";
 import { QualityMenu } from "./quality-menu";
@@ -24,9 +24,6 @@ import { LikeButton, NowPlayingSummary, SeekBar, TransportControls, VolumeContro
 export function PlayerBar() {
   // The light takes the cover's color (the theme's primary until it is known).
   const colors = coverColorsQuery(trackArtwork);
-  const cover = () => colors()[0] ?? "";
-  // The controls take the same colour.
-  effect(() => setCoverTint(cover()));
   // Too narrow for the play mode button beside the rest.
   const tiny = () => windowSize().width < 560;
   const stacked = () => barSize() === "stacked";
@@ -127,7 +124,6 @@ export function MiniPlayer() {
 
 function MiniPlayerCard() {
   const colors = coverColorsQuery(trackArtwork);
-  effect(() => setCoverTint(colors()[0] ?? ""));
   const barWidth = signal(0);
   const entrance = enter("fadeInUp");
   return (

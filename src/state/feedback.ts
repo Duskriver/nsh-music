@@ -8,7 +8,7 @@ import { type ToastEntry, ToastManager } from "nsh/base";
 import { type BackendError, errorOf } from "../backend/types";
 
 /** Every message the app shows as a toast. */
-export const MESSAGES = {
+const MESSAGES = {
   signInToPlay: "请扫码登录网易云音乐以播放歌曲",
   playFailed: "播放失败，请重试",
   likeFailed: "无法更新红心歌单，请重试",

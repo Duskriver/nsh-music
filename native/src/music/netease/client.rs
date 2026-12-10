@@ -626,11 +626,10 @@ fn apply_set_cookie_header(cookies: &mut HashMap<String, String>, header: &str, 
             if let Ok(secs) = v.trim().parse::<i64>() {
                 max_age = Some(secs);
             }
-        } else if k.trim().eq_ignore_ascii_case("expires") {
-            if let Some(ts) = parse_http_date_unix(v.trim()) {
+        } else if k.trim().eq_ignore_ascii_case("expires")
+            && let Some(ts) = parse_http_date_unix(v.trim()) {
                 expires = Some(ts);
             }
-        }
     }
 
     let expired = if let Some(ma) = max_age {
@@ -650,16 +649,15 @@ fn apply_set_cookie_header(cookies: &mut HashMap<String, String>, header: &str, 
 
 fn apply_cookie_str(cookies: &mut HashMap<String, String>, cookie_str: &str) -> bool {
     let mut changed = false;
-    for raw_item in cookie_str.split(|c| c == ';' || c == '\n') {
+    for raw_item in cookie_str.split([';', '\n']) {
         let part = raw_item.trim();
         if let Some((k, v)) = part.split_once('=') {
             let k = k.trim();
             let v = v.trim();
-            if COOKIE_NAMES.contains(&k) && !v.is_empty() && v != "deleted" && v != "\"\"" {
-                if cookies.insert(k.to_string(), v.to_string()).as_deref() != Some(v) {
+            if COOKIE_NAMES.contains(&k) && !v.is_empty() && v != "deleted" && v != "\"\""
+                && cookies.insert(k.to_string(), v.to_string()).as_deref() != Some(v) {
                     changed = true;
                 }
-            }
         }
     }
     changed
@@ -689,14 +687,13 @@ impl NetEaseClient {
         let mut cookies = HashMap::new();
         let mut profile = None;
 
-        if let Ok(bytes) = fs::read(&session_file) {
-            if let Ok(stored) = serde_json::from_slice::<StoredSession>(&bytes) {
+        if let Ok(bytes) = fs::read(&session_file)
+            && let Ok(stored) = serde_json::from_slice::<StoredSession>(&bytes) {
                 cookies = stored.cookies;
                 cookies.retain(|k, v| COOKIE_NAMES.contains(&k.as_str()) && !v.is_empty());
                 device_id = stored.device_id;
                 profile = stored.profile;
             }
-        }
 
         if device_id.is_empty() {
             device_id = generate_device_id();
@@ -934,11 +931,10 @@ impl NetEaseClient {
             let was_signed_in = lock.get("MUSIC_U").is_some_and(|v| !v.is_empty());
             let mut changed = false;
             for value in headers.get_all(ureq::http::header::SET_COOKIE) {
-                if let Ok(cookie) = value.to_str() {
-                    if apply_set_cookie_header(&mut lock, cookie, now_unix) {
+                if let Ok(cookie) = value.to_str()
+                    && apply_set_cookie_header(&mut lock, cookie, now_unix) {
                         changed = true;
                     }
-                }
             }
             let still_signed_in = lock.get("MUSIC_U").is_some_and(|v| !v.is_empty());
             (was_signed_in, still_signed_in, changed)
@@ -972,7 +968,7 @@ impl NetEaseClient {
     fn request_for_session_with_limits(
         &self, path: &str, params: &HashMap<&str, Value>, is_eapi: bool, generation: u64, limits: RequestLimits<'_>,
     ) -> Result<Value, EngineError> {
-        self.request_with_codes(path, params, is_eapi, &[200], &self.cookies, Some(generation), limits)
+        self.request_with_codes(path, params, is_eapi, &[200], (&self.cookies, Some(generation)), limits)
     }
 
     fn request_with_codes(
@@ -981,8 +977,7 @@ impl NetEaseClient {
         params: &HashMap<&str, Value>,
         is_eapi: bool,
         allowed_codes: &[i64],
-        cookie_jar: &Mutex<HashMap<String, String>>,
-        expected_generation: Option<u64>,
+        (cookie_jar, expected_generation): (&Mutex<HashMap<String, String>>, Option<u64>),
         limits: RequestLimits<'_>,
     ) -> Result<Value, EngineError> {
         let response = self.request_raw_into(path, params, is_eapi, cookie_jar, expected_generation, limits)?;
@@ -1068,11 +1063,10 @@ impl NetEaseClient {
             header_obj.insert("requestId".into(), json!(format!("{}_{:04}", now_m, rand_val % 10000)));
             header_obj.insert("__csrf".into(), json!(""));
             for name in COOKIE_NAMES {
-                if let Some(val) = cookies_snapshot.get(name) {
-                    if !val.is_empty() {
+                if let Some(val) = cookies_snapshot.get(name)
+                    && !val.is_empty() {
                         header_obj.insert(name.into(), json!(val));
                     }
-                }
             }
 
             let mut merged_params = serde_json::Map::new();
@@ -1135,14 +1129,13 @@ impl NetEaseClient {
 
             let mut cookie_header = String::new();
             for name in COOKIE_NAMES {
-                if let Some(v) = cookies_snapshot.get(name) {
-                    if !v.is_empty() {
+                if let Some(v) = cookies_snapshot.get(name)
+                    && !v.is_empty() {
                         if !cookie_header.is_empty() {
                             cookie_header.push_str("; ");
                         }
                         cookie_header.push_str(&format!("{name}={v}"));
                     }
-                }
             }
 
             let mut req = self.agent.get(&url);
@@ -1191,8 +1184,7 @@ impl NetEaseClient {
             &params,
             true,
             &[200],
-            &attempt.cookies,
-            None,
+            (&attempt.cookies, None),
             limits,
         )?;
         let unikey = res
@@ -1226,8 +1218,7 @@ impl NetEaseClient {
             &params,
             true,
             &[800, 801, 802, 803],
-            &attempt.cookies,
-            None,
+            (&attempt.cookies, None),
             limits,
         )?;
         let code = res.get("code").and_then(|v| v.as_i64()).unwrap_or(801);
@@ -1303,7 +1294,7 @@ impl NetEaseClient {
     }
 
     /// Refreshes the user profile from `/api/nuser/account/get`.
-    pub fn refresh_profile(&self) -> Result<Option<NetEaseProfile>, EngineError> {
+    fn refresh_profile(&self) -> Result<Option<NetEaseProfile>, EngineError> {
         self.refresh_profile_for_session(self.auth_state().0)
     }
 
@@ -1835,12 +1826,11 @@ impl NetEaseClient {
         let key = Self::normalize_collection_key(kind, id_or_uri)?;
         if !force {
             let _session = self.lock_session(generation)?;
-            if let Some(scope) = self.cache_scope() {
-                if let Some(rec) = self.cache.get_meta::<Collection>(&scope, kind, &key) {
+            if let Some(scope) = self.cache_scope()
+                && let Some(rec) = self.cache.get_meta::<Collection>(&scope, kind, &key) {
                     self.cache_tracks(&rec.value.tracks);
                     return Ok((rec.value, !rec.fresh));
                 }
-            }
         }
         let col = self.fetch_and_cache_collection(kind, &key, false, generation)?;
         Ok((col, false))
@@ -1877,8 +1867,8 @@ impl NetEaseClient {
                 let outcome =
                     self.cache
                         .put_meta(Some(meta_gen), &scope, kind, key, &col, now_epoch_ms());
-                if emit_on_update && outcome.changed() {
-                    if let Some(entry_kind) = kind.to_entry_kind() {
+                if emit_on_update && outcome.changed()
+                    && let Some(entry_kind) = kind.to_entry_kind() {
                         let event_key = if kind == MetaKind::LikedSongs {
                             String::new()
                         } else {
@@ -1886,7 +1876,6 @@ impl NetEaseClient {
                         };
                         self.cache.emit_update(entry_kind, event_key);
                     }
-                }
                 Ok(CommandOutput::Collection(col))
             })?;
         match out {
@@ -2148,26 +2137,6 @@ impl NetEaseClient {
         Ok(ids)
     }
 
-    /// Best-effort check of whether `id_or_uri` is in the signed-in user's Liked Songs.
-    pub fn is_track_liked(&self, id_or_uri: &str) -> bool {
-        if !self.is_signed_in() {
-            return false;
-        }
-        let raw_id = id_or_uri.strip_prefix("netease:track:").unwrap_or(id_or_uri);
-        if raw_id.is_empty() {
-            return false;
-        }
-        let generation = self.auth_state().0;
-        let Ok(profile) = self.require_profile(generation) else {
-            return false;
-        };
-        if self.liked_ids_for(&profile.id, generation).is_err() {
-            return false;
-        }
-        let lock = self.liked_cache.lock().unwrap();
-        lock.as_ref().is_some_and(|c| c.uid == profile.id && c.id_set.contains(raw_id))
-    }
-
     /// Non-blocking cache lookup for whether `id_or_uri` is liked; returns `(liked, needs_refresh)`.
     pub fn cached_track_liked(&self, id_or_uri: &str) -> (bool, bool) {
         let _session = self.auth_generation.lock().unwrap();
@@ -2331,19 +2300,16 @@ impl NetEaseClient {
     }
 
     fn cached_daily_cover(&self, uid: &str) -> Option<String> {
-        if let Some(rec) = self.cache.get_meta::<String>(uid, MetaKind::DailyCover, "") {
-            if rec.fresh && !rec.value.is_empty() {
+        if let Some(rec) = self.cache.get_meta::<String>(uid, MetaKind::DailyCover, "")
+            && rec.fresh && !rec.value.is_empty() {
                 return Some(rec.value);
             }
-        }
         if let Some(rec) = self
             .cache
             .get_meta::<Collection>(uid, MetaKind::Playlist, DAILY_PLAYLIST_URI)
-        {
-            if rec.fresh && !rec.value.header.image.is_empty() {
+            && rec.fresh && !rec.value.header.image.is_empty() {
                 return Some(rec.value.header.image);
             }
-        }
         None
     }
 
@@ -2445,11 +2411,10 @@ impl NetEaseClient {
         {
             let _session = self.lock_session(generation)?;
             let lock = self.liked_playlist_id.lock().unwrap();
-            if let Some((cached_uid, pid)) = lock.as_ref() {
-                if cached_uid == uid {
+            if let Some((cached_uid, pid)) = lock.as_ref()
+                && cached_uid == uid {
                     return Ok(Some(pid.clone()));
                 }
-            }
         }
 
         let mut offset = 0usize;
@@ -2460,12 +2425,11 @@ impl NetEaseClient {
 
             if let Some(arr) = arr {
                 for p in arr {
-                    if is_own_liked_playlist(p, uid) {
-                        if let Some(id) = p.get("id").and_then(value_id_str) {
+                    if is_own_liked_playlist(p, uid)
+                        && let Some(id) = p.get("id").and_then(value_id_str) {
                             self.remember_liked_playlist_id(generation, meta_gen, uid, id.clone())?;
                             return Ok(Some(id));
                         }
-                    }
                 }
             }
 
@@ -2700,11 +2664,10 @@ impl NetEaseClient {
     pub(super) fn query_lyrics(&self, id_or_uri: &str, force: bool, generation: u64) -> Result<(Lyrics, bool), EngineError> {
         let raw_id = valid_positive_id(id_or_uri.strip_prefix("netease:track:").unwrap_or(id_or_uri))?;
         let key = format!("netease:track:{raw_id}");
-        if !force {
-            if let Some(rec) = self.cache.get_meta::<Lyrics>(GLOBAL_SCOPE, MetaKind::Lyrics, &key) {
+        if !force
+            && let Some(rec) = self.cache.get_meta::<Lyrics>(GLOBAL_SCOPE, MetaKind::Lyrics, &key) {
                 return Ok((rec.value, !rec.fresh));
             }
-        }
         let lyrics = self.fetch_and_cache_lyrics(&raw_id, &key, false, generation)?;
         Ok((lyrics, false))
     }
@@ -3265,11 +3228,10 @@ fn parse_player_url_response(res: &Value, id_num: u64) -> Result<StreamLookup, E
     }
 
     // freeTrialInfo present and not null indicates only a preview clip rather than complete track
-    if let Some(trial) = audio.get("freeTrialInfo") {
-        if !trial.is_null() {
+    if let Some(trial) = audio.get("freeTrialInfo")
+        && !trial.is_null() {
             return Ok(StreamLookup::Unavailable);
         }
-    }
 
     let raw_url = audio.get("url").and_then(Value::as_str).unwrap_or("");
     if raw_url.is_empty() {
@@ -3411,14 +3373,13 @@ impl NetEaseClient {
             .get(ureq::http::header::CONTENT_LENGTH)
             .and_then(|v| v.to_str().ok())
             .and_then(|s| s.trim().parse::<u64>().ok());
-        if let Some(len) = total_len {
-            if len > max_bytes {
+        if let Some(len) = total_len
+            && len > max_bytes {
                 return Err(EngineError::new(
                     ErrorCode::Shape,
                     format!("音频文件过大（{len} 字节），超出限制"),
                 ).into());
             }
-        }
 
         let mime_type = resp
             .headers()
@@ -3494,11 +3455,10 @@ impl NetEaseClient {
                             if read_total == 0 {
                                 break DownloadOutcome::Failed(EngineError::new(ErrorCode::Shape, "音频响应为空"));
                             }
-                            if let Some(expected) = total_len {
-                                if read_total != expected {
+                            if let Some(expected) = total_len
+                                && read_total != expected {
                                     break DownloadOutcome::Failed(EngineError::new(ErrorCode::Internal, "音频下载不完整"));
                                 }
-                            }
                             bg_buffer.finish_eof();
                             break DownloadOutcome::Complete;
                         }
@@ -3538,8 +3498,8 @@ impl NetEaseClient {
                 if let DownloadOutcome::Failed(error) = &outcome {
                     bg_buffer.finish_error(error.clone());
                 }
-                if matches!(outcome, DownloadOutcome::Complete) && !cancelled() && fits_cache(read_total) {
-                    if let Some((track_id, actual_tier, part)) = disk_job.take() {
+                if matches!(outcome, DownloadOutcome::Complete) && !cancelled() && fits_cache(read_total)
+                    && let Some((track_id, actual_tier, part)) = disk_job.take() {
                         let part_path = part.path().to_path_buf();
                         let ext = sniffed_ext
                             .map(ToString::to_string)
@@ -3564,7 +3524,6 @@ impl NetEaseClient {
                             log::warn!("failed to commit audio cache entry: {err}");
                         }
                     }
-                }
                 drop(disk_job);
 
                 if let Some(cb) = on_done.take() {

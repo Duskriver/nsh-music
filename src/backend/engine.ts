@@ -55,7 +55,7 @@ function health(native: NativeHealth | null | undefined): Health {
 
 /** The `netease:` URI of what plays, from the native context path
  * (`/playlist/<id>`, `/collection/tracks`). */
-export function contextUriOf(href: string): string {
+function contextUriOf(href: string): string {
   if (/\/collection\/tracks/.test(href)) return "netease:collection:tracks";
   const match = /\/(playlist|album|artist)\/([A-Za-z0-9]+)/.exec(href);
   return match ? `netease:${match[1]}:${match[2]}` : "";

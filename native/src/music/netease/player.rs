@@ -249,7 +249,7 @@ impl<S: Source<Item = f32>> Iterator for MeteredSource<S> {
             self.tap_len = 0;
         }
         self.samples_since_base += 1;
-        if self.samples_since_base == 1 || self.samples_since_base % POSITION_SYNC_SAMPLES == 0 {
+        if self.samples_since_base == 1 || self.samples_since_base.is_multiple_of(POSITION_SYNC_SAMPLES) {
             self.position.set_us(self.current_pos_us());
             // receiver_count takes the broadcast lock. Check at position updates
             // so attaching a visualizer never puts a lock on every sample.
@@ -344,7 +344,7 @@ pub enum SwitchPlan {
     /// A track was selected and is ready to be loaded in background.
     Load {
         load_id: u64,
-        track: Track,
+        track: Box<Track>,
         context_href: String,
         attempts: usize,
         liked_needs_refresh: bool,
@@ -571,14 +571,9 @@ impl PlayerManager {
         }
     }
 
-    /// Returns whether an audio output sink is active.
-    pub fn has_audio_sink(&self) -> bool {
-        self.stream_state.is_some()
-    }
-
     /// Opens the output device on the first playback request and reuses it across tracks.
     pub(super) fn ensure_audio_sink(&mut self) -> bool {
-        if !self.has_audio_sink() {
+        if self.stream_state.is_none() {
             let Ok(handle) = DeviceSinkBuilder::open_default_sink() else {
                 warn!("no audio output device available (running headless)");
                 return false;
@@ -619,11 +614,10 @@ impl PlayerManager {
         if self.context_uri != context_uri || self.queue.is_empty() {
             return None;
         }
-        if let Some(t_uri) = track_uri {
-            if !self.queue.iter().any(|t| t.uri == t_uri) {
+        if let Some(t_uri) = track_uri
+            && !self.queue.iter().any(|t| t.uri == t_uri) {
                 return None;
             }
-        }
         Some(self.queue.clone())
     }
 
@@ -697,12 +691,11 @@ impl PlayerManager {
         if let Some(ref tracker) = self.active_pos {
             return tracker.display_ms();
         }
-        if self.playing {
-            if let Some(started) = self.play_started_at {
+        if self.playing
+            && let Some(started) = self.play_started_at {
                 let elapsed = started.elapsed().as_millis() as f64;
                 return self.position_ms + elapsed;
             }
-        }
         self.position_ms
     }
 
@@ -798,7 +791,7 @@ impl PlayerManager {
         self.play_started_at = None;
         SwitchPlan::Load {
             load_id,
-            track,
+            track: Box::new(track),
             context_href,
             attempts,
             liked_needs_refresh,
@@ -823,11 +816,10 @@ impl PlayerManager {
         }
         self.loading = false;
         self.interrupted_position = None;
-        if let (Some(track), Some(decoded_ms)) = (self.current_track.as_mut(), prepared.duration_ms) {
-            if track.duration_ms <= 0.0 && decoded_ms > 0.0 {
+        if let (Some(track), Some(decoded_ms)) = (self.current_track.as_mut(), prepared.duration_ms)
+            && track.duration_ms <= 0.0 && decoded_ms > 0.0 {
                 track.duration_ms = decoded_ms;
             }
-        }
         let seek_ms = self.pending_seek_ms.take();
         if let Some(ref mut st) = self.stream_state {
             st.player.stop();
@@ -1040,11 +1032,10 @@ impl PlayerManager {
         if self.current_track.is_none() && !self.loading {
             return Ok(());
         }
-        if let Some(ref st) = self.stream_state {
-            if !self.loading {
+        if let Some(ref st) = self.stream_state
+            && !self.loading {
                 st.player.play();
             }
-        }
         self.playing = true;
         if !self.loading {
             self.play_started_at = Some(Instant::now());

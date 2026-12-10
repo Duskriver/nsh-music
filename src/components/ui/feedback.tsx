@@ -6,8 +6,7 @@ import type { JSX } from "nsh";
 import { Button, Toast, type ToastEntry, ToastStack } from "nsh/base";
 import { t } from "../../i18n";
 import { choose, dismiss, dismissNewest, setToastsExpanded, toastContent, toasts } from "../../state/feedback";
-import { phoneLayout } from "../layout";
-import { PHONE_CARD_WIDTH, PHONE_HERO_SIZE, PHONE_LIBRARY_COVER, PHONE_TRACK_COVER, phoneTrackHeightClass } from "../library/phone-metrics";
+import { PHONE_CARD_WIDTH, PHONE_HERO_SIZE, PHONE_LIBRARY_COVER, PHONE_TRACK_COVER, phoneLayout, phoneTrackHeightClass } from "../layout";
 import { ActionButton, focusRing, terminal } from "./controls";
 import { REVEAL_IN, REVEAL_OUT, SKELETON_PULSE } from "./motion";
 import { EASE_CLASS } from "./tokens";
@@ -281,7 +280,7 @@ function TrackRowBones(props: { index: number; albumOrder?: boolean; compact?: b
 
 /** Track rows loading, as a track list lays them out (a page's list, or the
  * songs of a search). */
-export function RowsSkeleton(props: { rows?: number; header?: boolean; albumOrder?: boolean; compact?: boolean }) {
+function RowsSkeleton(props: { rows?: number; header?: boolean; albumOrder?: boolean; compact?: boolean }) {
   const rows = Array.from({ length: props.rows ?? 8 }, (_, i) => i);
   return (
     <View accessibilityLabel="Loading" testID="skeleton">

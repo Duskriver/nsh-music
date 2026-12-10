@@ -15,6 +15,7 @@ import { Icon, type IconColor, iconMotion, type IconName, SwapIcon } from "./ico
 import { lazyMotion } from "./motion";
 import { regionItem } from "./regions";
 import { DISTANCE, DURATION, DURATION_CLASS, EASE_CLASS, SCALE, SMOOTH_OUT } from "./tokens";
+import logo from "../../../assets/icon.png";
 
 /** The app runs in a terminal: Cells and text, no images. */
 export const terminal = platform.idiom === "terminal";
@@ -643,4 +644,16 @@ export function SettingRow(props: {
       </View>
     </View>
   );
+}
+
+/** The nsh-music logo, sized in points. */
+export function Logo(props: { size?: number }) {
+  const size = () => props.size ?? 32;
+  return <Image src={logo} accessibilityElementsHidden style={{ width: size(), height: size() }} />;
+}
+
+/** A time in monospace digits. `class` takes the usual text classes (size,
+ * colour, opacity, width, alignment). */
+export function Digits(props: { children: string; class?: string }) {
+  return <Text class={`font-mono tabular-nums ${props.class ?? ""}`}>{props.children}</Text>;
 }

@@ -7,9 +7,8 @@ import { computed, List, type ListRef, reduceMotion, Text, untracked, View } fro
 import { t } from "../i18n";
 import { type Collection, kindOf } from "../backend/types";
 import { AppPage } from "../components/page";
-import { layout, pageEnd, phoneLayout, playerOverlap, wideTracks } from "../components/layout";
+import { layout, pageEnd, PHONE_HERO_SIZE, phoneLayout, phoneTrackHeight, playerOverlap, wideTracks } from "../components/layout";
 import { CardGrid } from "../components/library/cards";
-import { PHONE_HERO_SIZE, phoneTrackHeight } from "../components/library/phone-metrics";
 import { sortTracks, trackReversed, trackSort, trackView } from "../components/library/track-sort";
 import { TrackSortMenu } from "../components/library/track-sort-menu";
 import { TrackHeader, TrackRow } from "../components/library/tracks";

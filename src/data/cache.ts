@@ -8,10 +8,9 @@ import type { Backend, CacheEntryKind, CacheStats, CacheUpdate, CachedValue } fr
 import { backend } from "../state/engine";
 
 export const GIB = 1024 * 1024 * 1024;
-export const MIB = 1024 * 1024;
-export const KIB = 1024;
+const MIB = 1024 * 1024;
+const KIB = 1024;
 
-export const AUDIO_CACHE_DEFAULT_GIB = 0.5;
 export const AUDIO_CACHE_MAX_GIB = 8;
 export const AUDIO_CACHE_STEP_GIB = 0.5;
 export const META_CACHE_LIMIT_BYTES = 64 * MIB;

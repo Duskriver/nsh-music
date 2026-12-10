@@ -5,9 +5,8 @@
 import { computed, List, signal, Text, untracked, View } from "nsh";
 import { t } from "../i18n";
 import type { Item } from "../backend/types";
-import { pageEnd, phoneLayout } from "../components/layout";
+import { pageEnd, PHONE_LIBRARY_COVER, PHONE_LIBRARY_ROW, phoneLayout } from "../components/layout";
 import { fallbackIcon } from "../components/library/cards";
-import { PHONE_LIBRARY_COVER, PHONE_LIBRARY_ROW } from "../components/library/phone-metrics";
 import { AppPage } from "../components/page";
 import { ActionButton, Cover, focusRing, Pressable, SegmentedControl, terminal } from "../components/ui/controls";
 import { EmptyState, ErrorState, LibrarySkeleton, Reveal } from "../components/ui/feedback";

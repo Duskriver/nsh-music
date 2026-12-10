@@ -20,8 +20,8 @@ fn aes_128_ecb_encrypt_with(cipher: &Aes128, data: &[u8]) -> Vec<u8> {
     buf.extend_from_slice(data);
     buf.resize(data.len() + pad_len, pad_len as u8);
 
-    for chunk in buf.chunks_exact_mut(16) {
-        let block: &mut Array<u8, _> = chunk.try_into().expect("16-byte AES block");
+    for chunk in buf.as_chunks_mut::<16>().0 {
+        let block: &mut Array<u8, _> = chunk.into();
         cipher.encrypt_block(block);
     }
     buf

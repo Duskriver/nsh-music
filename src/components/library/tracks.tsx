@@ -2,18 +2,16 @@
 // recycling `List`, so it reads its track where it is used and keeps no
 // state of its own.
 
-import { Digits } from "../ui/digits";
 import { computed, Text, untracked, View } from "nsh";
 import { t } from "../../i18n";
 import { clock, type Track } from "../../backend/types";
 import { isCurrentTrack, isPlaying } from "../../state/player";
-import { phoneLayout } from "../layout";
-import { Cover, LAYER, focusRing, keyRing, Pressable, terminal } from "../ui/controls";
+import { PHONE_TRACK_COVER, phoneLayout, phoneTrackHeightClass } from "../layout";
+import { Cover, Digits, LAYER, focusRing, keyRing, Pressable, terminal } from "../ui/controls";
 import type { ListKeys } from "../ui/list-keys";
 import { PlayingBars } from "../ui/playing";
 import { Icon } from "../ui/icons";
 import { listItemEntrance, type ListWave, WAVE } from "../ui/motion";
-import { PHONE_TRACK_COVER, phoneTrackHeightClass } from "./phone-metrics";
 
 /** The header row above a track list. */
 export function TrackHeader(props: { showAlbum: boolean }) {

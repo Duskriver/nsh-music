@@ -148,13 +148,12 @@ impl BackgroundRefresh {
                     let _ = reply.send(result.clone());
                 }
             }
-        }) {
-            if let Some(waiters) = self.pending.lock().unwrap().remove(&key) {
+        })
+            && let Some(waiters) = self.pending.lock().unwrap().remove(&key) {
                 for reply in waiters {
                     let _ = reply.send(Err(EngineError::new(ErrorCode::Internal, "网易云后台请求队列已满")));
                 }
             }
-        }
     }
 }
 

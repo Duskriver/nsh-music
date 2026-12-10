@@ -210,12 +210,6 @@ export function coverColorsQuery(image: () => string): Accessor<string[]> {
   });
 }
 
-/** A cover's leading colour, or "" (see `coverColorsQuery`). */
-export function coverColorQuery(image: () => string): Accessor<string> {
-  const colors = coverColorsQuery(image);
-  return () => colors()[0] ?? "";
-}
-
 /** Short-lived in-memory LRU over SQLite's 30-day lyrics table so rapid track
  * scrubbing stays instant while updates invalidate cleanly. */
 const lyricsMemo = new Map<string, Lyrics>();
@@ -243,21 +237,14 @@ onMetadataCleared(() => {
 async function loadLyrics(uri: string, force: boolean): Promise<Lyrics> {
   if (!force) {
     const known = lyricsMemo.get(uri);
-    if (known) {
-      rememberLyrics(uri, known);
-      const peek = backend.peekLyrics(uri);
+    const peek = backend.peekLyrics(uri);
+    if (known || peek) {
+      const data = known ?? peek!.data;
+      rememberLyrics(uri, data);
       if (peek && !peek.fresh) {
         void backend.revalidate("lyrics", uri).catch(() => {});
       }
-      return known;
-    }
-    const peek = backend.peekLyrics(uri);
-    if (peek) {
-      rememberLyrics(uri, peek.data);
-      if (!peek.fresh) {
-        void backend.revalidate("lyrics", uri).catch(() => {});
-      }
-      return peek.data;
+      return data;
     }
   }
   const lyrics = await backend.lyrics(uri, force);

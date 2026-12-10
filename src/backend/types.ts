@@ -210,7 +210,6 @@ export function lineAt(lyrics: Lyrics, ms: number): number {
 
 export const GIB = 1024 * 1024 * 1024;
 export const DEFAULT_AUDIO_CACHE_LIMIT_BYTES = 0.5 * GIB;
-export const MAX_AUDIO_CACHE_LIMIT_BYTES = 8 * GIB;
 export const META_CACHE_LIMIT_BYTES = 64 * 1024 * 1024;
 
 export type CacheEntryKind =
