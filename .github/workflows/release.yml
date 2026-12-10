@@ -1,5 +1,6 @@
-# Packages nsh-music for macOS, Linux, Windows, Android and the terminal. A tag `vX.Y.Z` publishes them as a GitHub release; running it by
-# hand only builds them (workflow artifacts). The installers' asset names carry no version, so
+# Packages nsh-music for macOS, Linux, Windows, Android and the terminal. A tag `vX.Y.Z` publishes them as a GitHub release.
+# A manual run builds artifacts by default, or publishes from an existing tag if one is supplied.
+# The installers' asset names carry no version, so
 # `releases/latest/download/<asset>`, which install.sh and install.ps1 use, always resolves. The versioned archives
 # and `latest.json` beside them are what the app's updater (`nsh.json` "updater") fetches.
 name: Release
@@ -7,16 +8,22 @@ on:
   push:
     tags: ["v*"]
   workflow_dispatch:
+    inputs:
+      release_tag:
+        description: Existing release tag to build and publish (leave empty to build only)
+        type: string
+        required: false
 
 permissions:
   contents: read
 
 concurrency:
-  group: release-${{ github.ref }}
+  group: release-${{ inputs.release_tag && format('refs/tags/{0}', inputs.release_tag) || github.ref }}
   cancel-in-progress: false
 
 env:
   CARGO_TERM_COLOR: always
+  RELEASE_TAG: ${{ github.ref_type == 'tag' && github.ref_name || inputs.release_tag }}
 
 defaults:
   run:
@@ -35,6 +42,8 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.RELEASE_TAG && format('refs/tags/{0}', env.RELEASE_TAG) || github.sha }}
 
       # QuickJS is C (bindgen needs libclang); the Linux host links GTK 4, WebKitGTK (NSH's web views), GStreamer
       # (NSH's audio) and ALSA (rodio).
@@ -91,12 +100,12 @@ jobs:
               "$cli_sha"*) ;;
               *)
                 message="The nightly nsh CLI ($cli_sha) is not the NSH commit native/Cargo.lock holds ($locked_sha)."
-                if [ "$GITHUB_REF_TYPE" = tag ]; then echo "::error::$message"; exit 1; fi
+                if [ -n "$RELEASE_TAG" ]; then echo "::error::$message"; exit 1; fi
                 echo "::warning::$message" ;;
             esac
           elif [ "$cli_ver" != "$locked_ver" ]; then
             message="The nsh CLI ($cli_ver) does not match native/Cargo.lock's nsh-core ($locked_ver)."
-            if [ "$GITHUB_REF_TYPE" = tag ]; then echo "::error::$message"; exit 1; fi
+            if [ -n "$RELEASE_TAG" ]; then echo "::error::$message"; exit 1; fi
             echo "::warning::$message"
           fi
 
@@ -106,7 +115,7 @@ jobs:
           ASSET: ${{ matrix.asset }}
         run: |
           args=(--build "$GITHUB_RUN_NUMBER")
-          [ "$GITHUB_REF_TYPE" != tag ] || args+=(--app-version "${GITHUB_REF_NAME#v}")
+          [ -z "$RELEASE_TAG" ] || args+=(--app-version "${RELEASE_TAG#v}")
           out="$RUNNER_TEMP/out"
           mkdir -p release-assets
           nsh package --target "$TARGET" -o "$out" "${args[@]}"
@@ -225,7 +234,7 @@ jobs:
           ASSET: ${{ matrix.tui }}
         run: |
           args=(--build "$GITHUB_RUN_NUMBER")
-          [ "$GITHUB_REF_TYPE" != tag ] || args+=(--app-version "${GITHUB_REF_NAME#v}")
+          [ -z "$RELEASE_TAG" ] || args+=(--app-version "${RELEASE_TAG#v}")
           out="$RUNNER_TEMP/tui"
           nsh package --target tui -o "$out" "${args[@]}"
           archive="$out/nsh-music.tar.gz"
@@ -247,7 +256,9 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-java@v4
+        with:
+          ref: ${{ env.RELEASE_TAG && format('refs/tags/{0}', env.RELEASE_TAG) || github.sha }}
+      - uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: 21
@@ -259,7 +270,12 @@ jobs:
           key: release-android
           workspaces: native
       - name: Install Android SDK components
-        run: sdkmanager 'platforms;android-36' 'build-tools;36.0.0' 'ndk;28.2.13676358'
+        run: |
+          sdkmanager=$(find "$ANDROID_HOME/cmdline-tools" -path '*/bin/sdkmanager' -type f | sort -V | tail -n 1)
+          [ -n "$sdkmanager" ] || { echo '::error::Android SDK command-line tools are missing'; exit 1; }
+          "$sdkmanager" --sdk_root="$ANDROID_HOME" 'platforms;android-36' 'build-tools;36.0.0' 'ndk;28.2.13676358'
+      - name: Install clang for QuickJS
+        run: sudo apt-get update && sudo apt-get install -y clang libclang-dev
       - name: Install the locked NSH CLI
         run: bash .github/install-nsh.sh
       - name: Build and verify the signed Android APK
@@ -268,8 +284,8 @@ jobs:
           NSH_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_RELEASE_KEYSTORE_PASSWORD }}
         run: |
           args=(--build "$GITHUB_RUN_NUMBER" --abi arm64-v8a,armeabi-v7a)
-          if [ "$GITHUB_REF_TYPE" = tag ]; then
-            args+=(--app-version "${GITHUB_REF_NAME#v}")
+          if [ -n "$RELEASE_TAG" ]; then
+            args+=(--app-version "${RELEASE_TAG#v}")
             : "${ANDROID_KEYSTORE:?Missing ANDROID_RELEASE_KEYSTORE}"
             : "${NSH_KEYSTORE_PASSWORD:?Missing ANDROID_RELEASE_KEYSTORE_PASSWORD}"
           fi
@@ -301,13 +317,15 @@ jobs:
           if-no-files-found: error
 
   publish:
-    if: github.ref_type == 'tag'
+    if: github.ref_type == 'tag' || inputs.release_tag != ''
     needs: [package, android]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.RELEASE_TAG && format('refs/tags/{0}', env.RELEASE_TAG) || github.sha }}
       # `nsh update-manifest`. Building the locked CLI needs clang for QuickJS.
       - name: Install clang
         run: sudo apt-get update && sudo apt-get install -y clang libclang-dev
@@ -327,7 +345,7 @@ jobs:
       # The app fetches `releases/latest/download/latest.json` and the versioned archives it names (nsh/updater).
       - name: Write the update manifest
         run: |
-          version="${GITHUB_REF_NAME#v}"
+          version="${RELEASE_TAG#v}"
           jq --arg version "$version" '.version = $version' nsh.json > "$RUNNER_TEMP/nsh.json"
           mv "$RUNNER_TEMP/nsh.json" nsh.json
           archives=()
@@ -346,8 +364,8 @@ jobs:
           sha256sum * > sha256sums
           cat sha256sums
 
-          version="${GITHUB_REF_NAME#v}"
-          base="https://github.com/$GH_REPO/releases/download/$GITHUB_REF_NAME"
+          version="${RELEASE_TAG#v}"
+          base="https://github.com/$GH_REPO/releases/download/$RELEASE_TAG"
           notes="$RUNNER_TEMP/release-notes.md"
           sed -e "s|__VERSION__|$version|g" -e "s|__BASE__|$base|g" -e "s|__REPO__|$GH_REPO|g" > "$notes" <<'EOF'
           ## 下载指南 / Downloads
@@ -378,7 +396,7 @@ jobs:
           > **macOS 首次打开提示「无法验证开发者」或「已损坏」**：可在终端执行 `xattr -cr /Applications/nsh-music.app`，或在访达中按住 Control 右键点击应用选择「打开」。
           EOF
 
-          if generated="$(gh api "repos/$GH_REPO/releases/generate-notes" -f "tag_name=$GITHUB_REF_NAME" --jq '.body' 2>/dev/null)" && [ -n "$generated" ]; then
+          if generated="$(gh api "repos/$GH_REPO/releases/generate-notes" -f "tag_name=$RELEASE_TAG" --jq '.body' 2>/dev/null)" && [ -n "$generated" ]; then
             printf '\n---\n\n%s\n' "$generated" >> "$notes"
           fi
 
@@ -408,9 +426,9 @@ jobs:
             esac
           done
 
-          if gh release view "$GITHUB_REF_NAME" > /dev/null 2>&1; then
-            gh release edit "$GITHUB_REF_NAME" --title "nsh-music $GITHUB_REF_NAME" --notes-file "$notes"
-            gh release upload "$GITHUB_REF_NAME" "${upload_args[@]}" --clobber
+          if gh release view "$RELEASE_TAG" > /dev/null 2>&1; then
+            gh release edit "$RELEASE_TAG" --title "nsh-music $RELEASE_TAG" --notes-file "$notes"
+            gh release upload "$RELEASE_TAG" "${upload_args[@]}" --clobber
           else
-            gh release create "$GITHUB_REF_NAME" "${upload_args[@]}" --verify-tag --notes-file "$notes" --title "nsh-music $GITHUB_REF_NAME"
+            gh release create "$RELEASE_TAG" "${upload_args[@]}" --verify-tag --notes-file "$notes" --title "nsh-music $RELEASE_TAG"
           fi
