@@ -346,6 +346,8 @@ jobs:
           ls -l
       # The app fetches `releases/latest/download/latest.json` and the versioned archives it names (nsh/updater).
       - name: Write the update manifest
+        env:
+          GH_REPO: ${{ github.repository }}
         run: |
           version="${RELEASE_TAG#v}"
           jq --arg version "$version" '.version = $version' nsh.json > "$RUNNER_TEMP/nsh.json"
@@ -354,9 +356,12 @@ jobs:
           for f in release-assets/nsh-music-"$version"-*.tar.gz release-assets/nsh-music-"$version"-*.zip; do
             [ -f "$f" ] && archives+=("$f")
           done
-          if [ ${#archives[@]} -gt 0 ]; then
-            nsh update-manifest "${archives[@]}" --out release-assets
-          fi
+          [ ${#archives[@]} -gt 0 ] || { echo '::error::Missing desktop update archives'; exit 1; }
+          apk=nsh-music-android.apk
+          [ -s "release-assets/$apk" ] || { echo "::error::Missing Android release asset $apk"; exit 1; }
+          android_url="https://github.com/$GH_REPO/releases/download/$RELEASE_TAG/$apk"
+          nsh update-manifest "${archives[@]}" --link "android=$android_url" --out release-assets
+          jq -e --arg url "$android_url" '.platforms.android.url == $url' release-assets/latest.json > /dev/null
       - name: Publish the release
         env:
           GH_TOKEN: ${{ github.token }}
