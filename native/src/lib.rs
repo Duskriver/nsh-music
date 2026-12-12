@@ -4,17 +4,20 @@ pub mod audio;
 pub mod exports;
 pub mod media;
 pub mod music;
+pub mod room;
 pub mod theme;
 pub mod version;
 
 #[cfg(target_os = "android")]
 mod android;
+mod android_update;
 
 use nsh_core::prelude::*;
 
 pub use audio::AudioMeter;
 pub use exports::MusicEngine;
 pub use media::MediaControls;
+pub use room::MusicRoom;
 pub use theme::SystemTheme;
 pub use version::Version;
 
@@ -36,8 +39,10 @@ fn native(registry: &mut Registry) {
     nsh_core::image::loader::loader().set_encoded_limit(ENCODED_IMAGE_MEMORY);
     registry
         .class::<MusicEngine>()
+        .class::<MusicRoom>()
         .class::<MediaControls>()
         .class::<SystemTheme>()
         .class::<AudioMeter>()
+        .module::<android_update::AndroidUpdate>()
         .module::<Version>();
 }

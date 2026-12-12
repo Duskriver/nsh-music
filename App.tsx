@@ -7,7 +7,7 @@
 import { cleanup, keymap, mount, safeArea, signal, View } from "nsh";
 import { layout } from "./src/components/layout";
 import { NowPlayingSheet } from "./src/components/player/now-playing";
-import { MINI_PLAYER_GAP, MINI_PLAYER_HEIGHT } from "./src/components/player/player-bar";
+import { MINI_PLAYER_GAP, MINI_PLAYER_HEIGHT, miniPlayerShown } from "./src/components/player/player-bar";
 import { Toaster } from "./src/components/ui/feedback";
 import { TitleBar } from "./src/components/ui/title-bar";
 import { AboutDialog, FirstRunSheet, ShortcutsDialog, SigningInDialog } from "./src/pages/dialogs";
@@ -24,7 +24,8 @@ import { positionAt } from "./src/backend/types";
 import { isDemo } from "./src/state/engine";
 import { announce } from "./src/state/feedback";
 import { setNowPlayingOpen, setShortcutsOpen } from "./src/state/overlays";
-import { hasTrack, next, pause, play, player, previous, seek, toggle } from "./src/state/player";
+import { next, pause, play, player, previous, seek, toggle } from "./src/state/player";
+import { startMusicRoom } from "./src/state/room";
 import { hideOnClose } from "./src/state/settings";
 
 /** How often a long-running app looks for updates again. */
@@ -90,7 +91,7 @@ function App() {
     if (layout() !== "phone") return layout() === "desktop" ? 96 : 140;
     // The toaster already adds the system inset; the measured tab bar includes it.
     const tabs = Math.max(0, (tabsHeight() ?? 56 + safeArea().bottom) - safeArea().bottom);
-    return tabs + 8 + (hasTrack() ? MINI_PLAYER_HEIGHT + MINI_PLAYER_GAP : 0);
+    return tabs + 8 + (miniPlayerShown() ? MINI_PLAYER_HEIGHT + MINI_PLAYER_GAP : 0);
   };
   return (
     <View class="flex-1 bg-sidebar">
@@ -121,4 +122,5 @@ function App() {
   );
 }
 
+startMusicRoom();
 mount(App);

@@ -44,9 +44,11 @@
 // Upload the archives and/or package, then latest.json and latest.json.sig,
 // as assets of a published (not draft, not prerelease) GitHub Release.
 
-import { openUrl } from "nsh";
+import { openUrl, platform, signal } from "nsh";
 import { isAvailable as canRestart } from "nsh/desktop";
 import * as nshUpdater from "nsh/updater";
+import { AndroidUpdate } from "nsh-music/native";
+import { t } from "../i18n";
 
 /** Where `checkForUpdates` reports what it found. */
 export interface UpdateOptions {
@@ -96,6 +98,10 @@ interface State {
 }
 
 const states = new WeakMap<Updater, State>();
+const androidDownload = signal(false);
+
+/** Whether an Android APK download is in progress. */
+export const downloadingAndroidUpdate = () => androidDownload();
 
 function stateOf(updater: Updater): State {
   let state = states.get(updater);
@@ -109,8 +115,9 @@ function stateOf(updater: Updater): State {
  * there is none, for a newer app. An app this run can install is
  * downloaded first, as a package is, and offered once it is ready: Restart
  * installs and relaunches now, while On quit stages it quietly to swap
- * when the app exits without interrupting playback. One that cannot be
- * installed (or downloaded) here is offered as a link.
+ * when the app exits without interrupting playback. Android hands the APK
+ * to the system installer after the user starts its download. Other builds
+ * that cannot be installed or downloaded here are offered as a link.
  * Resolves when done; never rejects. In development runs and on the web
  * it finds nothing.
  */
@@ -151,6 +158,10 @@ async function runCheck(state: State, opts: UpdateOptions, updater: Updater): Pr
       return;
     }
     if (state.staged === app.version) return;
+    if (platform.os === "android") {
+      offerAndroidUpdate(state, offer, app, opts);
+      return;
+    }
     if (app.canInstall) {
       const same = state.downloaded?.version === app.version && state.downloaded.url === app.url;
       if (!same) {
@@ -185,6 +196,38 @@ async function runCheck(state: State, opts: UpdateOptions, updater: Updater): Pr
   } catch (error) {
     console.warn("update check failed:", error);
   }
+}
+
+function offerAndroidUpdate(
+  state: State,
+  offer: number,
+  app: Pick<nshUpdater.AppUpdate, "version" | "url">,
+  opts: UpdateOptions,
+) {
+  const start = () => void runAction(state, offer, async () => {
+    androidDownload.set(true);
+    opts.notify(t("settings.updates.androidDownloading"));
+    try {
+      if (!await AndroidUpdate.downloadAndInstall(app.version, app.url)) {
+        opts.notify(t("settings.updates.androidReady"), {
+          label: t("settings.updates.androidInstall"),
+          run: start,
+        });
+      }
+    } catch (error) {
+      console.warn("Android update failed:", error);
+      opts.notify(t("settings.updates.androidFailed"), {
+        label: t("settings.updates.androidRetry"),
+        run: start,
+      });
+    } finally {
+      androidDownload.set(false);
+    }
+  });
+  opts.notify(t("settings.updates.androidAvailable", { version: app.version }), {
+    label: t("settings.updates.androidDownload"),
+    run: start,
+  });
 }
 
 /** Runs `go` for the action of `offer`, unless a later check offered

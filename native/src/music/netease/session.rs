@@ -16,7 +16,11 @@ use tokio::sync::{oneshot, watch};
 use super::{
     client::{AudioSelection, DownloadOutcome, NetEaseClient, QrAttempt, QrLogin, QrPollResult},
     http::{API_TIMEOUT, PLAY_START_TIMEOUT, RequestLimits, timeout_error},
-    player::{PlayerManager, PreparedAudio, SwitchPlan, TickAction, context_href_of, prepare_track_audio},
+    player::{PlayerManager, PreparedAudio, SwitchPlan, TickAction, context_href_of, prepare_room_audio, prepare_track_audio},
+};
+use crate::room::{
+    Anchor, DeviceChange, Group, Media, Playback, PlayerRequest, RoomAudioRequest, Stamp, SyncMetrics,
+    sync::{DriftAction, DriftController, PlaybackStart, now_us, target_position_us},
 };
 use crate::music::{
     cache::{CacheStore, MetaKind},
@@ -27,7 +31,7 @@ use crate::music::{
 };
 
 #[cfg(target_os = "android")]
-use crate::media::{MediaCommand, android::Backend as AndroidMedia};
+use crate::media::{MediaCommand, android::{Backend as AndroidMedia, Event as AndroidMediaEvent}};
 
 const QR_POLL_INTERVAL: Duration = Duration::from_millis(1500);
 const QR_TIMEOUT: Duration = Duration::from_secs(180);
@@ -306,6 +310,7 @@ pub(super) fn start_with_client(client: Arc<NetEaseClient>) -> (Session, watch::
                 loaded_track_load_id: 0,
                 download_done_load_id: 0,
                 current_download_ready: false,
+                room: None,
             };
             runner.run();
         })
@@ -316,7 +321,14 @@ pub(super) fn start_with_client(client: Arc<NetEaseClient>) -> (Session, watch::
 
 #[cfg(target_os = "android")]
 fn android_media(queue: mpsc::Sender<Request>) -> Option<AndroidMedia> {
-    AndroidMedia::new(move |command, position| {
+    AndroidMedia::new(move |event| {
+        let (command, position) = match event {
+            AndroidMediaEvent::Focus(playing) => {
+                let _ = queue.send(Request::PlatformFocus(playing));
+                return;
+            }
+            AndroidMediaEvent::Command(command, position) => (command, position),
+        };
         let command = match command {
             MediaCommand::Play => Command::Play,
             MediaCommand::Pause => Command::Pause,
@@ -329,7 +341,10 @@ fn android_media(queue: mpsc::Sender<Request>) -> Option<AndroidMedia> {
             }
             MediaCommand::Raise => return,
         };
-        let _ = queue.send(Request::Command { command, reply: oneshot::channel().0 });
+        let _ = queue.send(Request::Command {
+            command,
+            reply: oneshot::channel().0,
+        });
     })
 }
 
@@ -354,11 +369,47 @@ struct ActiveLoad {
     preparing_audio: bool,
 }
 
+struct RoomPlayback {
+    group: Arc<Group>,
+    enabled_at: Instant,
+    selection: Option<Stamp>,
+    applied_seek: Option<Stamp>,
+    remote_output: Option<bool>,
+    last_audible_volume: f64,
+    missing_since: Option<Instant>,
+    retry_at: Option<Instant>,
+    last_seek_at: Option<Instant>,
+    drift: DriftController,
+    ended: bool,
+    device_paused: bool,
+}
+
+impl RoomPlayback {
+    fn select(&mut self, id: Stamp) {
+        self.selection = Some(id);
+        self.applied_seek = None;
+        self.remote_output = None;
+        self.missing_since = None;
+        self.retry_at = None;
+        self.last_seek_at = None;
+        self.drift = DriftController::default();
+        self.group.metrics.send_replace(None);
+        self.ended = false;
+    }
+
+    fn follows_remote(&self) -> bool {
+        self.selection
+            .as_ref()
+            .is_some_and(|id| id.author != self.group.key)
+    }
+}
+
 enum RunnerEvent {
     AudioPrepared {
         load_id: u64,
         result: Box<Result<PreparedAudio, EngineError>>,
     },
+    RoomTrackMetadata { load_id: u64, track: Track },
     AudioDownloadFinished {
         load_id: u64,
         outcome: DownloadOutcome,
@@ -419,6 +470,7 @@ struct NetEaseRunner {
     loaded_track_load_id: u64,
     download_done_load_id: u64,
     current_download_ready: bool,
+    room: Option<RoomPlayback>,
 }
 
 impl NetEaseRunner {
@@ -433,6 +485,9 @@ impl NetEaseRunner {
 
         if self.player.as_ref().is_some_and(PlayerManager::needs_tick) {
             clamp(Duration::from_millis(100));
+        }
+        if self.room.is_some() {
+            clamp(Duration::from_millis(60));
         }
         if let Some(active) = &self.active_load {
             clamp(active.deadline.saturating_duration_since(Instant::now()).min(Duration::from_millis(100)));
@@ -468,6 +523,9 @@ impl NetEaseRunner {
                 Ok(Request::Wake) => {
                     self.drain_events();
                 }
+                Ok(Request::Room(request)) => self.handle_room_request(request),
+                #[cfg(target_os = "android")]
+                Ok(Request::PlatformFocus(playing)) => self.platform_focus(playing),
                 Ok(Request::SignIn) => {
                     self.start_sign_in();
                     self.publish();
@@ -488,6 +546,9 @@ impl NetEaseRunner {
                     self.publish();
                 }
                 Ok(Request::Shutdown(ack)) => {
+                    if let Some(room) = self.room.take() {
+                        room.group.closed.cancel();
+                    }
                     self.cancel_sign_in();
                     self.search_seq.fetch_add(1, Ordering::AcqRel);
                     self.prefetch.cancel();
@@ -510,15 +571,21 @@ impl NetEaseRunner {
 
             self.drain_events();
 
-            // 1. Tick player
-            let tick_action = self
-                .player
-                .as_mut()
-                .map_or(TickAction::None, PlayerManager::tick);
+            self.tick_room();
+            let tick_action = self.player.as_mut().map_or(TickAction::None, PlayerManager::tick);
+            if matches!(tick_action, TickAction::ReplayCurrent | TickAction::Ended)
+                && let Some(room) = self.room.as_mut().filter(|room| room.follows_remote())
+            {
+                room.ended = true;
+                let _ = self.player.as_mut().unwrap().pause();
+                self.publish();
+                continue;
+            }
             match tick_action {
                 TickAction::None => {}
                 TickAction::Changed => self.publish(),
                 TickAction::StreamFailed(error) => {
+                    self.room_load_failed(true);
                     self.current_download_ready = false;
                     self.prefetch.cancel();
                     if self.snapshot.health.status == crate::music::model::HealthStatus::Ready {
@@ -538,13 +605,24 @@ impl NetEaseRunner {
                             .as_mut()
                             .unwrap()
                             .begin_track_load(track, href, 0);
-                        self.launch_switch(plan, None, false, None);
+                        if self.claim_automatic_room_selection() {
+                            self.launch_switch(plan, None, false, None);
+                        }
                     }
                 }
                 TickAction::Ended => {
                     if let Some(ref mut p) = self.player {
                         match p.prepare_next() {
-                            Ok(plan) => self.launch_switch(plan, None, true, None),
+                            Ok(plan @ SwitchPlan::Load { .. }) => {
+                                if self.claim_automatic_room_selection() {
+                                    self.launch_switch(plan, None, true, None);
+                                }
+                            }
+                            Ok(SwitchPlan::Paused) => {
+                                if let Some(room) = &self.room { room.group.control(Some(false), None); }
+                                let _ = p.pause();
+                                self.publish();
+                            }
                             Err(_) => self.publish(),
                         }
                     }
@@ -622,10 +700,53 @@ impl NetEaseRunner {
                 match *result {
                     Ok(prepared) => {
                         let immediate = prepared.download_finished;
-                        let playback = self.request_audio_focus(self.snapshot.player.playing);
+                        let local_output = self.room.as_ref().map(|room| room.group.settings());
+                        let starting = self.snapshot.player.playing
+                            && local_output.is_none_or(|out| {
+                                out.enabled
+                                    && out.volume > 0.0
+                                    && self.room.as_ref().is_none_or(|room| !room.device_paused)
+                            });
+                        let mut playback = self.request_audio_focus(starting);
+                        if playback.is_err()
+                            && let Some(room) = &mut self.room
+                        {
+                            room.device_paused = true;
+                            self.player
+                                .as_mut()
+                                .unwrap()
+                                .set_room_output(local_output.map(|mut out| {
+                                    out.enabled = false;
+                                    out
+                                }));
+                            playback = Ok(());
+                        }
                         if let Some(ref mut p) = self.player {
                             if playback.is_err() {
                                 let _ = p.pause();
+                            }
+                            if let Some(room) = &mut self.room
+                                && let Some(desired) = room.group.playback()
+                                && room.selection.as_ref() == Some(&desired.id)
+                                && desired.id.author == room.group.key
+                            {
+                                room.applied_seek = Some(desired.seek.stamp.clone());
+                                if desired.playing.value && room.group.has_remote_output() {
+                                    p.schedule_room_start(PlaybackStart::source(
+                                        now_us(),
+                                        desired.seek.value,
+                                        true,
+                                        p.output_delay_us(),
+                                        room.group.latency_ms(),
+                                    ));
+                                } else if desired.seek.value != 0
+                                    || desired.seek.stamp != desired.id
+                                {
+                                    let _ = p.seek(desired.seek.value as f64 / 1_000.0);
+                                }
+                                if !desired.playing.value {
+                                    let _ = p.pause();
+                                }
                             }
                             p.finish_track_load(load_id, prepared);
                         }
@@ -655,6 +776,10 @@ impl NetEaseRunner {
                         } else if let Some(ref mut p) = self.player {
                             p.fail_audio_load(load_id);
                         }
+                        self.room_load_failed(true);
+                        if self.room.is_some() && active.reply.is_some() {
+                            self.snapshot.health.error = Some(err.clone());
+                        }
                         if let Some(reply) = active.reply.take() {
                             let _ = reply.send(Err(err));
                         } else if self.snapshot.health.status == crate::music::model::HealthStatus::Ready {
@@ -662,6 +787,18 @@ impl NetEaseRunner {
                         }
                         self.publish();
                     }
+                }
+            }
+            RunnerEvent::RoomTrackMetadata { load_id, track } => {
+                if let Some(player) = self.player.as_mut().filter(|player| player.load_seq().load(Ordering::Acquire) == load_id) {
+                    player.update_track_metadata(track);
+                    if let Some(room) = &self.room
+                        && let Some(playback) = room.group.playback().filter(|p| p.id.author == room.group.key)
+                        && let Some(media) = player.room_media()
+                    {
+                        room.group.ready(&playback.id, media, player.room_relay());
+                    }
+                    self.publish();
                 }
             }
             RunnerEvent::AudioDownloadFinished { load_id, outcome } => {
@@ -695,6 +832,7 @@ impl NetEaseRunner {
                         if let Some(ref mut p) = self.player {
                             p.fail_track_load(load_id);
                         }
+                        self.room_load_failed(false);
                         if let Some(reply) = active.reply.take() {
                             let _ = reply.send(Err(err));
                         }
@@ -719,6 +857,7 @@ impl NetEaseRunner {
                                 }
                                 Err(err) => {
                                     p.fail_track_load(load_id);
+                                    self.room_load_failed(false);
                                     if let Some(reply) = active.reply.take() {
                                         let _ = reply.send(Err(err));
                                     }
@@ -731,6 +870,7 @@ impl NetEaseRunner {
                         if let Some(ref mut p) = self.player {
                             p.fail_track_load(load_id);
                         }
+                        self.room_load_failed(false);
                         if let Some(reply) = active.reply.take() {
                             let _ = reply.send(Err(err));
                         }
@@ -759,6 +899,9 @@ impl NetEaseRunner {
     }
 
     fn spawn_prefetch(&mut self) {
+        if self.room.as_ref().is_some_and(RoomPlayback::follows_remote) {
+            return;
+        }
         let Some(ref mut p) = self.player else {
             return;
         };
@@ -813,12 +956,13 @@ impl NetEaseRunner {
                 let Some(ref mut p) = self.player else {
                     return;
                 };
-                let need_audio = p.ensure_audio_sink();
+                let need_audio = p.ensure_audio_sink() || self.room.is_some();
                 let selection = self.client.audio_selection_for_session(generation);
                 let load_seq: Arc<AtomicU64> = p.load_seq();
                 let client = Arc::clone(&self.client);
                 let events_tx = self.events_tx.clone();
                 let wake_tx = self.wake_tx.clone();
+                let needs_metadata = self.room.is_some() && track.name.is_empty();
                 let track_uri = track.uri;
 
                 let done_tx = self.events_tx.clone();
@@ -830,20 +974,30 @@ impl NetEaseRunner {
                 if std::thread::Builder::new()
                     .name("netease-track-load".into())
                     .spawn(move || {
+                        let generation_counter = Arc::clone(&load_seq);
                         let result = prepare_track_audio(
                             &client,
                             &track_uri,
                             need_audio,
                             selection,
-                            Arc::new(move || load_seq.load(Ordering::Acquire) != load_id),
+                            Arc::new(move || generation_counter.load(Ordering::Acquire) != load_id),
                             deadline,
                             Some(on_download_done),
                         );
+                        let enrich = needs_metadata && result.is_ok();
                         let _ = events_tx.send(RunnerEvent::AudioPrepared {
                             load_id,
                             result: Box::new(result),
                         });
                         let _ = wake_tx.send(Request::Wake);
+                        if enrich && load_seq.load(Ordering::Acquire) == load_id
+                            && let Some(raw_id) = crate::room::track_id(&track_uri)
+                            && let Ok(tracks) = client.song_details(&[raw_id.to_owned()], generation)
+                            && let Some(track) = tracks.into_iter().next().filter(|track| !track.name.is_empty())
+                        {
+                            let _ = events_tx.send(RunnerEvent::RoomTrackMetadata { load_id, track });
+                            let _ = wake_tx.send(Request::Wake);
+                        }
                     })
                     .is_err()
                 {
@@ -871,9 +1025,21 @@ impl NetEaseRunner {
             }
             self.prefetch.cancel();
             self.current_download_ready = false;
-            self.supersede_load();
-            if let Some(ref mut p) = self.player {
-                p.clear_session_state();
+            // Keep listening to a peer across account changes, but never keep
+            // serving this account's track or queue after the session ends.
+            if self.room.as_ref().is_some_and(RoomPlayback::follows_remote) {
+                if let Some(player) = &mut self.player {
+                    player.refresh_liked_from_cache();
+                }
+            } else {
+                if let Some(room) = &mut self.room {
+                    room.group.clear_local_playback();
+                    room.selection = None;
+                }
+                self.supersede_load();
+                if let Some(ref mut p) = self.player {
+                    p.clear_session_state();
+                }
             }
         }
         self.snapshot.signed_in = Some(auth.1);
@@ -903,6 +1069,7 @@ impl NetEaseRunner {
             if let Some(player) = &mut self.player {
                 player.expire_track_load(active.load_id, active.preparing_audio);
             }
+            self.room_load_failed(active.preparing_audio);
             if let Some(reply) = active.reply.take() {
                 let _ = reply.send(Err(timeout_error()));
             } else if active.preparing_audio && self.snapshot.health.status == crate::music::model::HealthStatus::Ready {
@@ -1013,7 +1180,748 @@ impl NetEaseRunner {
         self.publish();
     }
 
+    fn handle_room_request(&mut self, request: PlayerRequest) {
+        match request {
+            PlayerRequest::Enable { group, reply } => {
+                if self
+                    .room
+                    .as_ref()
+                    .is_some_and(|room| room.group.closed.is_cancelled())
+                {
+                    self.stop_room();
+                }
+                if self.room.is_some() || group.closed.is_cancelled() {
+                    let _ = reply.send(Err("ROOM_BUSY: 此播放器已在局域网组网中".into()));
+                    return;
+                }
+                // A room can start before the player publishes its first snapshot.
+                // Preserve the actual gain and mute before touching the audio sink.
+                let Some(player) = &self.player else {
+                    PlayerRequest::Enable { group, reply }.unavailable();
+                    return;
+                };
+                let local = player.state();
+                if local.volume != 1.0 {
+                    let _ = group.update_device(&group.key.id, DeviceChange::Volume(local.volume));
+                }
+                if local.muted {
+                    let _ = group.update_device(&group.key.id, DeviceChange::Enabled(false));
+                }
+                self.room = Some(RoomPlayback {
+                    group,
+                    enabled_at: Instant::now(),
+                    selection: None,
+                    applied_seek: None,
+                    remote_output: None,
+                    last_audible_volume: if local.volume > 0.0 { local.volume } else { 1.0 },
+                    missing_since: None,
+                    retry_at: None,
+                    last_seek_at: None,
+                    drift: DriftController::default(),
+                    ended: false,
+                    device_paused: false,
+                });
+                self.tick_room();
+                let _ = reply.send(Ok(()));
+            }
+            PlayerRequest::Disable { group } => {
+                if self
+                    .room
+                    .as_ref()
+                    .is_some_and(|room| Arc::ptr_eq(&room.group, &group))
+                {
+                    self.stop_room();
+                }
+            }
+        }
+    }
+
+    fn stop_room(&mut self) {
+        if let Some(room) = self.room.take() {
+            room.group.metrics.send_replace(None);
+            if room.follows_remote() {
+                self.clear_followed_track();
+            }
+            if let Some(player) = &mut self.player {
+                player.set_sync_speed(1.0);
+                if room.device_paused {
+                    let _ = player.pause();
+                }
+                player.set_room_output(None);
+            }
+            self.publish();
+        }
+    }
+
+    fn claim_room_selection(&mut self, playing: bool, position_us: u64) {
+        if let Some(room) = &mut self.room {
+            room.select(room.group.select(playing, position_us));
+        }
+    }
+
+    fn claim_automatic_room_selection(&mut self) -> bool {
+        let Some(room) = &mut self.room else {
+            return true;
+        };
+        let Some(id) = room.group.advance(room.selection.as_ref()) else {
+            return false;
+        };
+        room.select(id);
+        true
+    }
+
+    fn tick_room(&mut self) {
+        let Some(room) = &mut self.room else { return };
+        if room.group.closed.is_cancelled() {
+            self.stop_room();
+            return;
+        }
+        let group = Arc::clone(&room.group);
+        let mut output = group.settings();
+        output.enabled &= !room.device_paused;
+        if output.enabled && output.volume > 0.0 {
+            room.last_audible_volume = output.volume;
+        }
+        let Some(player) = &mut self.player else {
+            return;
+        };
+        player.set_room_output(Some(output));
+        let Some(playback) = group.playback() else {
+            if room.selection.take().is_some() {
+                self.clear_followed_track();
+                return;
+            }
+            if room.enabled_at.elapsed() >= Duration::from_millis(1200)
+                && let Some(media) = player.room_media()
+                && let Some(id) = group.seed(
+                    self.snapshot.player.playing,
+                    player.position_us_at(now_us()),
+                )
+            {
+                room.select(id.clone());
+                room.applied_seek = Some(id.clone());
+                group.ready(&id, media, player.room_relay());
+            }
+            if self.snapshot.player.muted != (!output.enabled || output.volume == 0.0)
+                || self.snapshot.player.volume != output.volume
+            {
+                self.publish();
+            }
+            return;
+        };
+
+        if room.selection.as_ref() != Some(&playback.id) {
+            room.select(playback.id.clone());
+            self.prefetch.cancel();
+            self.supersede_load();
+            self.current_download_ready = false;
+            self.snapshot.health.error = None;
+            self.player.as_mut().unwrap().wait_for_room_track();
+            self.publish();
+        }
+        if playback.id.author == group.key {
+            self.tick_room_source(&group, playback, output.enabled && output.volume > 0.0);
+        } else {
+            self.tick_room_receiver(&group, playback, output.enabled);
+        }
+        if self.snapshot.player.muted != (!output.enabled || output.volume == 0.0)
+            || self.snapshot.player.volume != output.volume
+        {
+            self.publish();
+        }
+    }
+
+    fn tick_room_source(&mut self, group: &Group, mut playback: Playback, output: bool) {
+        let room = self.room.as_mut().unwrap();
+        let seek_changed = room
+            .applied_seek
+            .as_ref()
+            .is_none_or(|seek| *seek != playback.seek.stamp);
+        let playing = playback.playing.value && self.snapshot.health.error.is_none();
+        let changed = playing != self.snapshot.player.playing;
+        if playing
+            && output
+            && (changed || self.snapshot.player.muted)
+            && self.request_audio_focus(true).is_err()
+        {
+            self.room.as_mut().unwrap().device_paused = true;
+            return;
+        }
+        self.room.as_mut().unwrap().applied_seek = Some(playback.seek.stamp.clone());
+        let player = self.player.as_mut().unwrap();
+        if playing
+            && (changed || seek_changed)
+            && playback.media.is_some()
+            && group.has_remote_output()
+        {
+            let position_us = if seek_changed {
+                playback.seek.value
+            } else {
+                (player.position_ms() * 1_000.0).round() as u64
+            };
+            player.schedule_room_start(PlaybackStart::source(
+                now_us(),
+                position_us,
+                false,
+                player.output_delay_us(),
+                group.latency_ms(),
+            ));
+        } else {
+            if seek_changed && (playback.seek.stamp != playback.id || playback.seek.value != 0) {
+                let _ = player.seek(playback.seek.value as f64 / 1_000.0);
+            }
+            if changed {
+                let _ = if playing {
+                    player.play()
+                } else {
+                    player.pause()
+                };
+            }
+        }
+        if playback.media.is_none()
+            && self.active_load.is_none()
+            && self.loaded_track_load_id == player.load_seq().load(Ordering::Acquire)
+            && self.snapshot.health.error.is_none()
+            && let Some(media) = player.room_media()
+        {
+            group.ready(&playback.id, media, player.room_relay());
+            // Send the first timing packet together with the relay announcement.
+            if let Some(ready) = group.playback().filter(|ready| ready.id == playback.id) {
+                playback.media = ready.media;
+            }
+        }
+        let now = now_us();
+        let latency = group.latency_ms();
+        let start = player
+            .room_start()
+            .filter(|start| playing && now < start.at_us.max(start.room_time(latency)));
+        if playback.media.is_some() && (start.is_some() || !playing || !player.pending_audio_seek())
+        {
+            let running = start.is_none()
+                && playing
+                && !player.is_buffering()
+                && player.has_presented_audio(now);
+            let position = if let Some(start) = start {
+                start.position_us
+            } else if player.pending_audio_seek() {
+                (player.position_ms() * 1_000.0) as u64
+            } else {
+                player.position_us_at(now)
+            };
+            let manual_us = if running {
+                (latency * 1_000.0).round() as i64
+            } else {
+                0
+            };
+            group.set_anchor(
+                &playback,
+                Anchor {
+                    source_time_us: now,
+                    position_us: position.saturating_add_signed(-manual_us),
+                    playing: running,
+                },
+                start.map(|start| start.room_time(latency)),
+            );
+            group.metrics.send_replace(Some(SyncMetrics {
+                is_source: true,
+                speed: 1.0,
+                output_latency_ms: player.output_delay_us() as f64 / 1_000.0,
+                latency_offset_ms: latency,
+                ..SyncMetrics::default()
+            }));
+        }
+        if changed || seek_changed {
+            self.publish();
+        }
+    }
+
+    fn tick_room_receiver(&mut self, group: &Group, playback: Playback, output: bool) {
+        let room = self.room.as_mut().unwrap();
+        let Some((audio, observation)) = group.source(&playback) else {
+            self.player.as_mut().unwrap().set_sync_speed(1.0);
+            room.drift = DriftController::default();
+            group.metrics.send_if_modified(|m| m.take().is_some());
+            let missing_since = room.missing_since.get_or_insert_with(Instant::now);
+            if missing_since.elapsed() >= Duration::from_millis(1400)
+                && let Some(media) = &playback.media
+            {
+                let player = self.player.as_mut().unwrap();
+                let position = if room
+                    .applied_seek
+                    .as_ref()
+                    .is_some_and(|seek| *seek == playback.seek.stamp)
+                {
+                    player.position_us_at(now_us())
+                } else {
+                    playback.seek.value
+                };
+                if let Some(id) = group.recover(&playback, position) {
+                    let relay = player
+                        .room_relay()
+                        .filter(|relay| relay.room_audio_complete());
+                    let can_keep_audio = relay.is_some()
+                        && self.active_load.is_none()
+                        && player
+                            .current_track()
+                            .is_some_and(|track| track.uri == media.track.uri)
+                        && self.snapshot.health.error.is_none();
+                    room.select(id.clone());
+                    if can_keep_audio {
+                        room.applied_seek = Some(id.clone());
+                        player.set_sync_speed(1.0);
+                        group.ready(&id, (**media).clone(), relay);
+                    } else {
+                        player.play_room_stream(media);
+                        let plan = player.begin_track_load(
+                            media.track.clone(),
+                            player.context_href().to_owned(),
+                            0,
+                        );
+                        self.launch_switch(plan, None, false, None);
+                    }
+                }
+            }
+            return;
+        };
+        room.missing_since = None;
+        let Some(media) = playback.media.as_ref() else {
+            return;
+        };
+        if !media.track.name.is_empty()
+            && self
+                .player
+                .as_ref()
+                .and_then(PlayerManager::current_track)
+                .is_some_and(|current| current.uri == media.track.uri && current.name.is_empty())
+        {
+            self.player
+                .as_mut()
+                .unwrap()
+                .update_track_metadata(media.track.clone());
+            self.publish();
+        }
+        let room = self.room.as_mut().unwrap();
+        if room.remote_output != Some(output)
+            || room.retry_at.is_some_and(|at| at <= Instant::now())
+        {
+            room.remote_output = Some(output);
+            room.retry_at = None;
+            room.applied_seek = None;
+            room.last_seek_at = None;
+            room.drift = DriftController::default();
+            room.ended = false;
+            self.load_room_audio(group, media, audio.filter(|_| output));
+            return;
+        }
+        if self.active_load.is_some() || self.snapshot.health.error.is_some() {
+            return;
+        }
+
+        let now = now_us();
+        let player = self.player.as_ref().unwrap();
+        let duration = player
+            .current_track()
+            .map_or(0.0, |track| track.duration_ms);
+        let seek_changed = room
+            .applied_seek
+            .as_ref()
+            .is_none_or(|seek| *seek != playback.seek.stamp);
+        room.applied_seek = Some(playback.seek.stamp.clone());
+        let observation =
+            observation.filter(|sample| sample.received.elapsed() < Duration::from_secs(1));
+        let latency_ms = if output { group.latency_ms() } else { 0.0 };
+        let scheduled = observation.and_then(|sample| {
+            let start = PlaybackStart::follow(
+                now,
+                sample.start_at_us?,
+                sample.anchor.position_us,
+                sample.offset_us?,
+                latency_ms,
+            );
+            (start.at_us <= now + 2_000_000).then_some(start)
+        });
+        let retime = player
+            .room_start()
+            .zip(scheduled)
+            .is_some_and(|(current, next)| current.can_retime(next, now, player.output_delay_us()));
+        let playing = playback.playing.value
+            && (scheduled.is_some()
+                || observation
+                    .is_some_and(|sample| sample.anchor.playing && sample.offset_us.is_some()));
+        let actual = if !self.snapshot.player.playing && player.pending_audio_seek() {
+            (player.position_ms() * 1_000.0).round() as u64
+        } else {
+            player.position_us_at(now)
+        };
+        let target = scheduled
+            .map(|start| start.position_us)
+            .or_else(|| {
+                observation.map(|sample| {
+                    target_position_us(
+                        sample.anchor,
+                        now,
+                        sample.offset_us.unwrap_or_default(),
+                        latency_ms,
+                    )
+                })
+            })
+            .or_else(|| seek_changed.then_some(playback.seek.value));
+        let target = target.map(|target| {
+            if duration > 0.0 {
+                target.min((duration * 1000.0).round() as u64)
+            } else {
+                target
+            }
+        });
+        let was_playing = self.snapshot.player.playing;
+        let measuring = playing
+            && was_playing
+            && output
+            && !seek_changed
+            && !retime
+            && !player.is_buffering()
+            && !player.pending_audio_seek();
+        if room.ended && !seek_changed {
+            return;
+        }
+        room.ended = false;
+        let cooling_down = room
+            .last_seek_at
+            .is_some_and(|at| at.elapsed() < Duration::from_millis(350));
+        let action = match target {
+            Some(target) if playing && (!was_playing || seek_changed || retime) => {
+                DriftAction::Seek(target)
+            }
+            Some(target) if seek_changed && !playback.playing.value => DriftAction::Seek(target),
+            Some(target)
+                if !playing
+                    && !playback.playing.value
+                    && actual.abs_diff(target) >= 2_500
+                    && !cooling_down =>
+            {
+                DriftAction::Seek(target)
+            }
+            Some(target) if playing && !player.pending_audio_seek() && !player.is_buffering() => {
+                match room.drift.correct(target, actual) {
+                    DriftAction::Seek(_) if cooling_down => DriftAction::Hold,
+                    action => action,
+                }
+            }
+            _ => DriftAction::Hold,
+        };
+        if playing
+            && (!was_playing || self.snapshot.player.muted)
+            && output
+            && group.settings().volume > 0.0
+            && self.request_audio_focus(true).is_err()
+        {
+            self.room.as_mut().unwrap().device_paused = true;
+            return;
+        }
+        let player = self.player.as_mut().unwrap();
+        let speed = match action {
+            DriftAction::Speed(speed) => speed,
+            _ => 1.0,
+        };
+        player.set_sync_speed(speed);
+        if !playing && was_playing {
+            let _ = player.pause();
+        }
+        if !playing || matches!(action, DriftAction::Seek(_)) {
+            self.room.as_mut().unwrap().drift = DriftController::default();
+        }
+        if let DriftAction::Seek(target) = action {
+            if playing {
+                player.schedule_room_start(PlaybackStart {
+                    at_us: scheduled.map_or(now, |start| start.at_us),
+                    position_us: target,
+                });
+            } else {
+                let _ = player.seek(target as f64 / 1_000.0);
+            }
+            self.room.as_mut().unwrap().last_seek_at = Some(Instant::now());
+        }
+        if let Some(sample) = observation.filter(|_| measuring) {
+            group.metrics.send_replace(Some(SyncMetrics {
+                is_source: false,
+                rtt_ms: sample.rtt_us as f64 / 1_000.0,
+                clock_offset_ms: sample.offset_us.unwrap_or_default() / 1_000.0,
+                drift_ms: (target.unwrap_or(actual) as i128 - actual as i128) as f64 / 1_000.0,
+                speed: f64::from(speed),
+                output_latency_ms: player.output_delay_us() as f64 / 1_000.0,
+                latency_offset_ms: group.latency_ms(),
+                hard_seek: matches!(action, DriftAction::Seek(_)),
+            }));
+        } else {
+            group.metrics.send_if_modified(|m| m.take().is_some());
+        }
+        if playing != was_playing || matches!(action, DriftAction::Seek(_)) {
+            self.publish();
+        }
+    }
+
+    #[cfg(target_os = "android")]
+    fn platform_focus(&mut self, playing: bool) {
+        if let Some(room) = &mut self.room {
+            room.device_paused = !playing;
+            self.tick_room();
+        } else {
+            let command = if playing {
+                Command::Play
+            } else {
+                Command::Pause
+            };
+            self.dispatch_command(command, oneshot::channel().0);
+        }
+    }
+
+    fn clear_followed_track(&mut self) {
+        self.prefetch.cancel();
+        self.supersede_load();
+        self.current_download_ready = false;
+        self.snapshot.health.error = None;
+        if let Some(player) = &mut self.player {
+            player.clear_session_state();
+        }
+        self.publish();
+    }
+
+    fn room_load_failed(&mut self, preparing_audio: bool) {
+        let Some(room) = &mut self.room else { return };
+        if room.follows_remote() {
+            room.retry_at = Some(Instant::now() + Duration::from_millis(900));
+            return;
+        }
+        // A failed source cannot publish an anchor. Let peers leave buffering.
+        // Keep a failed audio load locally for retry, but discard stale track
+        // details if the new selection never got past metadata resolution.
+        room.group.clear_local_playback();
+        room.selection = None;
+        if !preparing_audio && let Some(player) = &mut self.player {
+            player.clear_session_state();
+        }
+    }
+
+    fn load_room_audio(&mut self, group: &Group, media: &Media, audio: Option<RoomAudioRequest>) {
+        self.prefetch.cancel();
+        self.supersede_load();
+        let player = self.player.as_mut().unwrap();
+        let load_id = player.play_room_stream(media);
+        let load_seq = player.load_seq();
+        self.snapshot.health.error = None;
+        self.current_download_ready = false;
+        let Some(audio) = audio.filter(|_| player.ensure_audio_sink()) else {
+            player.finish_track_load(
+                load_id,
+                PreparedAudio {
+                    source: None,
+                    position: None,
+                    duration_ms: None,
+                    cancel: None,
+                    download_finished: true,
+                },
+            );
+            self.publish();
+            return;
+        };
+        let deadline = Instant::now() + PLAY_START_TIMEOUT;
+        self.active_load = Some(ActiveLoad {
+            load_id,
+            reply: None,
+            auto_advance: false,
+            attempts: 0,
+            context_href: String::new(),
+            deadline,
+            preparing_audio: true,
+        });
+        self.publish();
+        let client = Arc::clone(&self.client);
+        let events = self.events_tx.clone();
+        let wake = self.wake_tx.clone();
+        let closed = group.closed.clone();
+        let spawn = std::thread::Builder::new()
+            .name("nsh-room-track-load".into())
+            .spawn(move || {
+                let cancelled = Arc::new(move || {
+                    closed.is_cancelled() || load_seq.load(Ordering::Acquire) != load_id
+                });
+                let result = prepare_room_audio(&client, &audio, cancelled, deadline);
+                let _ = events.send(RunnerEvent::AudioPrepared {
+                    load_id,
+                    result: Box::new(result),
+                });
+                let _ = wake.send(Request::Wake);
+            });
+        if spawn.is_err() {
+            self.send_event(RunnerEvent::AudioPrepared {
+                load_id,
+                result: Box::new(Err(EngineError::new(
+                    ErrorCode::Internal,
+                    "无法启动音乐房音频加载线程",
+                ))),
+            });
+        }
+    }
+
+    fn load_single_track(
+        &mut self,
+        uri: String,
+        reply: Option<oneshot::Sender<Answer>>,
+    ) {
+        let generation = self.last_auth.0;
+        let raw_id = uri
+            .strip_prefix("netease:track:")
+            .unwrap_or(&uri)
+            .to_string();
+        let cached = self
+            .player
+            .as_ref()
+            .and_then(|p| p.find_queued_track(&uri).filter(|track| !track.name.is_empty()))
+            .or_else(|| self.client.cached_track(&uri));
+        let Some(player) = &mut self.player else {
+            if let Some(reply) = reply {
+                let _ = reply.send(Ok(CommandOutput::Unit));
+            }
+            return;
+        };
+        let context_href = format!("/track/{raw_id}");
+        if let Some(track) = cached {
+            let plan = player.start_single_track(track, context_href);
+            self.launch_switch(plan, reply, false, None);
+            return;
+        }
+
+        let load_id = player.begin_pending_metadata(None, context_href.clone());
+        let load_seq = player.load_seq();
+        self.supersede_load();
+        self.active_load = Some(ActiveLoad {
+            load_id,
+            reply,
+            auto_advance: false,
+            attempts: 0,
+            context_href: context_href.clone(),
+            deadline: Instant::now() + PLAY_START_TIMEOUT,
+            preparing_audio: false,
+        });
+        self.publish();
+
+        let client = Arc::clone(&self.client);
+        let events = self.events_tx.clone();
+        let wake = self.wake_tx.clone();
+        let event_href = context_href.clone();
+        let spawn = std::thread::Builder::new()
+            .name("netease-track-meta".into())
+            .spawn(move || {
+                if load_seq.load(Ordering::Acquire) != load_id {
+                    return;
+                }
+                let result = client
+                    .song_details(&[raw_id], generation)
+                    .and_then(|tracks| {
+                        tracks
+                            .into_iter()
+                            .next()
+                            .ok_or_else(|| EngineError::new(ErrorCode::NotFound, "未找到歌曲"))
+                    });
+                let _ = events.send(RunnerEvent::SingleTrackReady {
+                    load_id,
+                    context_href: event_href,
+                    result,
+                });
+                let _ = wake.send(Request::Wake);
+            });
+        if spawn.is_err() {
+            self.send_event(RunnerEvent::SingleTrackReady {
+                load_id,
+                context_href,
+                result: Err(EngineError::new(
+                    ErrorCode::Internal,
+                    "无法启动歌曲加载线程",
+                )),
+            });
+        }
+    }
+
     fn dispatch_command(&mut self, cmd: Command, reply: oneshot::Sender<Answer>) {
+        self.tick_room();
+        if let Some(room) = &self.room {
+            let group = Arc::clone(&room.group);
+            let playback = group.playback();
+            if matches!(cmd, Command::Play | Command::Toggle)
+                && !room.follows_remote()
+                && let Some(plan) = self
+                    .player
+                    .as_mut()
+                    .and_then(PlayerManager::retry_interrupted_stream)
+            {
+                self.claim_room_selection(
+                    true,
+                    (self.snapshot.player.position_ms * 1_000.0) as u64,
+                );
+                self.launch_switch(plan, Some(reply), false, None);
+                return;
+            }
+            let transport = match &cmd {
+                Command::Play => Some((Some(true), None)),
+                Command::Pause => Some((Some(false), None)),
+                Command::Toggle => Some((
+                    Some(!playback.as_ref().is_some_and(|p| p.playing.value)),
+                    None,
+                )),
+                Command::Seek(ms) if ms.is_finite() => {
+                    Some((None, Some((ms * 1000.0).round() as u64)))
+                }
+                Command::Previous
+                    if self
+                        .player
+                        .as_ref()
+                        .is_some_and(|player| player.position_ms() > 3_000.0) =>
+                {
+                    Some((None, Some(0)))
+                }
+                _ => None,
+            };
+            if let Some((playing, seek)) = transport
+                && group.control(playing, seek)
+            {
+                if playing == Some(true) {
+                    self.room.as_mut().unwrap().device_paused = false;
+                }
+                self.tick_room();
+                let _ = reply.send(Ok(CommandOutput::Unit));
+                return;
+            }
+            match &cmd {
+                Command::SetVolume(volume) if volume.is_finite() => {
+                    let _ = group.update_device(&group.key.id, DeviceChange::Volume(volume.clamp(0.0, 1.0)));
+                    self.tick_room();
+                    let _ = reply.send(Ok(CommandOutput::Unit));
+                    return;
+                }
+                Command::SetMuted(muted) => {
+                    // The player bar can unmute a device silenced by a room slider.
+                    let change = if !muted && group.settings().volume == 0.0 {
+                        DeviceChange::Volume(room.last_audible_volume)
+                    } else {
+                        DeviceChange::Enabled(!muted)
+                    };
+                    let _ = group.update_device(&group.key.id, change);
+                    self.tick_room();
+                    let _ = reply.send(Ok(CommandOutput::Unit));
+                    return;
+                }
+                Command::PlayTrack(_) => {
+                    self.claim_room_selection(true, 0)
+                }
+                Command::SetQuality(quality) if room.follows_remote() => {
+                    self.client.set_quality(*quality);
+                    self.publish();
+                    let _ = reply.send(Ok(CommandOutput::Unit));
+                    return;
+                }
+                _ => {}
+            }
+        }
         match cmd {
             Command::Colors(_) => {
                 let _ = reply.send(Ok(CommandOutput::Colors(CoverColor::default())));
@@ -1137,7 +2045,10 @@ impl NetEaseRunner {
                     return;
                 };
                 match p.prepare_next() {
-                    Ok(plan) => self.launch_switch(plan, Some(reply), true, None),
+                    Ok(plan) => {
+                        if matches!(plan, SwitchPlan::Load { .. }) { self.claim_room_selection(true, 0); }
+                        self.launch_switch(plan, Some(reply), true, None);
+                    }
                     Err(err) => {
                         let _ = reply.send(Err(err));
                         self.publish();
@@ -1150,7 +2061,10 @@ impl NetEaseRunner {
                     return;
                 };
                 match p.prepare_previous() {
-                    Ok(plan) => self.launch_switch(plan, Some(reply), false, None),
+                    Ok(plan) => {
+                        if matches!(plan, SwitchPlan::Load { .. }) { self.claim_room_selection(true, 0); }
+                        self.launch_switch(plan, Some(reply), false, None);
+                    }
                     Err(err) => {
                         let _ = reply.send(Err(err));
                         self.publish();
@@ -1202,6 +2116,7 @@ impl NetEaseRunner {
                 self.prefetch.cancel();
                 let plan = self.player.as_mut().and_then(|p| p.set_quality(quality));
                 if let Some(plan) = plan {
+                    self.claim_room_selection(self.snapshot.player.playing, (self.snapshot.player.position_ms * 1_000.0) as u64);
                     self.launch_switch(plan, Some(reply), false, None);
                 } else {
                     let _ = reply.send(Ok(CommandOutput::Unit));
@@ -1224,67 +2139,7 @@ impl NetEaseRunner {
                     let _ = wake.send(Request::Wake);
                 });
             }
-            Command::PlayTrack(uri) => {
-                let generation = self.last_auth.0;
-                let raw_id = uri.strip_prefix("netease:track:").unwrap_or(&uri).to_string();
-                let context_href = format!("/track/{raw_id}");
-                let cached = self
-                    .player
-                    .as_ref()
-                    .and_then(|p| p.find_queued_track(&uri))
-                    .or_else(|| self.client.cached_track(&uri));
-
-                if let Some(track) = cached {
-                    if let Some(ref mut p) = self.player {
-                        let plan = p.start_single_track(track, context_href);
-                        self.launch_switch(plan, Some(reply), false, None);
-                    } else {
-                        let _ = reply.send(Ok(CommandOutput::Unit));
-                    }
-                    return;
-                }
-
-                self.supersede_load();
-                let Some(ref mut p) = self.player else {
-                    let _ = reply.send(Ok(CommandOutput::Unit));
-                    return;
-                };
-                let load_id = p.begin_pending_metadata(None, context_href.clone());
-                let load_seq = p.load_seq();
-                self.active_load = Some(ActiveLoad {
-                    load_id,
-                    reply: Some(reply),
-                    auto_advance: false,
-                    attempts: 0,
-                    context_href: context_href.clone(),
-                    deadline: Instant::now() + PLAY_START_TIMEOUT,
-                    preparing_audio: false,
-                });
-                self.publish();
-
-                let client = Arc::clone(&self.client);
-                let events_tx = self.events_tx.clone();
-                let wake_tx = self.wake_tx.clone();
-                let _ = std::thread::Builder::new()
-                    .name("netease-track-meta".into())
-                    .spawn(move || {
-                        if load_seq.load(Ordering::Acquire) != load_id {
-                            return;
-                        }
-                        let result = client.song_details(&[raw_id], generation).and_then(|tracks| {
-                            tracks
-                                .into_iter()
-                                .next()
-                                .ok_or_else(|| EngineError::new(ErrorCode::NotFound, "未找到歌曲"))
-                        });
-                        let _ = events_tx.send(RunnerEvent::SingleTrackReady {
-                            load_id,
-                            context_href,
-                            result,
-                        });
-                        let _ = wake_tx.send(Request::Wake);
-                    });
-            }
+            Command::PlayTrack(uri) => self.load_single_track(uri, Some(reply)),
             Command::PlayContext { uri, track_uri } => {
                 let generation = self.last_auth.0;
                 let cached_tracks = match self.client.cached_collection_tracks(&uri, generation) {
@@ -1301,7 +2156,10 @@ impl NetEaseRunner {
                 if let Some(tracks) = cached_tracks {
                     if let Some(ref mut p) = self.player {
                         match p.prepare_context(&uri, track_uri.as_deref(), tracks) {
-                            Ok(plan) => self.launch_switch(plan, Some(reply), track_uri.is_none(), None),
+                            Ok(plan) => {
+                                self.claim_room_selection(true, 0);
+                                self.launch_switch(plan, Some(reply), track_uri.is_none(), None);
+                            }
                             Err(err) => {
                                 let _ = reply.send(Err(err));
                                 self.publish();
@@ -1313,6 +2171,7 @@ impl NetEaseRunner {
                     return;
                 }
 
+                self.claim_room_selection(true, 0);
                 self.supersede_load();
                 let Some(ref mut p) = self.player else {
                     let _ = reply.send(Ok(CommandOutput::Unit));
@@ -1472,10 +2331,17 @@ mod tests {
 
     #[test]
     fn publishing_reflects_a_session_cleared_by_the_client() {
-        let data = std::env::temp_dir().join(format!("nsh-music-netease-session-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&data);
-        std::fs::create_dir_all(&data).unwrap();
-        let client = Arc::new(NetEaseClient::new(&data));
+        check_session_clear(false);
+    }
+
+    #[test]
+    fn joining_a_room_does_not_keep_account_tracks_on_sign_out() {
+        check_session_clear(true);
+    }
+
+    fn check_session_clear(in_room: bool) {
+        let data = tempfile::tempdir().unwrap();
+        let client = Arc::new(NetEaseClient::new(data.path()));
         client.save_cookie_str("MUSIC_U=fixture");
         let snapshot = Snapshot {
             player: Player::default(),
@@ -1519,14 +2385,25 @@ mod tests {
             loaded_track_load_id: 0,
             download_done_load_id: 0,
             current_download_ready: false,
+            room: None,
         };
         runner.publish();
         assert_eq!(state.borrow().signed_in, Some(true));
         assert_eq!(state.borrow().player.title, "Private track");
 
+        if in_room {
+            let group = Group::new(
+                "aaaaaaaaaaaaaaaaaaaaaa".into(),
+                "Local".into(),
+                Arc::clone(client.cache()),
+                Default::default(),
+            ).unwrap();
+            let (reply, answer) = oneshot::channel();
+            runner.handle_room_request(PlayerRequest::Enable { group, reply });
+            answer.blocking_recv().unwrap().unwrap();
+        }
         client.clear_session();
         runner.publish();
-        let _ = std::fs::remove_dir_all(data);
 
         assert_eq!(state.borrow().signed_in, Some(false));
         assert_eq!(state.borrow().auth, 1);

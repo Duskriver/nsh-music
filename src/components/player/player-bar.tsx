@@ -7,7 +7,9 @@ import { t } from "../../i18n";
 import { nowPlayingOpen, openLyrics, setShortcutsOpen } from "../../state/overlays";
 import { canNext, controlsEnabled, hasTrack, isPlaying, next, positionFill, toggle, trackArtist, trackArtwork, trackTitle } from "../../state/player";
 import { ready } from "../../state/session";
+import { roomEnabled } from "../../state/room";
 import { IconButton, PlayButton } from "../ui/controls";
+import { DevicePicker } from "../room/device-picker";
 import { coverColorsQuery } from "../../data/queries";
 import { alpha, tint, vivid } from "../../state/tint";
 import { lightEffect } from "../../state/visual";
@@ -60,6 +62,7 @@ export function PlayerBar() {
                   <LikeButton />
                 </View>
                 <TransportControls quiet />
+                <DevicePicker />
                 <LightMenu placement="top" />
               </>
             }
@@ -74,7 +77,7 @@ export function PlayerBar() {
               <LikeButton />
             </View>
             <View class="h-10 flex-row items-center">
-              <View class="w-9" />
+              <View class="w-9"><DevicePicker /></View>
               <View class="min-w-0 flex-1 items-center">
                 <TransportControls quiet minimal={tiny()} />
               </View>
@@ -86,11 +89,12 @@ export function PlayerBar() {
           </If>
         }
       >
-        <View class="w-1/4 min-w-0 flex-row items-center gap-2">
+        <View class={`${roomEnabled() ? "w-[28%]" : "w-1/4"} min-w-0 flex-row items-center gap-2`}>
           {/* A smaller round cover, concentric with the pill: 14pt from its
               edge on every side (72 = 44 + 2 × 14). */}
           <NowPlayingSummary openable round cover={44} />
           <LikeButton />
+          <DevicePicker />
         </View>
         <View class="max-w-180 flex-1 items-center gap-1">
           <TransportControls quiet />
@@ -118,8 +122,10 @@ export const MINI_PLAYER_HEIGHT = 62;
 export const MINI_PLAYER_GAP = 8;
 
 /** The phone's floating track summary and two independent transport buttons. */
+export const miniPlayerShown = () => hasTrack() || roomEnabled();
+
 export function MiniPlayer() {
-  return <If when={hasTrack()}><MiniPlayerCard /></If>;
+  return <If when={miniPlayerShown()}><MiniPlayerCard /></If>;
 }
 
 function MiniPlayerCard() {
@@ -148,7 +154,8 @@ function MiniPlayerCard() {
           class="flex-1 flex-row items-center gap-1 pl-2 pr-1.5"
         >
           <NowPlayingSummary openable mini cover={42} />
-          <PlayButton quiet playing={isPlaying()} size={44} disabled={!ready()} onPress={toggle} />
+          <DevicePicker />
+          <PlayButton quiet playing={isPlaying()} size={44} disabled={!hasTrack() || !ready()} onPress={toggle} />
           <IconButton
             name="skipForward"
             label={t("player.next")}
@@ -175,6 +182,8 @@ function MiniPlayerCard() {
 
 /** The terminal's player: one title row and two rows of controls. */
 export function TerminalPlayer() {
+  // Below 56 columns the title can shrink, but the transport labels would wrap.
+  const narrow = () => windowSize().width < 56 * 8;
   return (
     <View class="shrink-0 border-t border-border bg-player" testID="player">
       <Toolbar class="min-w-0 items-center px-2" accessibilityLabel={t("player.toolbar")}>
@@ -182,6 +191,7 @@ export function TerminalPlayer() {
           {trackTitle() ? [trackTitle(), trackArtist()].filter(Boolean).join(" · ") : t("player.nothingPlaying")}
         </Text>
         <LikeButton />
+        <If when={narrow()}><DevicePicker /></If>
         <IconButton name="microphone" label={t("player.lyrics.label")} disabled={!hasTrack()} onPress={openLyrics} />
         <IconButton name="info" label={t("dialogs.shortcuts.title")} short="?" onPress={() => setShortcutsOpen(true)} />
       </Toolbar>
@@ -189,6 +199,7 @@ export function TerminalPlayer() {
         <Toolbar class="items-center" accessibilityLabel={t("player.playback")}>
           <TransportControls />
           <View class="flex-1" />
+          <If when={!narrow()}><DevicePicker /></If>
           <QualityMenu placement="top" />
         </Toolbar>
       </Region.Provider>

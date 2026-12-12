@@ -20,9 +20,27 @@
     }
   },
   "minRuntime": "0.9.0",
+  "ios": {
+    "infoPlist": {
+      "NSLocalNetworkUsageDescription": "Find and connect to music rooms on your local network.",
+      "NSBonjourServices": ["_nsh-music._tcp"]
+    },
+    "entitlements": {
+      "com.apple.developer.networking.multicast": true
+    }
+  },
+  "macos": {
+    "infoPlist": {
+      "NSLocalNetworkUsageDescription": "Find and connect to music rooms on your local network."
+    },
+    "entitlements": {
+      "com.apple.security.network.client": true,
+      "com.apple.security.network.server": true
+    }
+  },
   "android": {
     "targetSdk": 36,
-    "permissions": ["FOREGROUND_SERVICE", "FOREGROUND_SERVICE_MEDIA_PLAYBACK", "WAKE_LOCK", "POST_NOTIFICATIONS"],
+    "permissions": ["FOREGROUND_SERVICE", "FOREGROUND_SERVICE_MEDIA_PLAYBACK", "WAKE_LOCK", "POST_NOTIFICATIONS", "REQUEST_INSTALL_PACKAGES", "CHANGE_WIFI_MULTICAST_STATE"],
     "application": [
       "<service android:name=\"io.github.duskriver.nshmusic.PlaybackService\" android:exported=\"false\" android:foregroundServiceType=\"mediaPlayback\" />"
     ],

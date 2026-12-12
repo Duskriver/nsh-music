@@ -6,7 +6,7 @@
 
 import { type Accessor, type AnimatedValue, computed, context, effect, Image, lifecycle, platform, type MotionSpec, reduceMotion, signal, Text, token, untracked, View } from "nsh";
 import type { JSX, ViewProps } from "nsh";
-import { Button, Radio, RadioGroup, Slider, Switch, Tooltip } from "nsh/base";
+import { Button, Input, Radio, RadioGroup, Slider, Switch, Tooltip, type InputProps } from "nsh/base";
 import { t } from "../../i18n";
 import { selectionHaptic } from "../../platform/haptics";
 import { alpha, tint } from "../../state/tint";
@@ -148,7 +148,11 @@ export interface IconButtonProps {
   hint?: boolean;
   /** Selected (a navigation destination): screen readers say so. */
   selected?: boolean;
-  onPress: () => void;
+  /** A visible count. Include its meaning and value in `label`. */
+  count?: number;
+  /** Whether its popup is open. */
+  expanded?: boolean;
+  onPress?: () => void;
 }
 
 /** A borderless icon button: brighter on hover, primary while `pressed`. */
@@ -161,6 +165,7 @@ export function IconButton(props: IconButtonProps) {
       <Button
         ref={item}
         accessibilityLabel={props.label}
+        accessibilityState={props.expanded === undefined ? undefined : { expanded: props.expanded }}
         disabled={props.disabled ?? false}
         selected={props.selected ?? false}
         onPress={props.onPress}
@@ -178,6 +183,7 @@ export function IconButton(props: IconButtonProps) {
     <Button
       ref={item}
       accessibilityLabel={props.label}
+      accessibilityState={props.expanded === undefined ? undefined : { expanded: props.expanded }}
       disabled={props.disabled ?? false}
       selected={props.selected ?? false}
       onPress={props.onPress}
@@ -206,6 +212,11 @@ export function IconButton(props: IconButtonProps) {
           <SwapIcon name={props.name} t={hover.t()} size={size()} color={color()} hex={props.pressed && props.tinted && !props.pressedColor ? alpha(tint(), 0.95) : undefined} />
         </View>
       </View>
+      <If when={props.count != null}>
+        <View accessibilityElementsHidden class="pointer-events-none absolute -right-0.5 top-0 min-w-4 items-center rounded-full bg-primary px-0.5">
+          <Text class="text-xs font-semibold tabular-nums text-primary-foreground">{props.count}</Text>
+        </View>
+      </If>
     </Button>
   );
 }
@@ -257,7 +268,8 @@ export function PlayButton(props: {
  * area, `outline` (default) for the others. */
 export function ActionButton(props: {
   label: string;
-  variant?: "primary" | "outline";
+  accessibilityLabel?: string;
+  variant?: "primary" | "outline" | "destructive";
   size?: "large";
   fill?: boolean;
   icon?: IconName;
@@ -265,10 +277,11 @@ export function ActionButton(props: {
   onPress: () => void;
 }) {
   const primary = () => props.variant === "primary";
+  const destructive = () => props.variant === "destructive";
   const item = regionItem();
   if (terminal) {
     return (
-      <Button ref={item} accessibilityLabel={props.label} disabled={props.disabled ?? false} onPress={props.onPress} class="px-1 focus:bg-muted disabled:opacity-50">
+      <Button ref={item} accessibilityLabel={props.accessibilityLabel ?? props.label} disabled={props.disabled ?? false} onPress={props.onPress} class="px-1 focus:bg-muted disabled:opacity-50">
         <Text class={primary() ? "font-bold text-primary" : "text-foreground"}>[{props.label}]</Text>
       </Button>
     );
@@ -286,6 +299,7 @@ export function ActionButton(props: {
   return (
     <Button
       ref={item}
+      accessibilityLabel={props.accessibilityLabel}
       disabled={props.disabled ?? false}
       onPress={props.onPress}
       class={`group ${props.size === "large" ? "h-12" : phoneLayout() ? touchMin : "h-9"} ${props.fill ? "min-w-0 flex-1 " : ""}${props.icon ? "flex-row gap-2 " : ""}items-center justify-center overflow-hidden rounded-full px-5 ${PRESS} ${PRESSED} disabled:opacity-40 ${focusRing} ${
@@ -302,10 +316,49 @@ export function ActionButton(props: {
       <If when={props.icon}>
         {(icon) => <SwapIcon name={icon()} size={18} color={primary() ? "background" : "foreground"} />}
       </If>
-      <Text class={`text-sm font-bold ${primary() ? "text-background" : "text-foreground"}`} style={label.style}>
+      <Text class={`text-sm font-bold ${primary() ? "text-background" : destructive() ? "text-destructive" : "text-foreground"}`} style={label.style}>
         {props.label}
       </Text>
     </Button>
+  );
+}
+
+/** A labeled single-line field for forms. */
+export function FormField(props: {
+  label: string;
+  value: string;
+  hideLabel?: boolean;
+  placeholder?: string;
+  keyboardType?: InputProps["keyboardType"];
+  maxLength?: number;
+  onChange: (value: string) => void;
+  onSubmit?: () => void;
+  onPaste?: InputProps["onPaste"];
+  disabled?: boolean;
+}) {
+  return (
+    <View class="gap-1.5">
+      <If when={!props.hideLabel}>
+        <Text class="text-sm font-medium text-foreground">{props.label}</Text>
+      </If>
+      <Input
+        accessibilityLabel={props.label}
+        value={props.value}
+        placeholder={props.placeholder}
+        keyboardType={props.keyboardType}
+        maxLength={props.maxLength}
+        autoCapitalize="none"
+        autoCorrect={false}
+        readonly={props.disabled}
+        returnKeyType="done"
+        onChange={({ value }) => props.onChange(value)}
+        onSubmit={props.onSubmit}
+        pasteBehavior={props.onPaste ? "report" : "insert"}
+        onPaste={props.onPaste}
+        class={`${phoneLayout() ? touchMin : "min-h-9"} w-full rounded-(--radius) border border-border bg-secondary px-3 text-base text-foreground focus:border-ring ${focusRing}`}
+        style={{ placeholderColor: token("muted-foreground"), caretColor: token("primary") }}
+      />
+    </View>
   );
 }
 
@@ -379,7 +432,10 @@ export function Cover(props: {
 export function BarSlider(props: {
   label: string;
   value: number;
+  min?: number;
   max: number;
+  step?: number;
+  showThumb?: boolean;
   disabled?: boolean;
   /** The range in the colour of what plays (`state/tint`). */
   tinted?: boolean;
@@ -403,19 +459,19 @@ export function BarSlider(props: {
     <Slider
       accessibilityLabel={props.label}
       value={props.value}
-      min={0}
+      min={props.min ?? 0}
       max={props.max}
-      step={0}
+      step={props.step ?? 0}
       disabled={props.disabled ?? false}
       class={props.class}
-      trackClass={phoneLayout() ? "group h-11 justify-center" : "group h-5 justify-center"}
+      trackClass={phoneLayout() ? `group ${props.showThumb ? touchMin : "h-11"} justify-center` : props.showThumb ? "group h-8 justify-center" : "group h-5 justify-center"}
       // The range fills the track, so both share one centre line.
       // One height at rest and on hover (the taller one): it never jumps.
       indicatorClass={`rounded-full ${props.quiet ? "h-1.5 bg-foreground/8" : "h-2 bg-foreground/12"}`}
       rangeClass={`h-full rounded-full ${props.quiet ? "bg-foreground/35" : "bg-foreground/55"} disabled:bg-muted-foreground ${drawn ? "opacity-0" : ""}`}
-      thumbClass={phoneLayout()
-        ? `size-3 rounded-full bg-foreground shadow-sm transition-transform ${DURATION_CLASS.fast} ${EASE_CLASS.out} data-dragging:scale-150 disabled:opacity-50 motion-reduce:transition-none motion-reduce:data-dragging:scale-100 ${focusRing}`
-        : "size-0 opacity-0"}
+      thumbClass={`size-3 rounded-full bg-foreground shadow-sm transition-transform ${DURATION_CLASS.fast} ${EASE_CLASS.out} data-dragging:scale-150 disabled:opacity-50 motion-reduce:transition-none motion-reduce:data-dragging:scale-100 ${focusRing} ${
+        phoneLayout() || props.showThumb ? "" : "opacity-0 group-hover:opacity-100 focus-visible:opacity-100 data-dragging:opacity-100"
+      }`}
       rangeStyle={
         props.tinted && !props.disabled && !drawn
           ? { backgroundImage: `linear-gradient(90deg, ${alpha(tint(), props.quiet ? 0.2 : 0.3)}, ${alpha(tint(), props.quiet ? 0.4 : 0.6)})` }
@@ -559,7 +615,7 @@ export function SegmentedControl<T extends string>(props: {
               class={
                 terminal
                   ? "px-1 focus:bg-muted"
-                  : `group ${phoneLayout() ? `${touchMin} ${grid() ? "" : "flex-1"}` : "min-h-8"} flex-row items-center justify-center gap-1.5 ${pills() ? "rounded-full bg-secondary px-2 active:opacity-75" : "rounded-(--radius-inset) px-3 hover:bg-row-hover"} py-1.5 ${PRESS} ${PRESSED} checked:bg-foreground disabled:opacity-40 ${focusRing}`
+                  : `group ${phoneLayout() ? `${touchMin} ${grid() ? "" : "flex-1"}` : "min-h-8"} flex-row items-center justify-center gap-1.5 ${pills() ? "rounded-full px-2 active:opacity-75" : "rounded-(--radius-inset) px-3"} ${checked() ? "bg-foreground" : pills() ? "bg-secondary" : "hover:bg-row-hover"} py-1.5 ${LAYER} ${PRESSED} disabled:opacity-40 ${focusRing}`
               }
             >
               <Text
@@ -568,7 +624,7 @@ export function SegmentedControl<T extends string>(props: {
                     ? checked()
                       ? "font-bold text-primary"
                       : "text-foreground"
-                    : `${phoneLayout() ? "min-w-0 shrink text-center " : ""}text-xs font-semibold text-muted-foreground group-hover:text-foreground group-checked:text-background`
+                    : `${phoneLayout() ? "min-w-0 shrink text-center " : ""}text-xs font-semibold ${checked() ? "text-background" : "text-muted-foreground group-hover:text-foreground"}`
                 }
               >
                 {opt().label}
@@ -579,7 +635,7 @@ export function SegmentedControl<T extends string>(props: {
                     class={
                       terminal
                         ? "text-muted-foreground"
-                        : "font-mono text-[11px] text-muted-foreground/80 group-checked:text-background/70"
+                        : `font-mono text-[11px] ${checked() ? "text-background/70" : "text-muted-foreground/80"}`
                     }
                   >
                     {detail()}

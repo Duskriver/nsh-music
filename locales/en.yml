@@ -132,9 +132,9 @@ player:
     labelRepeatAll: "Play mode: Repeat all"
     labelRepeatOne: "Play mode: Repeat one"
     labelShuffle: "Play mode: Shuffle"
-    shortRepeatAll: "Mode: All"
-    shortRepeatOne: "Mode: One"
-    shortShuffle: "Mode: Shuffle"
+    shortRepeatAll: Loop all
+    shortRepeatOne: Loop one
+    shortShuffle: Shuffle
   quality:
     label: "Audio quality: %{label}"
     tooltip: "Audio quality: %{label} (%{detail})"
@@ -232,6 +232,13 @@ settings:
     check: Check for updates
     checking: Checking…
     upToDate: nsh-music is up to date.
+    androidAvailable: "Version %{version} is available."
+    androidDownload: Download
+    androidDownloading: Downloading update…
+    androidReady: The update is ready to install.
+    androidInstall: Install update
+    androidFailed: Could not download or open the update.
+    androidRetry: Try again
   help:
     title: Help
     description: Keyboard shortcuts and project information.
@@ -276,3 +283,40 @@ dialogs:
     prompt: 请使用网易云音乐手机 App 扫码并在手机上确认登录
     retry: 重新扫码
     enlargeTerminal: Enlarge the terminal to show the complete QR code.
+
+room:
+  title: LAN Music Room
+  enable: Automatic LAN grouping
+  enableHelp: Find and connect to other devices on this local network.
+  enabling: Starting LAN grouping…
+  deviceName: Device name
+  saveName: Save name
+  onlineDevices: Online devices
+  online: "%{count} online"
+  channelHelp: Choose Left and Right for a stereo pair. Choose Stereo to hear both channels on one device.
+  channelFor: "Channel for %{name}"
+  stereo: Stereo
+  left: Left
+  right: Right
+  sync: Synchronization
+  source: This device is the source. Check drift on the other speakers.
+  syncPending: Waiting for sync measurements…
+  rtt: "RTT %{ms} ms"
+  drift: "Drift %{ms} ms"
+  outputDelay: "Hardware output %{ms} ms"
+  latency: Audio delay compensation
+  latencyHelp: Increase if this device sounds late, decrease if it sounds early. Adjust until you hear a single drumbeat.
+  later: Delay this device by 0.5 ms
+  earlier: Advance this device by 0.5 ms
+  resetLatency: Reset
+  latencyValue: "%{ms} ms"
+  devices: Playback devices
+  devicesShort: Devices
+  noDevices: No devices are online.
+  localDeviceName: "%{name} (this device)"
+  volumeFor: "Volume for %{name}"
+  errorDiscovery: Couldn’t discover devices on the local network.
+  errorName: Enter a valid device name of at most 96 UTF-8 bytes.
+  errorListen: Couldn’t start the local playback service. Try again.
+  errorOffline: This device is offline.
+  errorGeneric: Couldn’t update the Music Room. Try again.

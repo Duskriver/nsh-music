@@ -10,7 +10,6 @@ const shortcuts = signal(false);
 const drawer = signal(false);
 const firstRun = signal(false);
 const lyrics = signal(false);
-
 /** Set once the first-run sheet was closed. */
 const FIRST_RUN_DONE = "firstRun:done";
 

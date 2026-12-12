@@ -17,7 +17,12 @@ use jni::{
 use super::MediaCommand;
 use crate::{android::with_context, music::model::Player};
 
-type Listener = Box<dyn Fn(MediaCommand, Option<f64>) + Send>;
+pub(crate) enum Event {
+    Command(MediaCommand, Option<f64>),
+    Focus(bool),
+}
+
+type Listener = Box<dyn Fn(Event) + Send>;
 static LISTENER: Mutex<Option<(i64, Listener)>> = Mutex::new(None);
 static NEXT_ID: AtomicI64 = AtomicI64::new(1);
 
@@ -29,7 +34,7 @@ pub(crate) struct Backend {
 
 impl Backend {
     pub(crate) fn new(
-        listener: impl Fn(MediaCommand, Option<f64>) + Send + 'static,
+        listener: impl Fn(Event) + Send + 'static,
     ) -> Option<Self> {
         let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
         let bridge = with_context(|env, context| {
@@ -175,20 +180,19 @@ extern "system" fn native_command(
     code: i32,
     position_ms: i64,
 ) {
-    let command = match code {
-        1 => MediaCommand::Play,
-        2 => MediaCommand::Pause,
-        3 => MediaCommand::Next,
-        4 => MediaCommand::Previous,
-        5 => MediaCommand::Seek,
+    let event = match code {
+        1 => Event::Command(MediaCommand::Play, None),
+        2 => Event::Command(MediaCommand::Pause, None),
+        3 => Event::Command(MediaCommand::Next, None),
+        4 => Event::Command(MediaCommand::Previous, None),
+        5 => Event::Command(MediaCommand::Seek, Some(position_ms as f64)),
+        7 => Event::Focus(true),
+        8 => Event::Focus(false),
         _ => return,
     };
     if let Ok(slot) = LISTENER.lock()
         && let Some((_, listener)) = slot.as_ref().filter(|(owner, _)| *owner == id)
     {
-        listener(
-            command,
-            (command == MediaCommand::Seek).then_some(position_ms as f64),
-        );
+        listener(event);
     }
 }

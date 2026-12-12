@@ -1,6 +1,6 @@
 // The app's one backend, chosen once: the native engine on desktop, terminal
-// and Android. The demo runs on the web, on iOS and when the host asks for
-// it (`host.params.backend === "demo"`, as tests do).
+// and mobile. The demo runs on the web and when the host asks for it
+// (`host.params.backend === "demo"`, as tests do).
 
 import { host, platform } from "nsh";
 import { DemoBackend, type DemoOptions } from "../backend/demo";
@@ -37,7 +37,7 @@ function demo(p: Record<string, unknown>): Backend {
 function choose(): Backend {
   const p = params();
   const engineWanted = p.backend !== "demo"
-    && (platform.os === "android" || (platform.desktop && platform.os !== "web"));
+    && (platform.os === "android" || platform.os === "ios" || (platform.desktop && platform.os !== "web"));
   if (engineWanted) {
     try {
       return engineBackend();

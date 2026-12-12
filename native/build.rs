@@ -53,6 +53,7 @@ fn main() {
         .arg("-d")
         .arg(&classes)
         .arg(source.join("MediaBridge.java"))
+        .arg(source.join("RoomDiscovery.java"))
         .arg(source.join("PlaybackService.java")));
 
     let jar = work.join("nsh-music-media.jar");

@@ -22,6 +22,7 @@ import {
   Code,
   Compass,
   Disc,
+  DeviceSpeaker,
   Heart,
   HeartFilled,
   Home,
@@ -59,10 +60,11 @@ export type IconName =
   | "logIn" | "logOut" | "disc" | "clock" | "alert" | "close"
   | "sparkles" | "externalLink" | "info" | "github" | "code" | "check"
   | "sidebarCollapse" | "sidebarExpand" | "power" | "activity" | "compass" | "microphone"
-  | "arrowUp" | "arrowDown" | "settings" | "keyboard";
+  | "arrowUp" | "arrowDown" | "settings" | "keyboard" | "deviceSpeaker";
 
 // Tabler Icons: Outline, and Filled for the transport and the liked heart.
 const GLYPHS: Record<IconName, string> = {
+  deviceSpeaker: DeviceSpeaker,
   home: Home,
   compass: Compass,
   search: Search,

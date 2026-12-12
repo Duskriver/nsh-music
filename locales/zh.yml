@@ -132,9 +132,9 @@ player:
     labelRepeatAll: "播放模式：列表循环"
     labelRepeatOne: "播放模式：单曲循环"
     labelShuffle: "播放模式：随机播放"
-    shortRepeatAll: "模式：循环"
-    shortRepeatOne: "模式：单曲"
-    shortShuffle: "模式：随机"
+    shortRepeatAll: 循环
+    shortRepeatOne: 单曲
+    shortShuffle: 随机
   quality:
     label: "音质：%{label}"
     tooltip: "音质：%{label} (%{detail})"
@@ -232,6 +232,13 @@ settings:
     check: 检查更新
     checking: 检查中…
     upToDate: 当前已是最新版本。
+    androidAvailable: "版本 %{version} 可用。"
+    androidDownload: 下载
+    androidDownloading: 正在下载更新…
+    androidReady: 更新已下载，可以安装。
+    androidInstall: 安装更新
+    androidFailed: 无法下载或打开更新包。
+    androidRetry: 重试
   help:
     title: 帮助
     description: 键盘快捷键说明与项目信息。
@@ -276,3 +283,40 @@ dialogs:
     prompt: 请使用网易云音乐手机 App 扫码并在手机上确认登录
     retry: 重新扫码
     enlargeTerminal: 请放大终端窗口以显示完整二维码。
+
+room:
+  title: 局域网音乐房
+  enable: 局域网自动组网
+  enableHelp: 自动发现并连接同一局域网内的其他设备。
+  enabling: 正在开启组网…
+  deviceName: 设备名称
+  saveName: 保存名称
+  onlineDevices: 在线设备
+  online: "%{count} 台在线"
+  channelHelp: 将左侧设备设为左声道，右侧设备设为右声道。单独听时选双声道。
+  channelFor: "%{name} 的声道"
+  stereo: 双声道
+  left: 左声道
+  right: 右声道
+  sync: 同步指标
+  source: 本机是音源，可在其他出声设备上查看偏差
+  syncPending: 正在等待同步数据…
+  rtt: "往返延迟 %{ms} 毫秒"
+  drift: "同步偏差 %{ms} 毫秒"
+  outputDelay: "硬件输出延迟 %{ms} 毫秒"
+  latency: 音频延迟微调
+  latencyHelp: 本机出声偏晚就调高，偏早就调低。可跟着鼓点微调，直到两边听起来只有一声。
+  later: 本机推迟 0.5 毫秒
+  earlier: 本机提前 0.5 毫秒
+  resetLatency: 归零
+  latencyValue: "%{ms} 毫秒"
+  devices: 播放设备
+  devicesShort: 设备
+  noDevices: 当前没有在线设备。
+  localDeviceName: "%{name}（本机）"
+  volumeFor: "%{name} 的音量"
+  errorDiscovery: 无法发现局域网设备。
+  errorName: 请输入有效的设备名称，最长 96 个 UTF-8 字节。
+  errorListen: 无法启动本机播放服务，请重试。
+  errorOffline: 该设备已离线。
+  errorGeneric: 音乐房操作失败，请重试。

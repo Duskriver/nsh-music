@@ -276,6 +276,7 @@ impl StreamBuffer {
 #[derive(Clone)]
 pub struct StreamCancelHandle {
     buffer: Arc<StreamBuffer>,
+    mime_type: Option<Arc<str>>,
 }
 
 impl StreamCancelHandle {
@@ -293,6 +294,73 @@ impl StreamCancelHandle {
         let state = self.buffer.inner.lock().unwrap();
         if state.data.is_none() { None } else { state.error.clone() }
     }
+
+    pub(super) fn room_audio_complete(&self) -> bool {
+        let state = self.buffer.inner.lock().unwrap();
+        state.eof && state.error.is_none() && state.data.is_some()
+            && state.total_len.is_none_or(|len| state.downloaded == len)
+    }
+
+    pub(crate) fn room_audio_len(&self) -> Option<u64> {
+        let state = self.buffer.inner.lock().unwrap();
+        state
+            .total_len
+            .or_else(|| state.eof.then_some(state.downloaded))
+    }
+
+    pub(crate) fn room_audio_mime(&self) -> &str {
+        self.mime_type
+            .as_deref()
+            .unwrap_or("application/octet-stream")
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_room_audio(len: u64, prefix: &[u8]) -> (Self, impl FnOnce(&[u8])) {
+        let buffer = StreamBuffer::new(Some(len), std::env::temp_dir(), None);
+        buffer.push_chunk(prefix).unwrap();
+        let relay = Self {
+            buffer: Arc::clone(&buffer),
+            mime_type: Some(Arc::from("audio/wav")),
+        };
+        (relay, move |rest| {
+            buffer.push_chunk(rest).unwrap();
+            buffer.finish_eof();
+        })
+    }
+
+    /// Reads the same spool as the decoder without changing its cursor or buffering state.
+    pub(crate) fn read_room_audio(&self, pos: u64, buf: &mut [u8]) -> io::Result<usize> {
+        let deadline = Instant::now() + Duration::from_secs(8);
+        let mut state = self.buffer.inner.lock().unwrap();
+        loop {
+            let downloaded = state.downloaded;
+            let Some(data) = state.data.as_mut() else {
+                return Err(io::Error::new(io::ErrorKind::BrokenPipe, "audio replaced"));
+            };
+            if pos < downloaded {
+                let n = (downloaded - pos).min(buf.len() as u64) as usize;
+                let file = data.io();
+                file.seek(SeekFrom::Start(pos))?;
+                file.read_exact(&mut buf[..n])?;
+                return Ok(n);
+            }
+            if let Some(error) = &state.error {
+                return Err(io::Error::other(error.message.clone()));
+            }
+            if state.eof {
+                return Ok(0);
+            }
+            let wait = deadline.saturating_duration_since(Instant::now());
+            if wait.is_zero() {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "audio download stalled",
+                ));
+            }
+            state = self.buffer.cvar.wait_timeout(state, wait).unwrap().0;
+        }
+    }
+
 }
 
 /// A seekable HTTP stream backed by the cache part or a bounded temporary spool.
@@ -382,6 +450,14 @@ pub struct ProgressiveAudioStream {
     pub mime_type: Option<String>,
     /// Handle to cancel the stream download when switching tracks.
     pub cancel: StreamCancelHandle,
+}
+
+struct AudioDownload<'a> {
+    response: ureq::http::Response<ureq::Body>,
+    url: &'a str,
+    max_bytes: u64,
+    slot: Option<super::http::RequestSlot>,
+    cache_target: Option<(&'a str, AudioSelection, &'a str)>,
 }
 
 /// The NetEase API client.
@@ -3367,6 +3443,36 @@ impl NetEaseClient {
     ) -> Result<ProgressiveAudioStream, AudioHttpError> {
         let limits = RequestLimits { deadline: Some(deadline), cancelled: Some(is_cancelled.as_ref()) };
         let (resp, slot) = self.open_audio_download(stream_url, limits)?;
+        let download = AudioDownload {
+            response: resp, url: stream_url, max_bytes, slot: Some(slot), cache_target: Some(cache_target),
+        };
+        self.spool_audio_response(download, is_cancelled, deadline, on_download_done)
+    }
+
+    /// Downloads from the authenticated room connection without using NetEase cookies or CDN resolution.
+    pub(super) fn open_room_audio_stream(
+        &self,
+        room: &crate::room::RoomAudioRequest,
+        max_bytes: u64,
+        is_cancelled: CancelLoad,
+        deadline: Instant,
+    ) -> Result<ProgressiveAudioStream, EngineError> {
+        let limits = RequestLimits { deadline: Some(deadline), cancelled: Some(is_cancelled.as_ref()) };
+        let (url, response) = room.open_audio(limits.remaining(PLAY_START_TIMEOUT)?)?;
+        // Room audio is spooled for playback. The peer's bytes are never persisted as a verified NetEase cache entry.
+        let download = AudioDownload { response, url: &url, max_bytes, slot: None, cache_target: None };
+        self.spool_audio_response(download, is_cancelled, deadline, None).map_err(AudioHttpError::into_engine_error)
+    }
+
+    fn spool_audio_response(
+        &self,
+        download: AudioDownload<'_>,
+        is_cancelled: CancelLoad,
+        deadline: Instant,
+        on_download_done: Option<Box<dyn FnOnce(DownloadOutcome) + Send>>,
+    ) -> Result<ProgressiveAudioStream, AudioHttpError> {
+        let AudioDownload { response: resp, url: stream_url, max_bytes, slot, cache_target } = download;
+        let limits = RequestLimits { deadline: Some(deadline), cancelled: Some(is_cancelled.as_ref()) };
 
         let total_len = resp
             .headers()
@@ -3394,10 +3500,9 @@ impl NetEaseClient {
             .unwrap_or_else(|| self.session_file.with_file_name("playback"));
         let cache = Arc::clone(&self.cache);
         let audio_limit = cache.audio_limit_bytes();
-        let (track_uri, selection, actual_tier) = cache_target;
-        let track_id = track_uri.strip_prefix("netease:track:").unwrap_or(track_uri);
-        let clear_gen = selection.clear_gen;
-        let disk_job = (|| {
+        let clear_gen = cache_target.map_or(0, |(_, selection, _)| selection.clear_gen);
+        let disk_job = cache_target.and_then(|(track_uri, selection, actual_tier)| {
+            let track_id = track_uri.strip_prefix("netease:track:").unwrap_or(track_uri);
             if track_id.parse::<u64>().is_err() || audio_limit == 0 || cache.audio_clear_gen() != clear_gen {
                 return None;
             }
@@ -3406,8 +3511,8 @@ impl NetEaseClient {
             }
             let part = cache.begin_audio_part(track_id, selection.quality, "play")?;
             let file = fs::OpenOptions::new().read(true).write(true).create_new(true).open(part.path()).ok()?;
-            Some((file, (track_id.to_string(), actual_tier.to_string(), part)))
-        })();
+            Some((file, (track_id.to_string(), selection.quality, actual_tier.to_string(), part)))
+        });
         let (cache_file, disk_job) = match disk_job {
             Some((file, job)) => (Some(file), Some(job)),
             None => (None, None),
@@ -3415,7 +3520,7 @@ impl NetEaseClient {
         // Playback keeps the same open file across promotion or unlinking when
         // the cache quota changes. Only downloads without a part need a spool.
         let buffer = StreamBuffer::new(total_len, playback_dir, cache_file);
-        let cancel = StreamCancelHandle { buffer: Arc::clone(&buffer) };
+        let cancel = StreamCancelHandle { buffer: Arc::clone(&buffer), mime_type: mime_type.as_deref().map(Arc::from) };
         let bg_buffer = Arc::clone(&buffer);
         let mut body_reader = resp.into_body().into_reader();
         let url_hint = hint.clone();
@@ -3499,7 +3604,7 @@ impl NetEaseClient {
                     bg_buffer.finish_error(error.clone());
                 }
                 if matches!(outcome, DownloadOutcome::Complete) && !cancelled() && fits_cache(read_total)
-                    && let Some((track_id, actual_tier, part)) = disk_job.take() {
+                    && let Some((track_id, requested_quality, actual_tier, part)) = disk_job.take() {
                         let part_path = part.path().to_path_buf();
                         let ext = sniffed_ext
                             .map(ToString::to_string)
@@ -3510,7 +3615,7 @@ impl NetEaseClient {
                                 part,
                                 CommitAudioRequest {
                                     track_id,
-                                    requested_quality: selection.quality,
+                                    requested_quality,
                                     actual_tier,
                                     ext,
                                     mime_type: mime_for_commit,
@@ -4683,7 +4788,7 @@ mod tests {
             buffer: Arc::clone(&stalled),
             pos: 0,
         };
-        let cancel_handle = StreamCancelHandle { buffer: Arc::clone(&stalled) };
+        let cancel_handle = StreamCancelHandle { buffer: Arc::clone(&stalled), mime_type: None };
         let killer = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(20));
             cancel_handle.cancel();

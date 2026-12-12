@@ -78,36 +78,19 @@ jobs:
           if (-not $iscc) { throw 'ISCC.exe not found after installing Inno Setup 6' }
           "ISCC_PATH=$iscc" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
 
-      # The CLI of the commit native/Cargo.lock pins: the nightly prebuilt CLI while the tag still points there, otherwise one
-      # built from that commit (`nightly` moves every night).
-      - name: Install the locked NSH CLI
-        run: bash .github/install-nsh.sh
-
-      # Verify the installed CLI matches native/Cargo.lock's nsh-core (version or Git commit).
-      - name: Compare the CLI with the locked NSH
+      # Match the NSH CLI version to native/Cargo.lock's nsh-core.
+      - name: Read locked NSH version
+        id: nsh-version
         run: |
-          # Windows checkouts may end lines with CRLF.
-          cli_line="$(nsh --version | tr -d '\r')"
-          cli_ver="$(printf '%s' "$cli_line" | sed -n 's/^nsh \([^ ]*\).*/\1/p')"
-          cli_sha="$(printf '%s' "$cli_line" | sed -n 's/.*(\([0-9a-f]\{7,\}\)[ )].*/\1/p')"
-          lock_block="$(awk '{sub(/\r$/, "")} /^\[\[package\]\]$/{p=0} /^name = "nsh-core"$/{p=1} p{print} p && /^source = /{exit}' native/Cargo.lock)"
-          locked_ver="$(printf '%s\n' "$lock_block" | sed -n 's/^version = "\(.*\)"$/\1/p')"
-          locked_sha="$(printf '%s\n' "$lock_block" | sed -n 's/^source = ".*#\([0-9a-f]*\)"$/\1/p')"
-          echo "nsh CLI: $cli_ver (${cli_sha:-release}), native/Cargo.lock: $locked_ver (${locked_sha:-crates.io})"
-          [ -n "$cli_ver" ] && [ -n "$locked_ver" ] || { echo "::error::Could not read the CLI or the locked NSH version."; exit 1; }
-          if [ -n "$locked_sha" ]; then
-            case "$locked_sha" in
-              "$cli_sha"*) ;;
-              *)
-                message="The nightly nsh CLI ($cli_sha) is not the NSH commit native/Cargo.lock holds ($locked_sha)."
-                if [ -n "$RELEASE_TAG" ]; then echo "::error::$message"; exit 1; fi
-                echo "::warning::$message" ;;
-            esac
-          elif [ "$cli_ver" != "$locked_ver" ]; then
-            message="The nsh CLI ($cli_ver) does not match native/Cargo.lock's nsh-core ($locked_ver)."
-            if [ -n "$RELEASE_TAG" ]; then echo "::error::$message"; exit 1; fi
-            echo "::warning::$message"
-          fi
+          ver="$(awk '{sub(/\r$/, "")} /^\[\[package\]\]$/{p=0} /^name = "nsh-core"$/{p=1} p && /^version = /{sub(/^version = "/, ""); sub(/"$/, ""); print; exit}' native/Cargo.lock)"
+          [ -n "$ver" ] || { echo "::error::Could not read nsh-core version from native/Cargo.lock"; exit 1; }
+          echo "version=$ver" >> "$GITHUB_OUTPUT"
+
+      - name: Setup NSH
+        uses: native-shell/setup-nsh@v1
+        with:
+          version: ${{ steps.nsh-version.outputs.version }}
+          components: tui
 
       - name: Package
         env:
@@ -278,8 +261,17 @@ jobs:
       # NSH first links the app's Rust modules on the Linux host to describe their exports.
       - name: Install clang and ALSA for the Linux build host
         run: sudo apt-get update && sudo apt-get install -y clang libclang-dev libasound2-dev
-      - name: Install the locked NSH CLI
-        run: bash .github/install-nsh.sh
+      - name: Read locked NSH version
+        id: nsh-version
+        run: |
+          ver="$(awk '{sub(/\r$/, "")} /^\[\[package\]\]$/{p=0} /^name = "nsh-core"$/{p=1} p && /^version = /{sub(/^version = "/, ""); sub(/"$/, ""); print; exit}' native/Cargo.lock)"
+          [ -n "$ver" ] || { echo "::error::Could not read nsh-core version from native/Cargo.lock"; exit 1; }
+          echo "version=$ver" >> "$GITHUB_OUTPUT"
+      - name: Setup NSH
+        uses: native-shell/setup-nsh@v1
+        with:
+          version: ${{ steps.nsh-version.outputs.version }}
+          components: android
       - name: Build and verify the signed Android APK
         env:
           ANDROID_KEYSTORE: ${{ secrets.ANDROID_RELEASE_KEYSTORE }}
@@ -328,12 +320,16 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ env.RELEASE_TAG && format('refs/tags/{0}', env.RELEASE_TAG) || github.sha }}
-      # `nsh update-manifest`. Building the locked CLI needs clang for QuickJS.
-      - name: Install clang
-        run: sudo apt-get update && sudo apt-get install -y clang libclang-dev
-      - uses: dtolnay/rust-toolchain@stable
-      - name: Install the locked NSH CLI
-        run: bash .github/install-nsh.sh
+      - name: Read locked NSH version
+        id: nsh-version
+        run: |
+          ver="$(awk '{sub(/\r$/, "")} /^\[\[package\]\]$/{p=0} /^name = "nsh-core"$/{p=1} p && /^version = /{sub(/^version = "/, ""); sub(/"$/, ""); print; exit}' native/Cargo.lock)"
+          [ -n "$ver" ] || { echo "::error::Could not read nsh-core version from native/Cargo.lock"; exit 1; }
+          echo "version=$ver" >> "$GITHUB_OUTPUT"
+      - name: Setup NSH
+        uses: native-shell/setup-nsh@v1
+        with:
+          version: ${{ steps.nsh-version.outputs.version }}
       - uses: actions/download-artifact@v4
         with:
           path: release-assets

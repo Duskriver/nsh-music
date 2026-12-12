@@ -13,14 +13,12 @@ use nsh_core::prelude::*;
 #[module]
 pub struct Version;
 
-/// Raise by one with every release that adds or changes an export
-/// (`MusicEngine`, `MediaControls`, `SystemTheme`, `Version`); never lower it.
-pub const API: u32 = 3;
+/// Raise by one with every release that adds or changes a native export.
+pub const API: u32 = 4;
 
 #[module]
 impl Version {
-    /// The API version of the installed app's Rust exports: 3 adds unified
-    /// SQLite/disk cache stats, update events, synchronous peeks, and cache controls.
+    /// The API version of the installed app's Rust exports. Version 4 adds Android app updates.
     pub fn api() -> u32 {
         API
     }

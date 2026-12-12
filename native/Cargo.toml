@@ -6,7 +6,7 @@ publish = false
 
 # The NSH Android development host takes its manifest entries from crate metadata.
 [package.metadata.nsh.android]
-permissions = ["FOREGROUND_SERVICE", "FOREGROUND_SERVICE_MEDIA_PLAYBACK", "WAKE_LOCK"]
+permissions = ["FOREGROUND_SERVICE", "FOREGROUND_SERVICE_MEDIA_PLAYBACK", "WAKE_LOCK", "REQUEST_INSTALL_PACKAGES", "CHANGE_WIFI_MULTICAST_STATE"]
 application = [
     '<service android:name="io.github.duskriver.nshmusic.PlaybackService" android:exported="false" android:foregroundServiceType="mediaPlayback" />',
 ]
@@ -22,18 +22,27 @@ application = [
 # whichever CLI (release, nightly, or local checkout) is building the app.
 nsh-core = "0.9"
 log = "0.4"
-serde = { version = "1", features = ["derive"] }
+serde = { version = "1", features = ["derive", "rc"] }
 serde_json = "1"
-tokio = { version = "1", features = ["macros", "rt", "sync", "time"] }
+tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "rt", "sync", "time"] }
 toml = "1"
 rustfft = "6"
-# Platform data directories (XDG on Linux, Application Support on macOS,
-# %LOCALAPPDATA% on Windows).
-dirs = "7"
 # Unified SQLite cache database (bundled C library, WAL mode).
 rusqlite = { version = "0.43", features = ["bundled"] }
 # Shut down the native engine at process exit.
 libc = "0.2"
+
+# Direct music rooms, sharing one HTTP/1.1 socket for WebSocket and audio.
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "ws"] }
+base64 = "0.22"
+futures-util = { version = "0.3", features = ["sink"] }
+getrandom = "0.4"
+if-addrs = "0.15"
+mdns-sd = "0.21"
+socket2 = "0.6"
+tokio-tungstenite = "0.29"
+tokio-util = { version = "0.7", features = ["rt"] }
+subtle = "2"
 
 # NetEase Cloud Music protocol & native playback
 aes = "0.9"
@@ -45,9 +54,18 @@ qrcode = { version = "0.15", default-features = false, features = ["svg"] }
 tempfile = "3"
 rodio = { version = "0.23", default-features = false, features = ["playback", "mp3", "flac", "vorbis", "wav", "symphonia-aac", "symphonia-isomp4"] }
 
+cpal = "0.18"
+
+[target.'cfg(not(target_os = "android"))'.dependencies]
+# Platform data directories (XDG on Linux, Application Support on macOS,
+# %LOCALAPPDATA% on Windows).
+dirs = "7"
+
 [target.'cfg(target_os = "android")'.dependencies]
+cpal = { version = "0.18", features = ["realtime"] }
 jni = "0.21"
 ndk-context = "0.1"
+sha2 = "0.11"
 
 # Platform integrations (src/media.rs, src/theme.rs): desktop only.
 [target.'cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))'.dependencies]

@@ -39,29 +39,18 @@ jobs:
         with:
           node-version: 22
 
-      # The CLI of the commit native/Cargo.lock pins: the nightly prebuilt CLI while the tag still points there, otherwise one
-      # built from that commit (`nightly` moves every night).
-      - name: Install the locked NSH CLI
-        run: bash .github/install-nsh.sh
-
-      # Verify the installed CLI matches native/Cargo.lock's nsh-core (version or Git commit).
-      - name: Compare the CLI with the locked NSH
+      # Match the NSH CLI version to native/Cargo.lock's nsh-core.
+      - name: Read locked NSH version
+        id: nsh-version
         run: |
-          cli_line="$(nsh --version | tr -d '\r')"
-          cli_ver="$(printf '%s' "$cli_line" | sed -n 's/^nsh \([^ ]*\).*/\1/p')"
-          cli_sha="$(printf '%s' "$cli_line" | sed -n 's/.*(\([0-9a-f]\{7,\}\)[ )].*/\1/p')"
-          lock_block="$(awk '{sub(/\r$/, "")} /^\[\[package\]\]$/{p=0} /^name = "nsh-core"$/{p=1} p{print} p && /^source = /{exit}' native/Cargo.lock)"
-          locked_ver="$(printf '%s\n' "$lock_block" | sed -n 's/^version = "\(.*\)"$/\1/p')"
-          locked_sha="$(printf '%s\n' "$lock_block" | sed -n 's/^source = ".*#\([0-9a-f]*\)"$/\1/p')"
-          echo "nsh CLI: $cli_ver (${cli_sha:-release}), native/Cargo.lock: $locked_ver (${locked_sha:-crates.io})"
-          if [ -n "$locked_sha" ]; then
-            case "$locked_sha" in
-              "$cli_sha"*) ;;
-              *) echo "::warning::The nightly nsh CLI ($cli_sha) is not the NSH commit native/Cargo.lock holds ($locked_sha)." ;;
-            esac
-          elif [ "$cli_ver" != "$locked_ver" ]; then
-            echo "::warning::The nsh CLI ($cli_ver) does not match native/Cargo.lock's nsh-core ($locked_ver)."
-          fi
+          ver="$(awk '{sub(/\r$/, "")} /^\[\[package\]\]$/{p=0} /^name = "nsh-core"$/{p=1} p && /^version = /{sub(/^version = "/, ""); sub(/"$/, ""); print; exit}' native/Cargo.lock)"
+          [ -n "$ver" ] || { echo "::error::Could not read nsh-core version from native/Cargo.lock"; exit 1; }
+          echo "version=$ver" >> "$GITHUB_OUTPUT"
+
+      - name: Setup NSH
+        uses: native-shell/setup-nsh@v1
+        with:
+          version: ${{ steps.nsh-version.outputs.version }}
 
       - name: Check i18n
         run: node scripts/i18n.mjs check

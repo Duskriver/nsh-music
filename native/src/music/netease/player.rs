@@ -1,25 +1,32 @@
 //! Native audio player for NetEase Cloud Music using rodio and audio sample tapping.
 
 use std::{
+    cell::Cell,
+    collections::VecDeque,
     fs::File,
     io::{BufReader, Read, Seek, SeekFrom},
     num::{NonZeroU16, NonZeroU32},
     sync::{
-        Arc, OnceLock,
-        atomic::{AtomicU64, Ordering},
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use log::warn;
-use rodio::{Decoder, DeviceSinkBuilder, MixerDeviceSink, Player as RodioPlayer, Source, source::SeekError};
+use cpal::{FromSample, SizedSample, traits::{DeviceTrait, HostTrait, StreamTrait}};
+use rodio::{Decoder, Player as RodioPlayer, Source, source::SeekError};
 
 use super::{
-    client::{AudioSelection, CancelLoad, DownloadOutcome, NetEaseClient, ProgressiveStreamReader, StreamCancelHandle, StreamResolution},
+    client::{AudioSelection, CancelLoad, DownloadOutcome, NetEaseClient, ProgressiveAudioStream, ProgressiveStreamReader, StreamCancelHandle, StreamResolution},
     http::{AudioHttpError, PLAY_START_TIMEOUT, RequestLimits},
 };
 use crate::music::cache::CachedAudioFile;
 use crate::music::model::{AudioQuality, EngineError, ErrorCode, PlayMode, Player, Track};
+use crate::room::{
+    MAX_PLAYLIST_TRACKS, Media, Output, RoomAudioRequest, RoomChannel, track_id,
+    sync::{MAX_SPEED, MIN_SPEED, PlaybackStart, now_us},
+};
 
 /// Number of mono PCM samples per audio-tap broadcast batch (aligned with
 /// `audio::analysis::HOP` = 400 samples ≈ 8.3 ms at 48 kHz).
@@ -61,8 +68,36 @@ const POSITION_SYNC_SAMPLES: u64 = 512;
 const POSITION_DRIFT_MS: f64 = 350.0;
 
 const NO_PENDING_SEEK: u64 = u64::MAX;
+const PRESENTATION_HISTORY: usize = 1024;
+const MAX_OUTPUT_DELAY_US: u64 = 500_000;
 
-/// Lock-free playback position tracker owned by a single decoded audio source.
+#[derive(Clone, Copy)]
+struct RenderCursor {
+    first_frame_us: u64,
+    frame: u64,
+    sample_rate: u32,
+}
+
+impl RenderCursor {
+    fn at_us(self) -> u64 {
+        self.first_frame_us + self.frame * 1_000_000 / u64::from(self.sample_rate)
+    }
+}
+
+thread_local! {
+    // The mixer pulls the decoder on this callback thread. Index the decoder's
+    // samples against the device's output frames, including its buffer lead.
+    static RENDER_CURSOR: Cell<Option<RenderCursor>> = const { Cell::new(None) };
+}
+
+#[derive(Clone, Copy)]
+struct Presentation {
+    at_us: u64,
+    position_us: u64,
+    generation: u64,
+}
+
+/// Decoder position and scheduled presentation history for a single audio source.
 ///
 /// Counts only samples actually yielded by this track's decoder, so:
 /// - a previous track's final position can never bleed into a new track;
@@ -70,7 +105,14 @@ const NO_PENDING_SEEK: u64 = u64::MAX;
 /// - seeks update the position atomically only when the decoder seek succeeds.
 pub struct PositionTracker {
     pos_us: AtomicU64,
+    presentation: Mutex<VecDeque<Presentation>>,
     seek_us: AtomicU64,
+    // Guard the deadline and seek as a pair. The audio thread only tries this
+    // lock for a new command and never waits for the session thread.
+    deadline: Mutex<Option<u64>>,
+    channel: AtomicU8,
+    seeking: AtomicBool,
+    seek_at_us: AtomicU64,
 }
 
 impl PositionTracker {
@@ -78,7 +120,12 @@ impl PositionTracker {
     pub fn new() -> Self {
         Self {
             pos_us: AtomicU64::new(0),
+            presentation: Mutex::new(VecDeque::with_capacity(PRESENTATION_HISTORY)),
             seek_us: AtomicU64::new(NO_PENDING_SEEK),
+            deadline: Mutex::new(None),
+            channel: AtomicU8::new(RoomChannel::Stereo as u8),
+            seeking: AtomicBool::new(false),
+            seek_at_us: AtomicU64::new(0),
         }
     }
 
@@ -87,19 +134,76 @@ impl PositionTracker {
         self.pos_us.load(Ordering::Acquire) as f64 / 1000.0
     }
 
-    /// Sets the tracked position in microseconds.
+    /// Sets the decoder position in microseconds.
     pub fn set_us(&self, us: u64) {
         self.pos_us.store(us, Ordering::Release);
     }
 
-    fn request_seek(&self, ms: f64) {
-        let us = ((ms * 1000.0) as u64).min(NO_PENDING_SEEK - 1);
-        self.seek_us.store(us, Ordering::Release);
+    fn record_presentation(&self, mark: Presentation) {
+        if let Ok(mut history) = self.presentation.try_lock() {
+            while history.back().is_some_and(|last| last.at_us >= mark.at_us) {
+                history.pop_back();
+            }
+            if history.len() == PRESENTATION_HISTORY {
+                history.pop_front();
+            }
+            history.push_back(mark);
+        }
     }
 
-    fn display_ms(&self) -> f64 {
-        let pending = self.seek_us.load(Ordering::Acquire);
-        if pending == NO_PENDING_SEEK { self.ms() } else { pending as f64 / 1000.0 }
+    /// Returns the media position scheduled to reach the output device at this instant.
+    pub fn audible_us(&self, now_us: u64, playing: bool, speed: f32) -> u64 {
+        let history = self.presentation.lock().unwrap();
+        let after = history.partition_point(|mark| mark.at_us <= now_us);
+        let Some(before) = after.checked_sub(1).and_then(|index| history.get(index)) else {
+            return history.front().map_or_else(
+                || self.pos_us.load(Ordering::Acquire),
+                |first| first.position_us,
+            );
+        };
+        let elapsed = now_us.saturating_sub(before.at_us);
+        if let Some(next) = history.get(after) {
+            let span = next.at_us - before.at_us;
+            if next.generation == before.generation && span <= 12_000 {
+                let delta = next.position_us.saturating_sub(before.position_us);
+                return before.position_us + delta * elapsed / span;
+            }
+        }
+        // Never bridge pauses, underruns or seeks by interpolating across their gap.
+        let tail = if playing { elapsed.min(2_000) } else { 0 };
+        before
+            .position_us
+            .saturating_add((tail as f64 * f64::from(speed)).round() as u64)
+    }
+
+    fn seek_pending(&self) -> bool {
+        self.seek_us.load(Ordering::Acquire) != NO_PENDING_SEEK
+            || self.seeking.load(Ordering::Acquire)
+            || self.seek_at_us.load(Ordering::Acquire) > now_us()
+    }
+
+    fn request_seek(&self, ms: f64) {
+        self.request_position((ms * 1000.0).round() as u64, None);
+    }
+
+    fn request_position(&self, position_us: u64, at_us: Option<u64>) {
+        let mut deadline = self.deadline.lock().unwrap();
+        *deadline = at_us;
+        self.seek_us
+            .store(position_us.min(NO_PENDING_SEEK - 1), Ordering::Release);
+    }
+
+    fn take_position(&self) -> Option<(u64, Option<u64>)> {
+        let deadline = self.deadline.try_lock().ok()?;
+        self.seeking.store(true, Ordering::Release);
+        Some((
+            self.seek_us.swap(NO_PENDING_SEEK, Ordering::AcqRel),
+            *deadline,
+        ))
+    }
+
+    fn set_channel(&self, channel: RoomChannel) {
+        self.channel.store(channel as u8, Ordering::Relaxed);
     }
 }
 
@@ -123,6 +227,11 @@ pub struct MeteredSource<S> {
     position: Arc<PositionTracker>,
     base_us: f64,
     samples_since_base: u64,
+    next_presentation: u64,
+    seek_generation: u64,
+    wait_until_us: u64,
+    silent_samples: u16,
+    paired_sample: Option<f32>,
 }
 
 fn decode_stream<R: Read + Seek + Send + Sync + 'static>(
@@ -176,10 +285,13 @@ impl<S: Source<Item = f32>> Source for MeteredSource<S> {
         let us = clamped.as_micros().min(u64::MAX as u128) as u64;
         self.base_us = us as f64;
         self.samples_since_base = 0;
+        self.next_presentation = 0;
+        self.seek_generation = self.seek_generation.wrapping_add(1);
         self.position.set_us(us);
         // The decoder preserves the active channel. Discard any half-frame
         // and buffered samples from before the jump.
         self.left_sample = None;
+        self.paired_sample = None;
         self.tap_len = 0;
         Ok(())
     }
@@ -199,6 +311,11 @@ impl<S: Source<Item = f32>> MeteredSource<S> {
             position: Arc::new(PositionTracker::new()),
             base_us: 0.0,
             samples_since_base: 0,
+            next_presentation: 0,
+            seek_generation: 0,
+            wait_until_us: 0,
+            silent_samples: 0,
+            paired_sample: None,
         }
     }
 
@@ -223,33 +340,113 @@ impl<S: Source<Item = f32>> MeteredSource<S> {
             self.tap_len = 0;
         }
     }
+
+    fn presentation_us() -> u64 {
+        RENDER_CURSOR.with(|cursor| cursor.get().map_or_else(now_us, RenderCursor::at_us))
+    }
+
+    fn apply_position(&mut self, position_us: u64, deadline: Option<u64>) {
+        let frame = Self::presentation_us();
+        let target = deadline.map_or(position_us, |at_us| {
+            PlaybackStart { at_us, position_us }.position_at(frame)
+        });
+        // Prime a seek during pre-roll. A fresh stream starting at zero can play
+        // without a seek even when the upstream length isn't yet known.
+        self.wait_until_us = deadline.unwrap_or(0);
+        if target != self.current_pos_us()
+            && let Err(error) = self.try_seek(Duration::from_micros(target))
+        {
+            warn!("audio seek failed: {error}");
+        }
+        self.position
+            .seek_at_us
+            .store(frame.max(self.wait_until_us), Ordering::Release);
+        self.position.seeking.store(false, Ordering::Release);
+    }
+
+    // Select before rodio converts to the device's channel count. In particular,
+    // a mono phone must still be able to receive the recording's right channel.
+    fn routed_sample(&mut self) -> Option<f32> {
+        if let Some(sample) = self.paired_sample.take() {
+            return Some(sample);
+        }
+        let sample = self.inner.next()?;
+        if self.channels.get() == 2 && self.samples_since_base.is_multiple_of(2) {
+            let channel = self.position.channel.load(Ordering::Relaxed);
+            if channel != RoomChannel::Stereo as u8 {
+                let right = self.inner.next()?;
+                let selected = if channel == RoomChannel::Right as u8 {
+                    right
+                } else {
+                    sample
+                };
+                self.paired_sample = Some(selected);
+                return Some(selected);
+            }
+        }
+        Some(sample)
+    }
 }
 
 impl<S: Source<Item = f32>> Iterator for MeteredSource<S> {
     type Item = f32;
 
     fn next(&mut self) -> Option<f32> {
-        // Apply the seek on this source only. Network reads during a seek never block the runner.
-        // Relaxed load avoids a per-sample acquire barrier; the AcqRel swap establishes ordering.
-        if self.position.seek_us.load(Ordering::Relaxed) != NO_PENDING_SEEK {
-            let us = self.position.seek_us.swap(NO_PENDING_SEEK, Ordering::AcqRel);
-            if us != NO_PENDING_SEEK && let Err(error) = self.try_seek(Duration::from_micros(us)) {
-                warn!("audio seek failed: {error}");
-            }
+        if self.silent_samples > 0 {
+            self.silent_samples -= 1;
+            return Some(0.0);
         }
-        let sample = self.inner.next()?;
+        if self.position.seek_us.load(Ordering::Relaxed) != NO_PENDING_SEEK
+            && self
+                .samples_since_base
+                .is_multiple_of(u64::from(self.channels.get()))
+            && let Some((position, deadline)) = self.position.take_position()
+        {
+            self.apply_position(position, deadline);
+        }
+        if self.wait_until_us != 0 {
+            if Self::presentation_us() < self.wait_until_us {
+                // Supply whole silent frames without consuming music, advancing
+                // the position tracker or sending synthetic audio to the tap.
+                self.silent_samples = self.channels.get() - 1;
+                return Some(0.0);
+            }
+            self.wait_until_us = 0;
+        }
+        let sample = self.routed_sample()?;
         let cur_rate = self.inner.sample_rate();
         let cur_ch = self.inner.channels();
         if cur_rate != self.sample_rate || cur_ch != self.channels {
             self.base_us = self.current_pos_us() as f64;
             self.samples_since_base = 0;
+            self.next_presentation = 0;
             self.sample_rate = cur_rate;
             self.channels = cur_ch;
             self.left_sample = None;
             self.tap_len = 0;
         }
+        if self.samples_since_base == self.next_presentation {
+            // Timestamp the beginning of a complete frame about once per ms.
+            // A fixed sample count spaces marks too far apart on low-rate mono
+            // and can evict still-queued frames on high-rate stereo outputs.
+            let frames = u64::from((self.sample_rate.get() / 1_000).max(1));
+            self.next_presentation += frames * u64::from(self.channels.get());
+            RENDER_CURSOR.with(|cursor| {
+                if let Some(cursor) = cursor.get() {
+                    self.position.record_presentation(Presentation {
+                        at_us: cursor.at_us(),
+                        position_us: self.current_pos_us(),
+                        generation: self.seek_generation,
+                    });
+                }
+            });
+        }
         self.samples_since_base += 1;
-        if self.samples_since_base == 1 || self.samples_since_base.is_multiple_of(POSITION_SYNC_SAMPLES) {
+        if self.samples_since_base == 1
+            || self
+                .samples_since_base
+                .is_multiple_of(POSITION_SYNC_SAMPLES)
+        {
             self.position.set_us(self.current_pos_us());
             // receiver_count takes the broadcast lock. Check at position updates
             // so attaching a visualizer never puts a lock on every sample.
@@ -277,8 +474,146 @@ impl<S: Source<Item = f32>> Iterator for MeteredSource<S> {
 }
 
 struct StreamState {
-    _handle: MixerDeviceSink,
+    _stream: cpal::Stream,
     player: RodioPlayer,
+    timing: Arc<OutputTiming>,
+}
+
+#[derive(Default)]
+struct OutputTiming {
+    delay_us: AtomicU64,
+}
+
+impl StreamState {
+    fn open() -> Option<Self> {
+        let host = cpal::default_host();
+        host.default_output_device()
+            .and_then(Self::open_device)
+            .or_else(|| {
+                host.output_devices()
+                    .ok()?
+                    .filter(|device| {
+                        device
+                            .description()
+                            .is_ok_and(|desc| desc.driver().is_none_or(|driver| driver != "null"))
+                    })
+                    .find_map(Self::open_device)
+            })
+    }
+
+    fn open_device(device: cpal::Device) -> Option<Self> {
+        let open = |config: cpal::SupportedStreamConfig| {
+            let timing = Arc::new(OutputTiming::default());
+            let (mixer, samples) = rodio::mixer::mixer(
+                NonZeroU16::new(config.channels())?,
+                NonZeroU32::new(config.sample_rate())?,
+            );
+            let format = config.sample_format();
+            let config = config.config();
+            macro_rules! formats {
+                ($($name:ident => $ty:ty),+ $(,)?) => {
+                    match format {
+                        $(cpal::SampleFormat::$name => output_stream::<$ty>(&device, config, samples, Arc::clone(&timing)),)+
+                        _ => return None,
+                    }
+                };
+            }
+            let stream = formats!(
+                F32 => f32, F64 => f64, I8 => i8, I16 => i16, I24 => cpal::I24,
+                I32 => i32, I64 => i64, U8 => u8, U16 => u16, U24 => cpal::U24,
+                U32 => u32, U64 => u64,
+            )
+            .ok()?;
+            stream.play().ok()?;
+            Some(Self {
+                _stream: stream,
+                player: RodioPlayer::connect_new(&mixer),
+                timing,
+            })
+        };
+        device
+            .default_output_config()
+            .ok()
+            .and_then(open)
+            .or_else(|| {
+                device
+                    .supported_output_configs()
+                    .ok()?
+                    .find_map(|range| open(range.with_max_sample_rate()))
+            })
+    }
+}
+
+fn output_stream<T: SizedSample + FromSample<f32>>(
+    device: &cpal::Device,
+    config: cpal::StreamConfig,
+    mut mixer: rodio::mixer::MixerSource,
+    timing: Arc<OutputTiming>,
+) -> Result<cpal::Stream, cpal::Error> {
+    let channels = usize::from(config.channels);
+    let rate = config.sample_rate;
+    let mut next_frame_us = None;
+    device.build_output_stream(
+        config,
+        move |data: &mut [T], info| {
+            let callback_us = now_us();
+            let timestamp = info.timestamp();
+            let observed_delay = timestamp
+                .playback
+                .duration_since(timestamp.callback)
+                .as_micros() as u64;
+            let buffer_us = data.len() as u64 * 1_000_000 / channels as u64 / u64::from(rate);
+            let delay = measured_delay_us(
+                observed_delay,
+                timing.delay_us.load(Ordering::Relaxed),
+                buffer_us,
+            );
+            timing.delay_us.store(delay, Ordering::Relaxed);
+            // Callback delivery can jitter even when the DAC is consuming a
+            // continuous stream. Follow its frame count between measurements.
+            let first_frame_us = presentation_time_us(next_frame_us, callback_us + delay);
+            next_frame_us = Some(first_frame_us + buffer_us);
+            let mut cursor = RenderCursor {
+                first_frame_us,
+                frame: 0,
+                sample_rate: rate,
+            };
+            RENDER_CURSOR.with(|current| {
+                for frame in data.chunks_mut(channels) {
+                    current.set(Some(cursor));
+                    for sample in frame {
+                        *sample = mixer.next().map_or(T::EQUILIBRIUM, T::from_sample);
+                    }
+                    cursor.frame += 1;
+                }
+                current.set(None);
+            });
+        },
+        |err| warn!("audio output: {err}"),
+        None,
+    )
+}
+
+fn presentation_time_us(predicted: Option<u64>, observed: u64) -> u64 {
+    match predicted {
+        Some(expected) if expected.abs_diff(observed) <= 4_000 => {
+            expected.saturating_add_signed((observed as i64 - expected as i64) / 8)
+        }
+        // An underrun or route change must take effect immediately.
+        _ => observed,
+    }
+}
+
+pub(super) fn measured_delay_us(observed: u64, previous: u64, buffer: u64) -> u64 {
+    // Some backends report no playback timestamp during startup or after an
+    // underrun. Use the last valid measurement, with one buffer as the initial estimate.
+    if observed > 0 && observed <= MAX_OUTPUT_DELAY_US {
+        observed
+    } else if previous > 0 {
+        previous
+    } else {
+        buffer.min(MAX_OUTPUT_DELAY_US)
+    }
 }
 
 /// Audio byte reader backed either by a verified disk cache file or a progressive HTTP stream.
@@ -404,6 +739,10 @@ fn open_and_decode(
         deadline,
         on_download_done,
     )?;
+    decode_progressive(stream).map_err(Into::into)
+}
+
+fn decode_progressive(stream: ProgressiveAudioStream) -> Result<PreparedAudio, EngineError> {
     let cancel = stream.cancel.clone();
     match decode_stream(
         AudioStreamReader::Progressive(BufReader::new(stream.reader)),
@@ -427,7 +766,29 @@ fn open_and_decode(
         }
         Err(e) => {
             cancel.cancel();
-            Err(e.into())
+            Err(e)
+        }
+    }
+}
+
+pub(super) fn prepare_room_audio(
+    client: &NetEaseClient,
+    room: &RoomAudioRequest,
+    is_cancelled: CancelLoad,
+    deadline: Instant,
+) -> Result<PreparedAudio, EngineError> {
+    match client.open_room_audio_stream(room, MAX_AUDIO_BYTES, Arc::clone(&is_cancelled), deadline)
+    {
+        Ok(stream) => decode_progressive(stream),
+        Err(error) => {
+            if !is_cancelled()
+                && let Some(cached) =
+                    client.lookup_cached_audio(&room.media.track.uri, room.media.quality)
+                && let Ok(prepared) = open_cached_audio(&cached)
+            {
+                return Ok(prepared);
+            }
+            Err(error)
         }
     }
 }
@@ -539,6 +900,9 @@ pub struct PlayerManager {
     liked: bool,
     position_ms: f64,
     play_started_at: Option<Instant>,
+    sync_speed: f32,
+    room_output: Option<Output>,
+    room_start: Option<PlaybackStart>,
 }
 
 impl PlayerManager {
@@ -568,20 +932,21 @@ impl PlayerManager {
             liked: false,
             position_ms: 0.0,
             play_started_at: None,
+            sync_speed: 1.0,
+            room_output: None,
+            room_start: None,
         }
     }
 
     /// Opens the output device on the first playback request and reuses it across tracks.
     pub(super) fn ensure_audio_sink(&mut self) -> bool {
         if self.stream_state.is_none() {
-            let Ok(handle) = DeviceSinkBuilder::open_default_sink() else {
+            self.stream_state = StreamState::open();
+            if self.stream_state.is_none() {
                 warn!("no audio output device available (running headless)");
-                return false;
-            };
-            let player = RodioPlayer::connect_new(handle.mixer());
-            self.stream_state = Some(StreamState { _handle: handle, player });
+            }
         }
-        true
+        self.stream_state.is_some()
     }
 
     /// Returns the shared monotonic load generation counter for cancellation checks.
@@ -629,6 +994,8 @@ impl PlayerManager {
 
     /// Cancels any in-flight track load or active audio stream and stops playback.
     pub fn cancel_pending_load(&mut self) -> u64 {
+        self.room_start = None;
+        self.set_sync_speed(1.0);
         self.cancel_active_stream();
         self.active_pos = None;
         if let Some(ref st) = self.stream_state {
@@ -676,6 +1043,7 @@ impl PlayerManager {
     /// Returns whether playback is currently waiting for track loading or network buffering.
     pub fn is_buffering(&self) -> bool {
         self.loading
+            || self.room_start.is_some_and(|start| now_us() < start.at_us)
             || (self.playing
                 && self
                     .active_stream_cancel
@@ -688,15 +1056,280 @@ impl PlayerManager {
         if self.loading {
             return self.pending_seek_ms.unwrap_or(0.0);
         }
-        if let Some(ref tracker) = self.active_pos {
-            return tracker.display_ms();
+        if let Some(start) = self.room_start.filter(|start| now_us() < start.at_us) {
+            return start.position_us as f64 / 1_000.0;
         }
-        if self.playing
-            && let Some(started) = self.play_started_at {
-                let elapsed = started.elapsed().as_millis() as f64;
-                return self.position_ms + elapsed;
-            }
+        // The decoder takes a seek off its queue before it has presented the
+        // new position. Keep the requested position through that gap and pause.
+        if !self.playing || self.pending_audio_seek() {
+            return self.position_ms;
+        }
+        if self.active_pos.is_some() {
+            return self.position_us_at(now_us()) as f64 / 1000.0;
+        }
+        if let Some(started) = self.play_started_at {
+            let elapsed = started.elapsed().as_secs_f64() * 1000.0 * f64::from(self.sync_speed);
+            return self.position_ms + elapsed;
+        }
         self.position_ms
+    }
+
+    /// Media position at the output device, in microseconds.
+    pub(super) fn position_us_at(&self, now: u64) -> u64 {
+        if let Some(start) = self.room_start.filter(|start| now < start.at_us) {
+            return start.position_us;
+        }
+        if self.playing && !self.loading
+            && let Some(ref tracker) = self.active_pos
+        {
+            let us = tracker.audible_us(now, !self.is_buffering(), self.sync_speed);
+            let max_us = self
+                .current_track
+                .as_ref()
+                .filter(|t| t.duration_ms > 0.0)
+                .map(|t| (t.duration_ms * 1000.0).round() as u64);
+            return max_us.map_or(us, |max| us.min(max));
+        }
+        (self.clamped_position_ms() * 1000.0).round() as u64
+    }
+
+    /// Applies the room controller's small playback speed adjustment to rodio.
+    pub fn set_sync_speed(&mut self, speed: f32) {
+        let speed = if speed.is_finite() {
+            speed.clamp(MIN_SPEED, MAX_SPEED)
+        } else {
+            1.0
+        };
+        if self.sync_speed == speed {
+            return;
+        }
+        if self.active_pos.is_none() && self.play_started_at.is_some() {
+            self.position_ms = self.position_ms();
+            self.play_started_at = Some(Instant::now());
+        }
+        self.sync_speed = speed;
+        if let Some(state) = &self.stream_state {
+            state.player.set_speed(speed);
+        }
+    }
+
+    pub(super) fn room_media(&self) -> Option<Media> {
+        let track = self.current_track.as_ref()?;
+        (!self.loading && self.interrupted_position.is_none()).then(|| Media {
+            track: track.clone(),
+            quality: self.client.quality(),
+            context: self.context_uri.clone(),
+            playlist: self
+                .queue
+                .iter()
+                .skip(
+                    self.queue_index
+                        .saturating_sub(MAX_PLAYLIST_TRACKS / 2)
+                        .min(self.queue.len().saturating_sub(MAX_PLAYLIST_TRACKS)),
+                )
+                .take(MAX_PLAYLIST_TRACKS)
+                .filter_map(|track| Some((track_id(&track.uri)?.parse().ok()?, track.playable)))
+                .collect(),
+        })
+    }
+
+    pub(super) fn output_delay_us(&self) -> u64 {
+        self.stream_state
+            .as_ref()
+            .map_or(0, |state| state.timing.delay_us.load(Ordering::Relaxed))
+    }
+
+    pub(super) fn room_start(&self) -> Option<PlaybackStart> {
+        self.room_start
+    }
+
+    /// Arm a prepared or currently playing source before unpausing rodio. The
+    /// same deadline drives the virtual clock of a device with its output off.
+    pub(super) fn schedule_room_start(&mut self, mut start: PlaybackStart) {
+        self.set_sync_speed(1.0);
+        if let Some(track) = self.current_track.as_ref().filter(|t| t.duration_ms > 0.0) {
+            start.position_us = start
+                .position_us
+                .min((track.duration_ms * 1_000.0).round() as u64);
+        }
+        self.room_start = Some(start);
+        self.position_ms = start.position_us as f64 / 1_000.0;
+        if self.loading {
+            self.pending_seek_ms = Some(self.position_ms);
+        } else if let Some(position) = &self.active_pos {
+            position.request_position(start.position_us, Some(start.at_us));
+        }
+        let _ = self.play();
+    }
+
+    fn play_instant(&self) -> Instant {
+        let delay = self
+            .room_start
+            .map_or(0, |start| start.at_us.saturating_sub(now_us()));
+        Instant::now() + Duration::from_micros(delay)
+    }
+
+    pub(super) fn pending_audio_seek(&self) -> bool {
+        self.active_pos
+            .as_ref()
+            .is_some_and(|pos| pos.seek_pending())
+    }
+
+    pub(super) fn set_room_output(&mut self, output: Option<Output>) {
+        if self.room_output != output {
+            if output.is_none()
+                && let Some(start) = self.room_start.take()
+                && start.at_us > now_us()
+            {
+                let _ = self.seek(start.position_us as f64 / 1_000.0);
+            }
+            self.room_output = output;
+            if let Some(position) = &self.active_pos {
+                position.set_channel(self.output_channel());
+            }
+            self.apply_volume();
+        }
+    }
+
+    fn output_channel(&self) -> RoomChannel {
+        self.room_output
+            .map_or(RoomChannel::Stereo, |out| out.channel)
+    }
+
+    fn effective_volume(&self) -> f32 {
+        self.room_output
+            .map_or(if self.muted { 0.0 } else { self.volume }, |out| {
+                if out.enabled { out.volume } else { 0.0 }
+            }) as f32
+    }
+
+    fn apply_volume(&self) {
+        if let Some(state) = &self.stream_state {
+            state.player.set_volume(self.effective_volume());
+        }
+    }
+
+    pub(super) fn room_relay(&self) -> Option<StreamCancelHandle> {
+        self.active_stream_cancel.clone()
+    }
+
+    pub(super) fn wait_for_room_track(&mut self) {
+        self.cancel_pending_load();
+        self.current_track = None;
+        self.loading = true;
+        self.playing = false;
+        self.liked = false;
+        self.position_ms = 0.0;
+        self.play_started_at = None;
+    }
+
+    pub(super) fn update_track_metadata(&mut self, track: Track) {
+        if let Some(current) = self
+            .current_track
+            .as_mut()
+            .filter(|current| current.uri == track.uri)
+        {
+            let duration_ms = if track.duration_ms > 0.0 {
+                track.duration_ms
+            } else {
+                current.duration_ms
+            };
+            *current = Track {
+                duration_ms,
+                ..track
+            };
+            if let Some(entry) = self
+                .queue
+                .get_mut(self.queue_index)
+                .filter(|entry| entry.uri == current.uri)
+            {
+                entry.clone_from(current);
+            }
+        }
+    }
+
+    pub(super) fn has_presented_audio(&self, now: u64) -> bool {
+        self.active_pos.as_ref().is_none_or(|position| {
+            position
+                .presentation
+                .lock()
+                .unwrap()
+                .front()
+                .is_some_and(|mark| mark.at_us <= now)
+        })
+    }
+
+    /// Starts a paused, room-owned source while the decoder is prepared off-thread.
+    pub(super) fn play_room_stream(&mut self, media: &Media) -> u64 {
+        let load_id = self.cancel_pending_load();
+        let track = media.track.clone();
+        // An edited playlist (or a different account's liked songs) can have
+        // the same context and current track but a different next track.
+        if self.context_uri != media.context
+            || self.queue.len() != media.playlist.len()
+            || !self.queue.iter().zip(&media.playlist).all(|(entry, &(id, playable))| {
+                entry.playable == playable
+                    && track_id(&entry.uri).and_then(|raw| raw.parse::<u64>().ok()) == Some(id)
+            })
+            || !self.align_room_queue(&track.uri)
+        {
+            if !media.context.is_empty() {
+                let _ = self
+                    .client
+                    .cached_collection_tracks(&media.context, self.client.auth_state().0);
+            }
+            let queue = media
+                .playlist
+                .iter()
+                .map(|(id, playable)| {
+                    let uri = format!("netease:track:{id}");
+                    let mut entry = if uri == track.uri {
+                        track.clone()
+                    } else {
+                        self.client.cached_track(&uri).unwrap_or(Track { uri, ..Track::default() })
+                    };
+                    entry.playable = *playable;
+                    entry
+                })
+                .collect::<Vec<_>>();
+            self.set_room_queue(
+                &media.context,
+                &track.uri,
+                if queue.is_empty() {
+                    vec![track.clone()]
+                } else {
+                    queue
+                },
+            );
+        } else if let Some(entry) = self.queue.get_mut(self.queue_index) {
+            *entry = track.clone();
+        }
+        self.current_track = Some(track);
+        self.loading = true;
+        self.playing = false;
+        self.liked = false;
+        self.position_ms = 0.0;
+        self.play_started_at = None;
+        load_id
+    }
+
+    fn set_room_queue(&mut self, context: &str, uri: &str, tracks: Vec<Track>) {
+        self.context_uri = context.to_owned();
+        self.context_href = context_href_of(context);
+        self.queue = tracks;
+        self.next_shuffle_index = None;
+        self.shuffle_history.clear();
+        self.align_room_queue(uri);
+    }
+
+    fn align_room_queue(&mut self, uri: &str) -> bool {
+        if let Some(index) = self.queue.iter().position(|track| track.uri == uri) {
+            self.queue_index = index;
+            true
+        } else {
+            self.queue_index = 0;
+            false
+        }
     }
 
     fn clamped_position_ms(&self) -> f64 {
@@ -751,8 +1384,8 @@ impl PlayerManager {
             at: now_millis(),
             play_mode: self.play_mode,
             quality: self.client.quality(),
-            volume: self.volume,
-            muted: self.muted,
+            volume: self.room_output.map_or(self.volume, |out| out.volume),
+            muted: self.room_output.map_or(self.muted, |out| !out.enabled || out.volume == 0.0),
             liked: self.liked,
             can_next,
             can_previous,
@@ -801,6 +1434,8 @@ impl PlayerManager {
     /// Starts playing a single standalone track (clears context URI).
     pub fn start_single_track(&mut self, track: Track, context_href: String) -> SwitchPlan {
         self.context_uri.clear();
+        self.queue = vec![track.clone()];
+        self.queue_index = 0;
         self.next_shuffle_index = None;
         self.shuffle_history.clear();
         self.begin_track_load(track, context_href, 0)
@@ -821,9 +1456,11 @@ impl PlayerManager {
                 track.duration_ms = decoded_ms;
             }
         let seek_ms = self.pending_seek_ms.take();
+        let volume = self.effective_volume();
+        let channel = self.output_channel();
         if let Some(ref mut st) = self.stream_state {
             st.player.stop();
-            st.player.set_volume(if self.muted { 0.0 } else { self.volume as f32 });
+            st.player.set_volume(volume);
             if self.playing {
                 st.player.play();
             } else {
@@ -831,24 +1468,30 @@ impl PlayerManager {
             }
             self.active_pos = prepared.position;
             if let Some(source) = prepared.source {
-                if let (Some(ms), Some(tracker)) = (seek_ms, self.active_pos.as_ref()) {
-                    tracker.request_seek(ms);
+                if let Some(tracker) = &self.active_pos {
+                    tracker.set_channel(channel);
+                    if let Some(start) = self.room_start {
+                        tracker.request_position(start.position_us, Some(start.at_us));
+                    } else if let Some(ms) = seek_ms {
+                        tracker.request_seek(ms);
+                    }
                 }
                 st.player.append(source);
             }
             self.active_stream_cancel = prepared.cancel;
-            self.position_ms = self
-                .active_pos
-                .as_ref()
-                .map_or(seek_ms.unwrap_or(0.0), |pos| pos.ms());
+            self.position_ms = seek_ms.unwrap_or_else(|| {
+                self.active_pos.as_ref().map_or(0.0, |pos| pos.ms())
+            });
         } else {
-            if let Some(cancel) = prepared.cancel {
+            if self.room_output.is_some() {
+                self.active_stream_cancel = prepared.cancel;
+            } else if let Some(cancel) = prepared.cancel {
                 cancel.cancel();
             }
             self.active_pos = None;
             self.position_ms = seek_ms.unwrap_or(0.0);
         }
-        self.play_started_at = if self.playing { Some(Instant::now()) } else { None };
+        self.play_started_at = self.playing.then(|| self.play_instant());
         true
     }
 
@@ -1038,7 +1681,7 @@ impl PlayerManager {
             }
         self.playing = true;
         if !self.loading {
-            self.play_started_at = Some(Instant::now());
+            self.play_started_at = Some(self.play_instant());
         }
         Ok(())
     }
@@ -1046,6 +1689,12 @@ impl PlayerManager {
     /// Pauses playback.
     pub fn pause(&mut self) -> Result<(), EngineError> {
         self.position_ms = self.position_ms();
+        if let Some(start) = self.room_start.take()
+            && start.at_us > now_us()
+            && let Some(tracker) = &self.active_pos
+        {
+            tracker.request_seek(self.position_ms);
+        }
         self.play_started_at = None;
         self.playing = false;
         if let Some(ref st) = self.stream_state {
@@ -1159,6 +1808,7 @@ impl PlayerManager {
         if !ms.is_finite() {
             return Err(EngineError::new(ErrorCode::Shape, "无效的播放位置"));
         }
+        self.room_start = None;
         let ms = if track.duration_ms > 0.0 {
             ms.clamp(0.0, track.duration_ms)
         } else {
@@ -1187,18 +1837,14 @@ impl PlayerManager {
         let vol = volume.clamp(0.0, 1.0);
         self.volume = vol;
         self.muted = vol == 0.0;
-        if let Some(ref st) = self.stream_state {
-            st.player.set_volume(if self.muted { 0.0 } else { vol as f32 });
-        }
+        self.apply_volume();
         Ok(())
     }
 
     /// Sets muted state.
     pub fn set_muted(&mut self, muted: bool) -> Result<(), EngineError> {
         self.muted = muted;
-        if let Some(ref st) = self.stream_state {
-            st.player.set_volume(if muted { 0.0 } else { self.volume as f32 });
-        }
+        self.apply_volume();
         Ok(())
     }
 
@@ -1280,7 +1926,10 @@ impl PlayerManager {
         }
         let ended = if let Some(ref st) = self.stream_state {
             if self.active_pos.is_some() {
-                st.player.empty()
+                st.player.empty() && self.active_pos.as_ref().is_some_and(|pos| {
+                    let now = now_us();
+                    pos.presentation.lock().unwrap().back().is_none_or(|mark| mark.at_us <= now)
+                })
             } else if let Some(ref t) = self.current_track {
                 self.position_ms() >= t.duration_ms && t.duration_ms > 0.0
             } else {
@@ -1323,8 +1972,208 @@ impl PlayerManager {
 }
 
 #[cfg(test)]
+pub(crate) fn test_presentation_positions(delay_us: u64) -> (u64, u64) {
+    let pcm = rodio::buffer::SamplesBuffer::new(
+        NonZeroU16::new(1).unwrap(),
+        NonZeroU32::new(48_000).unwrap(),
+        vec![0.0; 12_000],
+    );
+    let mut source = MeteredSource::new(pcm, get_audio_tap().clone());
+    let tracker = source.position_tracker();
+    let first_callback_us = 60_000 - delay_us;
+    RENDER_CURSOR.with(|slot| {
+        for callback_us in (first_callback_us..180_000).step_by(10_000) {
+            for frame in 0..480 {
+                slot.set(Some(RenderCursor {
+                    first_frame_us: callback_us + measured_delay_us(delay_us, 0, 10_000),
+                    frame,
+                    sample_rate: 48_000,
+                }));
+                source.next().unwrap();
+            }
+        }
+        slot.set(None);
+    });
+    let raw = source.current_pos_us();
+    (raw, tracker.audible_us(170_000, true, 1.0))
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn paused_room_seek_keeps_its_target_while_the_decoder_catches_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut player = PlayerManager::new(Arc::new(NetEaseClient::new(dir.path())));
+        let tracker = Arc::new(PositionTracker::new());
+        player.current_track = Some(Track { duration_ms: 15_000.0, ..Track::default() });
+        player.active_pos = Some(Arc::clone(&tracker));
+        player.playing = true;
+        tracker.record_presentation(Presentation { at_us: 0, position_us: 0, generation: 0 });
+
+        // The audio thread has accepted the seek but hasn't updated the decoder yet.
+        player.seek(1_450.0).unwrap();
+        assert_eq!(tracker.take_position(), Some((1_450_000, None)));
+        player.pause().unwrap();
+        assert_eq!(player.state().position_ms, 1_450.0);
+
+        // A paused device may still have frames from before the seek in its history.
+        tracker.set_us(1_450_000);
+        tracker.seeking.store(false, Ordering::Release);
+        assert_eq!(player.position_us_at(now_us()), 1_450_000);
+        assert_eq!(player.state().position_ms, 1_450.0);
+    }
+
+    #[test]
+    fn room_navigation_follows_reorders_removals_and_standalone_tracks() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut player = PlayerManager::new(Arc::new(NetEaseClient::new(dir.path())));
+        let mut media = Media {
+            track: Track { uri: "netease:track:42".into(), playable: true, ..Track::default() },
+            quality: AudioQuality::Exhigh,
+            context: "netease:playlist:1".into(),
+            playlist: vec![(42, true), (43, true), (44, true)],
+        };
+        player.play_room_stream(&media);
+        media.playlist.swap(1, 2);
+        player.play_room_stream(&media);
+        player.prepare_next().unwrap();
+        assert_eq!(player.state().track_uri, "netease:track:44");
+        media.playlist[1].1 = false;
+        player.play_room_stream(&media);
+        player.prepare_next().unwrap();
+        assert_eq!(player.state().track_uri, "netease:track:43");
+        media.playlist.truncate(1);
+        player.play_room_stream(&media);
+        assert!(!player.state().can_next);
+
+        // An individual request must not share the previous playlist with peers.
+        let single = Track { uri: "netease:track:99".into(), playable: true, ..Track::default() };
+        player.start_single_track(single, "/track/99".into());
+        assert_eq!(player.queue_index, 0);
+        assert_eq!(player.queue[0].uri, "netease:track:99");
+    }
+
+    #[test]
+    fn room_start_reaches_different_output_devices_on_the_same_frame() {
+        // Simulate two callbacks that have different phases, output latency,
+        // sample rates and channel counts. Exercise the real rodio mixer.
+        let source = PlaybackStart::source(200_000, 0, true, 65_000, 0.0);
+        let peer = PlaybackStart::follow(350_000, source.at_us, 0, 35_000.0, 0.0);
+        for (start, channel, rate, channels, callback, delay, expected) in [
+            (
+                source,
+                RoomChannel::Left,
+                48_000,
+                2,
+                300_007,
+                65_000,
+                0.25_f32,
+            ),
+            (peer, RoomChannel::Right, 44_100, 1, 416_233, 12_500, -0.5),
+        ] {
+            let input = rodio::buffer::SamplesBuffer::new(
+                NonZeroU16::new(2).unwrap(),
+                NonZeroU32::new(48_000).unwrap(),
+                [0.25, -0.5].repeat(48_000),
+            );
+            let pcm = MeteredSource::new(input, get_audio_tap().clone());
+            let tracker = pcm.position_tracker();
+            tracker.set_channel(channel);
+            tracker.request_position(start.position_us, Some(start.at_us));
+            let (mixer, mut samples) = rodio::mixer::mixer(
+                NonZeroU16::new(channels).unwrap(),
+                NonZeroU32::new(rate).unwrap(),
+            );
+            let player = RodioPlayer::connect_new(&mixer);
+            player.append(pcm);
+            let first = RENDER_CURSOR.with(|slot| {
+                for frame in 0..u64::from(rate) {
+                    let cursor = RenderCursor {
+                        first_frame_us: callback + delay,
+                        frame,
+                        sample_rate: rate,
+                    };
+                    slot.set(Some(cursor));
+                    let sample = samples.next().unwrap();
+                    if channels == 2 {
+                        assert_eq!(samples.next(), Some(sample));
+                    }
+                    if sample.abs() > 0.01 {
+                        assert_eq!(sample.signum(), expected.signum());
+                        slot.set(None);
+                        return cursor.at_us();
+                    }
+                }
+                panic!("no music rendered");
+            });
+            assert!(
+                first.abs_diff(start.at_us) <= 50,
+                "{rate} Hz, first {first}, expected {}",
+                start.at_us
+            );
+            assert!(tracker.ms() < 1.0, "pre-roll consumed music");
+        }
+    }
+
+    #[test]
+    fn room_channel_changes_preserve_stereo_frame_boundaries_and_mono_tracks() {
+        let pcm = rodio::buffer::SamplesBuffer::new(
+            NonZeroU16::new(2).unwrap(),
+            NonZeroU32::new(48_000).unwrap(),
+            vec![0.1, -0.1, 0.2, -0.2, 0.3, -0.3, 0.4, -0.4],
+        );
+        let mut source = MeteredSource::new(pcm, get_audio_tap().clone());
+        let tracker = source.position_tracker();
+        assert_eq!(source.next(), Some(0.1));
+        tracker.set_channel(RoomChannel::Left);
+        assert_eq!(source.next(), Some(-0.1));
+        assert_eq!(source.next(), Some(0.2));
+        tracker.set_channel(RoomChannel::Right);
+        assert_eq!(source.next(), Some(0.2));
+        assert_eq!(source.next(), Some(-0.3));
+        assert_eq!(source.next(), Some(-0.3));
+        tracker.set_channel(RoomChannel::Stereo);
+        assert_eq!(source.collect::<Vec<_>>(), [0.4, -0.4]);
+
+        let mono = rodio::buffer::SamplesBuffer::new(
+            NonZeroU16::new(1).unwrap(),
+            NonZeroU32::new(48_000).unwrap(),
+            vec![0.1, 0.2],
+        );
+        let mono = MeteredSource::new(mono, get_audio_tap().clone());
+        mono.position_tracker().set_channel(RoomChannel::Right);
+        assert_eq!(mono.collect::<Vec<_>>(), [0.1, 0.2]);
+    }
+
+    #[test]
+    fn a_new_seek_replaces_pre_roll_and_includes_the_actual_output_lead() {
+        let pcm = rodio::buffer::SamplesBuffer::new(
+            NonZeroU16::new(1).unwrap(),
+            NonZeroU32::new(1_000).unwrap(),
+            (0..1_000).map(|i| i as f32).collect::<Vec<_>>(),
+        );
+        let mut source = MeteredSource::new(pcm, get_audio_tap().clone());
+        let tracker = source.position_tracker();
+        tracker.request_position(200_000, Some(500_000));
+        RENDER_CURSOR.with(|slot| {
+            slot.set(Some(RenderCursor {
+                first_frame_us: 110_000,
+                frame: 0,
+                sample_rate: 1_000,
+            }));
+            assert_eq!(source.next(), Some(0.0));
+            assert_eq!(tracker.ms(), 200.0);
+            assert!(tracker.presentation.lock().unwrap().is_empty());
+            tracker.request_position(400_000, Some(100_000));
+            assert_eq!(source.next(), Some(410.0));
+            assert_eq!(tracker.seek_at_us.load(Ordering::Relaxed), 110_000);
+            slot.set(None);
+        });
+        assert_eq!(presentation_time_us(Some(110_000), 110_800), 110_100);
+        assert_eq!(presentation_time_us(Some(110_000), 125_000), 125_000);
+    }
 
     #[test]
     fn stereo_tap_resumes_on_complete_frames_after_listeners_change() {
@@ -1409,7 +2258,7 @@ mod tests {
         let tracker = source.position_tracker();
         tracker.request_seek(200.0);
         tracker.request_seek(750.0);
-        assert_eq!(tracker.display_ms(), 750.0);
+        assert!(tracker.seek_pending());
         assert_eq!(tracker.ms(), 0.0);
         assert!(source.next().unwrap() < 0.0);
         assert!((tracker.ms() - 750.0).abs() < 1.0);

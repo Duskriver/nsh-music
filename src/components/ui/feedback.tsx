@@ -6,13 +6,17 @@ import type { JSX } from "nsh";
 import { Button, Toast, type ToastEntry, ToastStack } from "nsh/base";
 import { t } from "../../i18n";
 import { choose, dismiss, dismissNewest, setToastsExpanded, toastContent, toasts } from "../../state/feedback";
-import { PHONE_CARD_WIDTH, PHONE_HERO_SIZE, PHONE_LIBRARY_COVER, PHONE_TRACK_COVER, phoneLayout, phoneTrackHeightClass } from "../layout";
+import { PHONE_CARD_WIDTH, PHONE_HERO_SIZE, PHONE_LIBRARY_COVER, PHONE_TRACK_COVER, phoneLayout, phoneTrackHeightClass, touchTarget } from "../layout";
 import { ActionButton, focusRing, terminal } from "./controls";
 import { REVEAL_IN, REVEAL_OUT, SKELETON_PULSE } from "./motion";
 import { EASE_CLASS } from "./tokens";
 
 function ToastItem(props: { entry: ToastEntry }) {
   const content = () => toastContent(props.entry.id);
+  const phoneActionSize = () => {
+    if (!phoneLayout()) return "";
+    return `${touchTarget === 48 ? "min-h-12 min-w-12" : "min-h-11 min-w-11"} items-center justify-center`;
+  };
   return (
     <Toast
       transitionStatus={props.entry.status}
@@ -33,7 +37,7 @@ function ToastItem(props: { entry: ToastEntry }) {
         {(action) => (
           <Button
             onPress={() => choose(props.entry.id, "secondary")}
-            class={`rounded-full px-2.5 py-1 active:opacity-60 ${terminal ? "" : "border border-border bg-secondary"} ${phoneLayout() ? "min-h-11 min-w-11 items-center justify-center" : ""} ${focusRing}`}
+            class={`rounded-full px-2.5 py-1 active:opacity-60 ${terminal ? "" : "border border-border bg-secondary"} ${phoneActionSize()} ${focusRing}`}
           >
             <Text class={terminal ? "text-muted-foreground" : "text-xs font-semibold text-foreground"}>
               {terminal ? `[${action().label}]` : action().label}
@@ -45,7 +49,7 @@ function ToastItem(props: { entry: ToastEntry }) {
         {(action) => (
           <Button
             onPress={() => choose(props.entry.id)}
-            class={`rounded-full px-3 py-1 active:opacity-60 ${terminal ? "" : "bg-primary"} ${phoneLayout() ? "min-h-11 min-w-11 items-center justify-center" : ""} ${focusRing}`}
+            class={`rounded-full px-3 py-1 active:opacity-60 ${terminal ? "" : "bg-primary"} ${phoneActionSize()} ${focusRing}`}
           >
             <Text class={terminal ? "font-bold text-primary" : "text-sm font-bold text-primary-foreground"}>
               {terminal ? `[${action().label}]` : action().label}

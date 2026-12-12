@@ -9,6 +9,7 @@ import type { AudioQuality, PlayMode } from "../backend/types";
 import { layout, pageEnd, phoneLayout, touchTarget } from "../components/layout";
 import type { TrackView } from "../components/library/track-sort";
 import { setTrackView, trackView } from "../components/library/track-sort";
+import { MusicRoomSettings } from "../components/room/settings";
 import { AppPage } from "../components/page";
 import {
   ActionButton,
@@ -40,10 +41,11 @@ import {
   setAudioCacheLimitGiB,
 } from "../data/cache";
 import { meQuery } from "../data/queries";
+import { roomAvailable } from "../state/room";
 import { currentRoute } from "../state/nav";
 import { hasAppWindow } from "../platform/desktop";
 import { usingSystemTheme } from "../platform/theme";
-import { checkForUpdates } from "../platform/updater";
+import { checkForUpdates, downloadingAndroidUpdate } from "../platform/updater";
 import { isDemo } from "../state/engine";
 import { announce } from "../state/feedback";
 import { lyricsShown, setAboutOpen, setLyricsShown, setShortcutsOpen } from "../state/overlays";
@@ -213,7 +215,7 @@ export function SettingsPage() {
   };
 
   const runUpdateCheck = async () => {
-    if (checkingUpdate() || isDemo) return;
+    if (checkingUpdate() || downloadingAndroidUpdate() || isDemo) return;
     checkingUpdate.set(true);
     try {
       await checkForUpdates({
@@ -253,6 +255,7 @@ export function SettingsPage() {
   return (
     <AppPage title={t("settings.title")} testID="page-settings" shown={() => currentRoute().name === "settings"}>
       <Scroll
+        testID="settings-scroll"
         class="flex-1"
         contentClass={terminal ? "gap-2 px-1 pb-4" : `mx-auto w-full max-w-2xl gap-6 px-4 pt-2 ${pageEnd()}`}
       >
@@ -306,6 +309,8 @@ export function SettingsPage() {
             />
           </SettingRow>
         </SettingGroup>
+
+        <If when={roomAvailable()}><MusicRoomSettings /></If>
 
         <SettingGroup title={t("settings.sections.appearance")} style={appearanceIn}>
           <SettingRow
@@ -469,8 +474,10 @@ export function SettingsPage() {
           >
             <If when={!isDemo}>
               <ActionButton
-                label={checkingUpdate() ? t("settings.updates.checking") : t("settings.updates.check")}
-                disabled={checkingUpdate()}
+                label={downloadingAndroidUpdate()
+                  ? t("settings.updates.androidDownloading")
+                  : t(checkingUpdate() ? "settings.updates.checking" : "settings.updates.check")}
+                disabled={checkingUpdate() || downloadingAndroidUpdate()}
                 onPress={() => void runUpdateCheck()}
               />
             </If>

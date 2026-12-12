@@ -3,10 +3,11 @@
 // caller owns `open` and follows `onOpenChange`.
 
 import { createMotion, type JSX, type MotionSpec, platform, safeArea, View, windowSize } from "nsh";
-import { AlertDialog, Dialog, Sheet } from "nsh/base";
+import { AlertDialog, Dialog, Popover, Sheet } from "nsh/base";
 import { t } from "../../i18n";
 import { signOut } from "../../state/session";
-import { terminal } from "./controls";
+import { popupSurface, terminal } from "./controls";
+import { menuPopupHidden, menuPopupLeaving, menuPopupStyle } from "./menu";
 import { enter } from "./motion";
 import { TitleBar } from "./title-bar";
 import { SPRING } from "./tokens";
@@ -64,12 +65,14 @@ export function AppDialog(props: {
   closeOnEscape?: boolean;
   closeOnBackdropPress?: boolean;
   testID?: string;
+  accessibilityLabel?: string;
   children?: JSX.Element;
 }) {
   return (
     <Dialog
       open={props.open}
       testID={props.testID}
+      accessibilityLabel={props.accessibilityLabel}
       animation={terminal ? "none" : "fade"}
       autoFocus={props.autoFocus}
       closeOnEscape={props.closeOnEscape ?? true}
@@ -138,5 +141,32 @@ export function AppSheet(props: {
         </View>
       </If>
     </Sheet>
+  );
+}
+
+/** A panel of contextual controls anchored above a toolbar trigger. */
+export function AppPopover(props: {
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  align: "start" | "end";
+  trigger: JSX.Element;
+  children: JSX.Element;
+}) {
+  return (
+    <Popover
+      open={props.open}
+      placement="top"
+      align={props.align}
+      offset={8}
+      margin={12}
+      popupClass={`w-80 ${popupSurface}`}
+      popupStyle={menuPopupStyle("top", props.align)}
+      popupStartingStyle={menuPopupHidden("top", props.align)}
+      popupEndingStyle={menuPopupLeaving("top", props.align)}
+      onOpenChange={(event) => props.onOpenChange(event.open)}
+      trigger={props.trigger}
+    >
+      {props.children}
+    </Popover>
   );
 }

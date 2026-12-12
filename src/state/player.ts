@@ -13,6 +13,7 @@ import { t } from "../i18n";
 import { invalidateLikedSongs } from "../data/queries";
 import { backend } from "./engine";
 import { type MessageId, notify, report } from "./feedback";
+import { roomEnabled } from "./room";
 import { askToSignIn, ready, signedIn } from "./session";
 
 /** A control's change on its way: shown until the backend agrees, or a
@@ -113,7 +114,7 @@ function named(state: PlayerState): PlayerState {
   if (!state.title) return state;
   const pick = lastPick();
   let { trackUri, contextUri } = state;
-  if (!contextUri && pick) contextUri = pick.contextUri;
+  if (!contextUri && pick && (!roomEnabled() || pick.trackUri === trackUri)) contextUri = pick.contextUri;
   if (!trackUri && pick && pick.title === state.title) trackUri = pick.trackUri;
   return trackUri === state.trackUri && contextUri === state.contextUri ? state : { ...state, trackUri, contextUri };
 }
@@ -260,7 +261,7 @@ export const hasTrack = () => loaded();
 
 /** Whether the controls can act (tracked): the player is ready, and a
  * track is loaded for the ones that need one. */
-export const controlsEnabled = () => ready() && signedIn() === true && hasTrack();
+export const controlsEnabled = () => ready() && (roomEnabled() || signedIn() === true) && hasTrack();
 
 /** Whether `uri` is the collection playing now (tracked). */
 export function isPlayingContext(uri: string): boolean {
@@ -296,8 +297,9 @@ effect(() => {
 
 /** Whether a play request may go to the backend: a signed-out user is asked
  * to log in. Controls are disabled until the player is ready. */
-function allowed(): boolean {
+function allowed(allowRoom = true): boolean {
   if (!ready()) return false;
+  if (allowRoom && roomEnabled()) return true;
   if (signedIn() !== true) {
     askToSignIn();
     return false;
@@ -322,15 +324,21 @@ backend.onAuth(forgetSessionTracks);
 effect(() => {
   if (backend.signedIn() === false) untracked(forgetSessionTracks);
 });
+effect(() => {
+  if (roomEnabled()) untracked(forgetSessionTracks);
+});
 
 /** Sends a control, showing `change` until the backend answers; a failure
  * drops `change` (where no later control replaced it) and says so. */
-function send(change: Partial<PlayerState>, action: () => Promise<void>, failure: MessageId = "playFailed"): void {
-  if (!allowed()) return;
-  // On screen first, in the same frame as the press; the request goes out
-  // at once alongside.
-  const trackUri = change.trackUri ?? (isTrackChange(change) ? untracked(() => player().trackUri) : "");
-  const entry: Pending | null = Object.keys(change).length > 0 ? { change, trackUri, started: Date.now(), settled: null } : null;
+function send(change: Partial<PlayerState>, action: () => Promise<void>, failure: MessageId = "playFailed", allowRoom = true): void {
+  if (!allowed(allowRoom)) return;
+  // Room playback follows the native command order, including later commands
+  // sent by another device before this request has settled.
+  const trackChange = isTrackChange(change);
+  const sharedPlayback = roomEnabled() && trackChange && change.liked === undefined;
+  const trackUri = change.trackUri ?? (trackChange ? untracked(() => player().trackUri) : "");
+  const entry: Pending | null = !sharedPlayback && Object.keys(change).length > 0
+    ? { change, trackUri, started: Date.now(), settled: null } : null;
   if (entry) {
     const replaceSeek = isPureSeek(change);
     pending.update((list) => [...(replaceSeek ? list.filter((p) => !isPureSeek(p.change)) : list), entry]);
@@ -398,7 +406,9 @@ export function dragVolume(volume: number): void {
 /** Sets the volume (the drag ended there); a muted player unmutes. */
 export function setVolume(volume: number): void {
   volumeDraft.set(null);
-  if (player().muted) {
+  if (roomEnabled()) {
+    send({ volume, muted: volume === 0 }, () => backend.setVolume(volume));
+  } else if (player().muted) {
     send({ muted: false, volume }, async () => {
       await backend.setMuted(false);
       await backend.setVolume(volume);
@@ -493,6 +503,7 @@ export function toggleLike(): void {
       invalidateLikedSongs();
     },
     "likeFailed",
+    false,
   );
 }
 

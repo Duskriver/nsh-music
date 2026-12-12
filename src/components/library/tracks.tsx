@@ -18,7 +18,8 @@ export function TrackHeader(props: { showAlbum: boolean }) {
   if (terminal) return <View class="hidden" />;
   return (
     <If when={!phoneLayout()}>
-      <View class="mx-3 mb-1 h-8 flex-row items-center gap-3 border-b border-border/60 px-3">
+      <View class="flex-row items-center">
+      <View class="mx-3 mb-1 h-8 min-w-0 flex-1 flex-row items-center gap-3 border-b border-border/60 px-3">
         {/* The number column has no heading; "Title" starts where the covers
             do, so the cover column and the title share one left edge. It
             spans the row's cover and its gap (48 pt) and the title's share,
@@ -33,6 +34,7 @@ export function TrackHeader(props: { showAlbum: boolean }) {
         <View class="w-12 items-end">
           <Icon name="clock" size={14} color="muted-foreground" />
         </View>
+      </View>
       </View>
     </If>
   );
@@ -84,7 +86,7 @@ export function TrackRow(props: {
   const explicit = computed(() => !!props.track?.explicit && !terminal);
   const inline = () => terminal || (!phoneLayout() && props.compact);
   const column = () => inline() ? "min-w-0 flex-1" : "";
-  return (
+  const playback = (
     <Pressable
       focusable={!props.keys}
       accessibilityLabel={label()}
@@ -94,13 +96,12 @@ export function TrackRow(props: {
         props.keys?.pressed(props.number);
         props.onPress();
       }}
-      class={`${
+      class={`min-w-0 flex-1 ${
         terminal
           ? "flex-row gap-2 px-1 focus:bg-muted selected:bg-muted"
-          : `group ${phoneLayout() ? `${phoneTrackHeightClass(!!props.compact)} w-full px-4` : `mx-3 ${props.compact ? "h-9" : "h-12"} px-3 hover:bg-row-hover`} flex-row items-center gap-3 rounded-(--radius) transition-colors duration-150 ease-out active:bg-muted selected:bg-row-hover disabled:opacity-50 motion-reduce:transition-none ${focusRing}`
+          : `group ${phoneLayout() ? `${phoneTrackHeightClass(!!props.compact)} px-4` : `mx-3 ${props.compact ? "h-9" : "h-12"} px-3 hover:bg-row-hover`} flex-row items-center gap-3 rounded-(--radius) transition-colors duration-150 ease-out active:bg-muted selected:bg-row-hover disabled:opacity-50 motion-reduce:transition-none ${focusRing}`
       } ${keyed() ? keyRing : ""}`}
       classList={{ "opacity-45": unplayable() }}
-      style={entrance.style}
     >
       <If when={!phoneLayout()}>
         <View class="w-6 items-end">
@@ -161,5 +162,10 @@ export function TrackRow(props: {
       </If>
       <Digits class="w-12 text-right text-xs text-muted-foreground">{props.track ? clock(props.track.durationMs) : ""}</Digits>
     </Pressable>
+  );
+  return (
+    <View class="flex-row items-center" style={entrance.style}>
+      {playback}
+    </View>
   );
 }

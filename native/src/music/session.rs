@@ -42,6 +42,12 @@ pub enum Request {
     Retry,
     /// Internal wakeup signal for the session runner.
     Wake,
+    /// Controls the player on behalf of a music room.
+    #[allow(private_interfaces)]
+    Room(crate::room::PlayerRequest),
+    /// Reports Android playback focus or an audio route interruption.
+    #[cfg(target_os = "android")]
+    PlatformFocus(bool),
     /// Ends the session thread; `ack` hears when it has.
     Shutdown(mpsc::Sender<()>),
 }
@@ -89,6 +95,7 @@ impl Session {
                             let _ = ack.send(());
                             return;
                         }
+                        Request::Room(request) => request.unavailable(),
                         _ => {}
                     }
                 }
@@ -110,6 +117,12 @@ impl Session {
 
     fn send(&self, request: Request) {
         let _ = self.requests.send(request);
+    }
+
+    pub(crate) fn send_room(&self, request: crate::room::PlayerRequest) {
+        if let Err(mpsc::SendError(Request::Room(request))) = self.requests.send(Request::Room(request)) {
+            request.unavailable();
+        }
     }
 
     /// Starts QR sign-in.

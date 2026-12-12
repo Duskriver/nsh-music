@@ -47,6 +47,7 @@ final class MediaBridge {
     static final String START = "io.github.duskriver.nshmusic.START_PLAYBACK";
     private static final String COMMAND = "command";
     private static final int PLAY = 1, PAUSE = 2, NEXT = 3, PREVIOUS = 4, SEEK = 5, DISMISS = 6;
+    private static final int FOCUS_GAINED = 7, FOCUS_LOST = 8;
     private static final AudioAttributes MUSIC = new AudioAttributes.Builder()
             .setUsage(AudioAttributes.USAGE_MEDIA)
             .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
@@ -116,16 +117,12 @@ final class MediaBridge {
     void setPlayback(int state, long position, boolean canPrevious, boolean canNext) {
         main.post(() -> {
             if (current != this) return;
-            boolean wasOngoing = ongoing();
             boolean refresh = metadataChanged || state != this.state
                     || canPrevious != this.canPrevious || canNext != this.canNext;
             this.state = state;
             this.canPrevious = canPrevious;
             this.canNext = canNext;
 
-            if (!wasOngoing && ongoing()) {
-                resumeOnFocusGain = false;
-            }
             if (!ongoing()) {
                 focusInterrupted = false;
                 if (!resumeOnFocusGain) releaseFocus();
@@ -184,7 +181,7 @@ final class MediaBridge {
     }
 
     private boolean acquireFocus() {
-        if (current != this || focusInterrupted) return false;
+        if (current != this || (focusInterrupted && focus != null)) return false;
         if (focus != null) return true;
         int generation = ++focusGeneration;
         AudioFocusRequest pending = new AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
@@ -192,16 +189,16 @@ final class MediaBridge {
                 .setOnAudioFocusChangeListener(change -> {
                     if (generation != focusGeneration) return;
                     if (change == AudioManager.AUDIOFOCUS_GAIN) {
-                        if (resumeOnFocusGain && !ongoing()) {
+                        if (resumeOnFocusGain) {
                             resumeOnFocusGain = false;
                             focusInterrupted = false;
-                            transport(PLAY);
+                            send(FOCUS_GAINED, 0);
                         }
                     } else if (change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT) {
                         if (ongoing()) {
                             resumeOnFocusGain = true;
                             focusInterrupted = true;
-                            send(PAUSE, 0);
+                            send(FOCUS_LOST, 0);
                         }
                     } else if (change == AudioManager.AUDIOFOCUS_LOSS) {
                         resumeOnFocusGain = false;
@@ -304,7 +301,7 @@ final class MediaBridge {
     private void pauseForInterruption() {
         focusInterrupted = true;
         releaseFocus();
-        send(PAUSE, 0);
+        send(FOCUS_LOST, 0);
     }
 
     private void releaseFocus() {
