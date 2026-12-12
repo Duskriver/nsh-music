@@ -13,6 +13,8 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: "0"
+  # Keep native test binaries and the dependency cache small.
+  CARGO_PROFILE_DEV_DEBUG: "0"
 
 jobs:
   check:
@@ -20,40 +22,49 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      # QuickJS is C (bindgen needs libclang); the Linux host links GTK 4, GStreamer (NSH's audio) and ALSA (rodio).
-      - name: Install clang, GTK 4, GStreamer and ALSA
-        run: sudo apt-get update && sudo apt-get install -y clang libclang-dev libgtk-4-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev libasound2-dev
-
-      - name: Setup Rust
-        uses: dtolnay/rust-toolchain@stable
-
-      # The registry, the NSH Git checkout and target/ (the app's crate and
-      # the hosts nsh generates for it).
-      - name: Cache cargo
-        uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: native
-
       - name: Setup Node
         uses: actions/setup-node@v4
         with:
           node-version: 22
 
+      - name: Check i18n
+        run: node scripts/i18n.mjs check
+
+      # Headless tests need QuickJS (bindgen) and rodio (ALSA). Only the desktop host needs GTK and GStreamer.
+      - name: Install clang and ALSA
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends clang libclang-dev libasound2-dev
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
       # Match the NSH CLI version to native/Cargo.lock's nsh-core.
-      - name: Read locked NSH version
+      - name: Read locked NSH version and modules
         id: nsh-version
+        shell: bash
         run: |
           ver="$(awk '{sub(/\r$/, "")} /^\[\[package\]\]$/{p=0} /^name = "nsh-core"$/{p=1} p && /^version = /{sub(/^version = "/, ""); sub(/"$/, ""); print; exit}' native/Cargo.lock)"
           [ -n "$ver" ] || { echo "::error::Could not read nsh-core version from native/Cargo.lock"; exit 1; }
           echo "version=$ver" >> "$GITHUB_OUTPUT"
 
+          # A release bumps the local app version without changing external modules.
+          modules=$(jq -cS '[.packages[] | select(.path == null)]' nsh.lock | sha256sum)
+          echo "modules=${modules%% *}" >> "$GITHUB_OUTPUT"
+
+      # Cargo builds the native crate in native/target. NSH builds its
+      # describe and headless test programs in the repository's target/.
+      - name: Cache Cargo and NSH builds
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: native
+          cache-directories: |
+            target/describe
+            target/debug
+          key: nsh-${{ steps.nsh-version.outputs.modules }}
+
       - name: Setup NSH
         uses: native-shell/setup-nsh@v1
         with:
           version: ${{ steps.nsh-version.outputs.version }}
-
-      - name: Check i18n
-        run: node scripts/i18n.mjs check
 
       - name: nsh check
         run: nsh check
