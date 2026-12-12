@@ -90,7 +90,12 @@ jobs:
         uses: native-shell/setup-nsh@v1
         with:
           version: ${{ steps.nsh-version.outputs.version }}
-          components: tui
+          components: ${{ runner.os != 'Windows' && 'tui' || '' }}
+
+      # setup-nsh v1 splats a single component into individual characters in Windows PowerShell.
+      - name: Install the terminal component on Windows
+        if: runner.os == 'Windows'
+        run: nsh component add tui
 
       - name: Package
         env:
