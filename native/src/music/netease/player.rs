@@ -473,8 +473,17 @@ impl<S: Source<Item = f32>> Iterator for MeteredSource<S> {
     }
 }
 
+#[cfg(any(target_os = "android", test))]
+mod android_output;
+
+enum OutputStream {
+    Cpal(cpal::Stream),
+    #[cfg(target_os = "android")]
+    AAudio(ndk::audio::AudioStream),
+}
+
 struct StreamState {
-    _stream: cpal::Stream,
+    _stream: OutputStream,
     player: RodioPlayer,
     timing: Arc<OutputTiming>,
 }
@@ -487,7 +496,18 @@ struct OutputTiming {
 impl StreamState {
     fn open() -> Option<Self> {
         let host = cpal::default_host();
-        host.default_output_device()
+        let default = host.default_output_device();
+        // CPAL 0.18 doesn't expose AAudio's power-saving request. Fall back
+        // to its default output if the preferred stream fails to open or start.
+        #[cfg(target_os = "android")]
+        if let Some(config) = default
+            .as_ref()
+            .and_then(|device| device.default_output_config().ok())
+            && let Some(state) = Self::start(config.config(), android_output::deep_buffer)
+        {
+            return Some(state);
+        }
+        default
             .and_then(Self::open_device)
             .or_else(|| {
                 host.output_devices()
@@ -501,34 +521,37 @@ impl StreamState {
             })
     }
 
+    fn start(
+        config: cpal::StreamConfig,
+        build: impl FnOnce(OutputRenderer) -> Option<OutputStream>,
+    ) -> Option<Self> {
+        let timing = Arc::new(OutputTiming::default());
+        let (mixer, samples) = rodio::mixer::mixer(
+            NonZeroU16::new(config.channels)?,
+            NonZeroU32::new(config.sample_rate)?,
+        );
+        let stream = build(OutputRenderer {
+            config,
+            samples,
+            timing: Arc::clone(&timing),
+            next_frame_us: None,
+        })?;
+        match &stream {
+            OutputStream::Cpal(handle) => handle.play().ok()?,
+            #[cfg(target_os = "android")]
+            OutputStream::AAudio(handle) => handle.request_start().ok()?,
+        }
+        Some(Self {
+            _stream: stream,
+            player: RodioPlayer::connect_new(&mixer),
+            timing,
+        })
+    }
+
     fn open_device(device: cpal::Device) -> Option<Self> {
         let open = |config: cpal::SupportedStreamConfig| {
-            let timing = Arc::new(OutputTiming::default());
-            let (mixer, samples) = rodio::mixer::mixer(
-                NonZeroU16::new(config.channels())?,
-                NonZeroU32::new(config.sample_rate())?,
-            );
-            let format = config.sample_format();
-            let config = config.config();
-            macro_rules! formats {
-                ($($name:ident => $ty:ty),+ $(,)?) => {
-                    match format {
-                        $(cpal::SampleFormat::$name => output_stream::<$ty>(&device, config, samples, Arc::clone(&timing)),)+
-                        _ => return None,
-                    }
-                };
-            }
-            let stream = formats!(
-                F32 => f32, F64 => f64, I8 => i8, I16 => i16, I24 => cpal::I24,
-                I32 => i32, I64 => i64, U8 => u8, U16 => u16, U24 => cpal::U24,
-                U32 => u32, U64 => u64,
-            )
-            .ok()?;
-            stream.play().ok()?;
-            Some(Self {
-                _stream: stream,
-                player: RodioPlayer::connect_new(&mixer),
-                timing,
+            Self::start(config.config(), |renderer| {
+                renderer.open_cpal(&device, config.sample_format())
             })
         };
         device
@@ -544,54 +567,84 @@ impl StreamState {
     }
 }
 
-fn output_stream<T: SizedSample + FromSample<f32>>(
-    device: &cpal::Device,
+struct OutputRenderer {
     config: cpal::StreamConfig,
-    mut mixer: rodio::mixer::MixerSource,
+    samples: rodio::mixer::MixerSource,
     timing: Arc<OutputTiming>,
-) -> Result<cpal::Stream, cpal::Error> {
-    let channels = usize::from(config.channels);
-    let rate = config.sample_rate;
-    let mut next_frame_us = None;
-    device.build_output_stream(
-        config,
-        move |data: &mut [T], info| {
-            let callback_us = now_us();
-            let timestamp = info.timestamp();
-            let observed_delay = timestamp
-                .playback
-                .duration_since(timestamp.callback)
-                .as_micros() as u64;
-            let buffer_us = data.len() as u64 * 1_000_000 / channels as u64 / u64::from(rate);
-            let delay = measured_delay_us(
-                observed_delay,
-                timing.delay_us.load(Ordering::Relaxed),
-                buffer_us,
-            );
-            timing.delay_us.store(delay, Ordering::Relaxed);
-            // Callback delivery can jitter even when the DAC is consuming a
-            // continuous stream. Follow its frame count between measurements.
-            let first_frame_us = presentation_time_us(next_frame_us, callback_us + delay);
-            next_frame_us = Some(first_frame_us + buffer_us);
-            let mut cursor = RenderCursor {
-                first_frame_us,
-                frame: 0,
-                sample_rate: rate,
-            };
-            RENDER_CURSOR.with(|current| {
-                for frame in data.chunks_mut(channels) {
-                    current.set(Some(cursor));
-                    for sample in frame {
-                        *sample = mixer.next().map_or(T::EQUILIBRIUM, T::from_sample);
-                    }
-                    cursor.frame += 1;
+    next_frame_us: Option<u64>,
+}
+
+impl OutputRenderer {
+    fn open_cpal(self, device: &cpal::Device, format: cpal::SampleFormat) -> Option<OutputStream> {
+        macro_rules! formats {
+            ($($name:ident => $ty:ty),+ $(,)?) => {
+                match format {
+                    $(cpal::SampleFormat::$name => self.cpal_stream::<$ty>(device),)+
+                    _ => return None,
                 }
-                current.set(None);
-            });
-        },
-        |err| warn!("audio output: {err}"),
-        None,
-    )
+            };
+        }
+        formats!(
+            F32 => f32, F64 => f64, I8 => i8, I16 => i16, I24 => cpal::I24,
+            I32 => i32, I64 => i64, U8 => u8, U16 => u16, U24 => cpal::U24,
+            U32 => u32, U64 => u64,
+        )
+        .ok()
+        .map(OutputStream::Cpal)
+    }
+
+    fn cpal_stream<T: SizedSample + FromSample<f32>>(
+        mut self,
+        device: &cpal::Device,
+    ) -> Result<cpal::Stream, cpal::Error> {
+        device.build_output_stream(
+            self.config,
+            move |data: &mut [T], info| {
+                let callback_us = now_us();
+                let ts = info.timestamp();
+                let delay = ts.playback.duration_since(ts.callback).as_micros() as u64;
+                self.render(data, callback_us, delay);
+            },
+            |err| warn!("audio output: {err}"),
+            None,
+        )
+    }
+
+    fn render<T: SizedSample + FromSample<f32>>(
+        &mut self,
+        data: &mut [T],
+        callback_us: u64,
+        observed_delay: u64,
+    ) {
+        let channels = usize::from(self.config.channels);
+        let rate = self.config.sample_rate;
+        let buffer_us = data.len() as u64 * 1_000_000 / channels as u64 / u64::from(rate);
+        let delay = measured_delay_us(
+            observed_delay,
+            self.timing.delay_us.load(Ordering::Relaxed),
+            buffer_us,
+        );
+        self.timing.delay_us.store(delay, Ordering::Relaxed);
+        // Callback delivery can jitter even when the DAC is consuming a
+        // continuous stream. Follow its frame count between measurements.
+        let first_frame_us = presentation_time_us(self.next_frame_us, callback_us + delay);
+        self.next_frame_us = Some(first_frame_us + buffer_us);
+        let mut cursor = RenderCursor {
+            first_frame_us,
+            frame: 0,
+            sample_rate: rate,
+        };
+        RENDER_CURSOR.with(|current| {
+            for frame in data.chunks_mut(channels) {
+                current.set(Some(cursor));
+                for sample in frame {
+                    *sample = self.samples.next().map_or(T::EQUILIBRIUM, T::from_sample);
+                }
+                cursor.frame += 1;
+            }
+            current.set(None);
+        });
+    }
 }
 
 fn presentation_time_us(predicted: Option<u64>, observed: u64) -> u64 {
@@ -2001,6 +2054,35 @@ pub(crate) fn test_presentation_positions(delay_us: u64) -> (u64, u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn deep_buffer_render_keeps_stereo_samples_and_schedules_them_at_the_output() {
+        let channels = NonZeroU16::new(2).unwrap();
+        let rate = NonZeroU32::new(48_000).unwrap();
+        let (mixer, samples) = rodio::mixer::mixer(channels, rate);
+        let pcm = rodio::buffer::SamplesBuffer::new(channels, rate, [0.25, -0.5].repeat(3840));
+        let source = MeteredSource::new(pcm, get_audio_tap().clone());
+        let position = source.position_tracker();
+        mixer.add(source);
+        let mut renderer = OutputRenderer {
+            config: cpal::StreamConfig {
+                channels: channels.get(),
+                sample_rate: rate.get(),
+                buffer_size: cpal::BufferSize::Default,
+            },
+            samples,
+            timing: Arc::default(),
+            next_frame_us: None,
+        };
+
+        let mut data = vec![0.0_f32; 2 * 3840];
+        renderer.render(&mut data, 1_000_000, 230_000);
+        let (frames, _) = data.as_chunks::<2>();
+        assert!(frames.iter().all(|frame| *frame == [0.25, -0.5]));
+        assert_eq!(renderer.next_frame_us, Some(1_310_000));
+        assert_eq!(position.audible_us(1_240_000, true, 1.0), 10_000);
+        assert!(RENDER_CURSOR.with(|current| current.get().is_none()));
+    }
 
     #[test]
     fn paused_room_seek_keeps_its_target_while_the_decoder_catches_up() {

@@ -54,6 +54,8 @@ qrcode = { version = "0.15", default-features = false, features = ["svg"] }
 tempfile = "3"
 rodio = { version = "0.23", default-features = false, features = ["playback", "mp3", "flac", "vorbis", "wav", "symphonia-aac", "symphonia-isomp4"] }
 
+# Keep the Android fallback on the default media route, without CPAL's
+# realtime feature (which requests AAudio low latency).
 cpal = "0.18"
 
 [target.'cfg(not(target_os = "android"))'.dependencies]
@@ -62,8 +64,8 @@ cpal = "0.18"
 dirs = "7"
 
 [target.'cfg(target_os = "android")'.dependencies]
-cpal = { version = "0.18", features = ["realtime"] }
 jni = "0.21"
+ndk = { version = "0.9", default-features = false, features = ["audio"] }
 ndk-context = "0.1"
 sha2 = "0.11"
 
