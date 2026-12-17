@@ -122,6 +122,7 @@ final class MediaBridge {
             this.state = state;
             this.canPrevious = canPrevious;
             this.canNext = canNext;
+            if (refresh) PlaybackWidget.refresh(context);
 
             if (!ongoing()) {
                 focusInterrupted = false;
@@ -285,6 +286,7 @@ final class MediaBridge {
         main.post(() -> {
             if (current != this || !url.equals(artworkUrl)) return;
             cover = decoded;
+            PlaybackWidget.refresh(context);
             metadata = new MediaMetadata.Builder(metadata)
                     .putBitmap(MediaMetadata.METADATA_KEY_ART, cover).build();
             if (session != null) session.setMetadata(metadata);
@@ -332,6 +334,14 @@ final class MediaBridge {
             @Override public void onSeekTo(long position) { send(SEEK, position); }
         }, main);
         if (metadata != null) session.setMetadata(metadata);
+    }
+
+    void fillWidget(PlaybackWidget.Controls widget) {
+        if (state == PlaybackState.STATE_NONE || track.isEmpty()) return;
+        widget.bind(title, artist, cover, ongoing(),
+                canPrevious ? actionIntent(PREVIOUS) : null,
+                actionIntent(ongoing() ? PAUSE : PLAY),
+                canNext ? actionIntent(NEXT) : null);
     }
 
     private boolean ongoing() {
@@ -483,7 +493,10 @@ final class MediaBridge {
             finishWaitingForForeground(false);
             releaseFocus();
             hideControls();
-            if (current == this) current = null;
+            if (current == this) {
+                current = null;
+                PlaybackWidget.refresh(context);
+            }
         });
     }
 

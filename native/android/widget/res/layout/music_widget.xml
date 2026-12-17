@@ -1,0 +1,26 @@
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@+id/music_root" android:layout_width="match_parent" android:layout_height="match_parent"
+    android:background="@drawable/music_surface" android:gravity="center_vertical" android:paddingHorizontal="12dp">
+    <ImageView android:id="@+id/music_cover" android:layout_width="64dp" android:layout_height="64dp"
+        android:scaleType="centerCrop" android:src="@android:drawable/ic_media_play" />
+    <LinearLayout android:layout_width="0dp" android:layout_weight="1" android:layout_height="wrap_content"
+        android:layout_marginStart="10dp" android:orientation="vertical" android:gravity="center_horizontal">
+        <TextView android:id="@+id/music_title" android:layout_width="match_parent" android:layout_height="wrap_content"
+            android:text="nsh-music" android:singleLine="true" android:ellipsize="end" android:textSize="15sp"
+            android:textColor="@android:color/primary_text_dark" android:gravity="center" android:textStyle="bold" />
+        <TextView android:id="@+id/music_artist" android:layout_width="match_parent" android:layout_height="wrap_content"
+            android:text="@string/music_open" android:singleLine="true" android:ellipsize="end" android:textSize="12sp"
+            android:textColor="@android:color/secondary_text_dark" android:gravity="center" />
+        <LinearLayout android:layout_width="wrap_content" android:layout_height="48dp">
+            <ImageButton android:id="@+id/music_previous" android:layout_width="48dp" android:layout_height="48dp"
+                android:src="@android:drawable/ic_media_previous" android:contentDescription="@string/music_previous"
+                android:enabled="false" android:alpha="0.35" android:background="@android:color/transparent" />
+            <ImageButton android:id="@+id/music_toggle" android:layout_width="48dp" android:layout_height="48dp"
+                android:src="@android:drawable/ic_media_play" android:contentDescription="@string/music_open"
+                android:background="@android:color/transparent" />
+            <ImageButton android:id="@+id/music_next" android:layout_width="48dp" android:layout_height="48dp"
+                android:src="@android:drawable/ic_media_next" android:contentDescription="@string/music_next"
+                android:enabled="false" android:alpha="0.35" android:background="@android:color/transparent" />
+        </LinearLayout>
+    </LinearLayout>
+</LinearLayout>

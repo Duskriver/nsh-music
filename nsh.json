@@ -42,9 +42,10 @@
     "targetSdk": 36,
     "permissions": ["FOREGROUND_SERVICE", "FOREGROUND_SERVICE_MEDIA_PLAYBACK", "WAKE_LOCK", "POST_NOTIFICATIONS", "REQUEST_INSTALL_PACKAGES", "CHANGE_WIFI_MULTICAST_STATE"],
     "application": [
-      "<service android:name=\"io.github.duskriver.nshmusic.PlaybackService\" android:exported=\"false\" android:foregroundServiceType=\"mediaPlayback\" />"
+      "<service android:name=\"io.github.duskriver.nshmusic.PlaybackService\" android:exported=\"false\" android:foregroundServiceType=\"mediaPlayback\" />",
+      "<receiver android:name=\"io.github.duskriver.nshmusic.PlaybackWidget\" android:exported=\"false\"><intent-filter><action android:name=\"android.appwidget.action.APPWIDGET_UPDATE\" /></intent-filter><meta-data android:name=\"android.appwidget.provider\" android:resource=\"@xml/music_widget\" /></receiver>"
     ],
-    "libraries": ["target/android/nsh-music-media.jar"]
+    "libraries": ["target/android/nsh-music-media.aar"]
   },
   "updater": {
     "github": "Duskriver/nsh-music"
@@ -55,6 +56,8 @@
       "targets": ["macos", "windows", "linux", "ios", "android"]
     },
     "nsh-icon-tabler": "^0.2.2",
-    "nsh-icon": "^0.2.2"
+    "nsh-icon": "^0.2.2",
+    "nsh-wake-lock": "^0.3.0",
+    "nsh-extra": { "version": "^0.9.0", "features": ["share"] }
   }
 }

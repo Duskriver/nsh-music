@@ -34,6 +34,25 @@ test("title, artist and album sort case-insensitively with natural numbers", () 
   expect(sortTracks([c10, c2, c1], "album").map((t) => t.album)).toEqual(["1", "2", "10"]);
 });
 
+test("case and leading zeros keep ties in playlist order in both directions", () => {
+  const tracks = [track("Track 2"), track("TRACK 02"), track("Track 10")];
+  expect(sortTracks(tracks, "title").map((t) => t.name)).toEqual(["Track 2", "TRACK 02", "Track 10"]);
+  expect(sortTracks(tracks, "title", true).map((t) => t.name)).toEqual(["Track 10", "Track 2", "TRACK 02"]);
+  expect(tracks.map((t) => t.name)).toEqual(["Track 2", "TRACK 02", "Track 10"]);
+});
+
+const collatorTest = typeof Intl.Collator === "function" ? test : test.skip;
+collatorTest("accented artist names sort with their base letters and preserve equivalent spellings", () => {
+  const tracks = [
+    track("z", { artists: "Zara" }),
+    track("first", { artists: "Édith" }),
+    track("second", { artists: "e\u0301dith" }),
+    track("plain", { artists: "Edith" }),
+  ];
+  expect(sortTracks(tracks, "artist").map((t) => t.uid)).toEqual(["plain", "first", "second", "z"]);
+  expect(sortTracks(tracks, "artist", true).map((t) => t.uid)).toEqual(["z", "first", "second", "plain"]);
+});
+
 test("recently added and release date put newest first, and undated tracks last either way", () => {
   const old = track("old", { addedAt: "2024-01-01T00:00:00Z", releaseDate: "1999" });
   const empty = track("empty", { addedAt: "", releaseDate: "" });

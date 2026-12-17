@@ -15,8 +15,9 @@ fn main() {
         .parent()
         .expect("native crate lives under the repository root");
     let source = manifest_dir.join("android/src/io/github/duskriver/nshmusic");
-    let output = repo_root.join("target/android/nsh-music-media.jar");
-    for path in [&source, &output] {
+    let output = repo_root.join("target/android/nsh-music-media.aar");
+    let widget = manifest_dir.join("android/widget");
+    for path in [&source, &output, &widget] {
         println!("cargo:rerun-if-changed={}", path.display());
     }
     for key in ["ANDROID_HOME", "ANDROID_SDK_ROOT", "JAVA_HOME"] {
@@ -54,19 +55,32 @@ fn main() {
         .arg(&classes)
         .arg(source.join("MediaBridge.java"))
         .arg(source.join("RoomDiscovery.java"))
+        .arg(source.join("PlaybackWidget.java"))
         .arg(source.join("PlaybackService.java")));
 
-    let jar = work.join("nsh-music-media.jar");
+    let jar = work.join("classes.jar");
     run(Command::new(java_tool("jar"))
-        .arg(java_temp)
+        .arg(&java_temp)
         .args(["--create", "--date=2020-01-01T00:00:00Z", "--file"])
         .arg(&jar)
         .arg("-C")
         .arg(&classes)
         .arg("."));
-    let jar_bytes = fs::read(&jar).expect("Read the Android media JAR");
-    if fs::read(&output).ok().as_deref() != Some(jar_bytes.as_slice()) {
-        fs::write(&output, &jar_bytes).expect("Install the Android media JAR");
+    // NSH expects an AAR symbol table. The widget looks up resources at
+    // runtime and the Java classes reference no generated R fields.
+    fs::write(work.join("R.txt"), b"").expect("Create Android resource symbol table");
+    let aar = work.join("nsh-music-media.aar");
+    run(Command::new(java_tool("jar"))
+        .arg(java_temp)
+        .args(["--create", "--date=2020-01-01T00:00:00Z", "--file"])
+        .arg(&aar)
+        .arg("-C").arg(&work).arg("classes.jar")
+        .arg("-C").arg(&work).arg("R.txt")
+        .arg("-C").arg(&widget).arg("AndroidManifest.xml")
+        .arg("-C").arg(&widget).arg("res"));
+    let aar_bytes = fs::read(&aar).expect("Read the Android media AAR");
+    if fs::read(&output).ok().as_deref() != Some(aar_bytes.as_slice()) {
+        fs::write(&output, &aar_bytes).expect("Install the Android media AAR");
     }
     fs::remove_dir_all(work).expect("Remove the Android Java compilation intermediates");
 }

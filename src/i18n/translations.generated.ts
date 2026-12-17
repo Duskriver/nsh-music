@@ -85,6 +85,16 @@ export interface TranslationParams {
   "nav.search": Record<never, never>;
   "nav.settings": Record<never, never>;
   "nav.yourLibrary": Record<never, never>;
+  "player.actions.awake": Record<never, never>;
+  "player.actions.copied": Record<never, never>;
+  "player.actions.float": Record<never, never>;
+  "player.actions.label": Record<never, never>;
+  "player.actions.mini": Record<never, never>;
+  "player.actions.noLine": Record<never, never>;
+  "player.actions.poster": Record<never, never>;
+  "player.actions.saved": Record<never, never>;
+  "player.actions.share": Record<never, never>;
+  "player.actions.unavailable": Record<never, never>;
   "player.closeNowPlaying": Record<never, never>;
   "player.light.effects.aurora": Record<never, never>;
   "player.light.effects.bars": Record<never, never>;

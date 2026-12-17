@@ -68,7 +68,7 @@ pub struct NetEaseProfile {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
-struct StoredSession {
+pub(super) struct StoredSession {
     cookies: HashMap<String, String>,
     device_id: String,
     profile: Option<NetEaseProfile>,
@@ -763,13 +763,16 @@ impl NetEaseClient {
         let mut cookies = HashMap::new();
         let mut profile = None;
 
-        if let Ok(bytes) = fs::read(&session_file)
-            && let Ok(stored) = serde_json::from_slice::<StoredSession>(&bytes) {
+        match super::vault::load(&session_file) {
+            Ok(Some(stored)) => {
                 cookies = stored.cookies;
                 cookies.retain(|k, v| COOKIE_NAMES.contains(&k.as_str()) && !v.is_empty());
                 device_id = stored.device_id;
                 profile = stored.profile;
             }
+            Ok(None) => {}
+            Err(_) => log::warn!("could not read saved NetEase login"),
+        }
 
         if device_id.is_empty() {
             device_id = generate_device_id();
@@ -914,7 +917,9 @@ impl NetEaseClient {
 
     fn clear_session_locked(&self, generation: &mut u64) {
         self.replace_session_locked(generation, HashMap::new(), None);
-        let _ = fs::remove_file(&self.session_file);
+        if super::vault::clear(&self.session_file).is_err() {
+            log::warn!("could not remove saved NetEase login");
+        }
     }
 
     fn replace_session_locked(
@@ -964,16 +969,10 @@ impl NetEaseClient {
             device_id: self.device_id.clone(),
             profile,
         };
-        if let Ok(bytes) = serde_json::to_vec_pretty(&stored) {
-            let saved = self
-                .session_file
-                .parent()
-                .filter(|dir| !dir.as_os_str().is_empty())
-                .map_or(Ok(()), fs::create_dir_all)
-                .and_then(|()| fs::write(&self.session_file, bytes));
-            if let Err(error) = saved {
-                log::warn!("could not save the NetEase session: {error}");
-            }
+        if let Ok(value) = serde_json::to_string(&stored)
+            && super::vault::save(&self.session_file, value).is_err()
+        {
+            log::warn!("could not save login to system storage; session remains in memory");
         }
     }
 
@@ -2781,46 +2780,25 @@ impl NetEaseClient {
     }
 
     fn fetch_lyrics_uncached(&self, raw_id: &str, generation: u64) -> Result<Lyrics, EngineError> {
-        let mut params = HashMap::new();
-        params.insert("id", json!(raw_id));
-        params.insert("lv", json!(1));
-        params.insert("tv", json!(-1));
-
-        let res = self.request_for_session("/api/song/lyric", &params, false, generation)?;
-        let no_lyrics = |response: &Value| {
-            ["nolyric", "uncollected"].iter().any(|key| response.get(key).and_then(Value::as_bool) == Some(true))
-        };
-        if no_lyrics(&res) {
-            return Ok(parse_lyrics(""));
+        let mut params = HashMap::from([("id", json!(raw_id)), ("cp", json!(false))]);
+        for field in ["lv", "tv", "rv", "kv", "yv", "ytv", "yrv"] {
+            params.insert(field, json!(-1));
         }
-        let mut lrc = res
-            .get("lrc")
-            .and_then(|l| l.get("lyric"))
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string();
-
-        if lrc.trim().is_empty() {
-            // Fallback to desktop lyric API
-            let mut eapi_params = HashMap::new();
-            eapi_params.insert("id", json!(raw_id));
-            eapi_params.insert("cp", json!(false));
-            eapi_params.insert("tv", json!(0));
-            eapi_params.insert("lv", json!(0));
-            eapi_params.insert("rv", json!(0));
-            eapi_params.insert("kv", json!(0));
-            eapi_params.insert("yv", json!(0));
-            eapi_params.insert("ytv", json!(0));
-            eapi_params.insert("yrv", json!(0));
-            let desktop = self.request_for_session("/api/song/lyric/v1", &eapi_params, true, generation)?;
-            if let Some(text) = desktop.get("lrc").and_then(|l| l.get("lyric")).and_then(Value::as_str) {
-                lrc = text.to_string();
-            } else if !no_lyrics(&desktop) {
-                return Err(EngineError::new(ErrorCode::Shape, "网易云歌词响应缺少有效内容"));
+        if let Ok(response) = self.request_for_session("/api/song/lyric/v1", &params, true, generation) {
+            if let Some(song) = response["yrc"]["lyric"].as_str().and_then(super::yrc::parse) {
+                return Ok(song);
+            }
+            if let Some(text) = response["lrc"]["lyric"].as_str().filter(|s| !s.trim().is_empty()) {
+                return Ok(parse_lyrics(text));
             }
         }
-
-        Ok(parse_lyrics(&lrc))
+        let params = HashMap::from([("id", json!(raw_id)), ("lv", json!(1)), ("tv", json!(-1))]);
+        let response = self.request_for_session("/api/song/lyric", &params, false, generation)?;
+        if ["nolyric", "uncollected"].iter().any(|key| response[key].as_bool() == Some(true)) {
+            return Ok(parse_lyrics(""));
+        }
+        response["lrc"]["lyric"].as_str().filter(|s| !s.trim().is_empty()).map(parse_lyrics)
+            .ok_or_else(|| EngineError::new(ErrorCode::Shape, "网易云歌词响应缺少有效内容"))
     }
 
     /// Revalidates a stale entry for the session that scheduled the work.
@@ -3221,12 +3199,14 @@ fn parse_lyrics(lrc: &str) -> Lyrics {
                 timed_lines.push(LyricLine {
                     start_ms,
                     words: words.clone(),
+                    syllables: vec![],
                 });
             }
         } else if !metadata_only && !rest.trim().is_empty() {
             plain_lines.push(LyricLine {
                 start_ms: 0.0,
                 words: rest.trim().to_string(),
+                syllables: vec![],
             });
         }
     }
@@ -4239,7 +4219,7 @@ mod tests {
         assert_eq!(client.cache_scope().as_deref(), Some("99"));
         assert!(client.cache.get_meta::<Home>("42", MetaKind::Home, "").is_none());
 
-        let stored: StoredSession = serde_json::from_slice(&fs::read(&client.session_file).unwrap()).unwrap();
+        let stored = super::super::vault::load(&client.session_file).unwrap().unwrap();
         assert_eq!(stored.cookies.get("MUSIC_U").map(String::as_str), Some("second"));
         assert_eq!(stored.profile.unwrap().id, "99");
         let _ = fs::remove_dir_all(data);

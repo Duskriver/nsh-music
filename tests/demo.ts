@@ -8,7 +8,8 @@ export function desktop(params: Record<string, string | number | boolean> = {}, 
     platform: "linux",
     width: 1280,
     height: 800,
-    storage,
+    // Desktop selectors use English even when the native test host runs in another language.
+    storage: { "ui:locale": "en", ...storage },
     host: { params: { backend: "demo", ...params } },
   });
 }

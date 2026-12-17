@@ -234,7 +234,7 @@ onMetadataCleared(() => {
   dailyCover.set(null);
 });
 
-async function loadLyrics(uri: string, force: boolean): Promise<Lyrics> {
+export async function loadLyrics(uri: string, force: boolean): Promise<Lyrics> {
   if (!force) {
     const known = lyricsMemo.get(uri);
     const peek = backend.peekLyrics(uri);

@@ -21,6 +21,7 @@ public final class PlaybackService extends Service {
                         .setContentTitle("nsh-music").build());
                 stopForeground(STOP_FOREGROUND_REMOVE);
             }
+            PlaybackWidget.refresh(this);
             stopSelf(startId);
         }
         return START_NOT_STICKY;

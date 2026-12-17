@@ -300,5 +300,16 @@ const VERSES = [
 export function lyrics(trackUri: string): Lyrics {
   const track = ALL_TRACKS.find((t) => t.uri === trackUri);
   if (!track || track.artists === LOW_HARBOR.name) return { synced: false, lines: [], provider: "" };
-  return { synced: true, provider: "Demo", lines: VERSES.map((words, i) => ({ startMs: i * 4000, words })) };
+  return {
+    synced: true,
+    provider: "Demo",
+    lines: VERSES.map((words, i) => ({
+      startMs: i * 4000,
+      words,
+      // One verse exercises timed highlighting alongside ordinary LRC lines.
+      syllables: i === 1 ? words.match(/\S+\s*/g)?.map((text, j) => ({
+        text, startMs: i * 4000 + j * 800, durationMs: 800,
+      })) : undefined,
+    })),
+  };
 }

@@ -3,11 +3,14 @@
 // line plays from it. Lyrics with no times show as plain words, all alike.
 // With none, the cover can keep their place (`cover`).
 
-import { cleanup, computed, effect, List, type ListRef, reduceMotion, signal, Text, untracked, View } from "nsh";
+import { cleanup, computed, effect, lifecycle, List, type ListRef, reduceMotion, signal, Text, untracked, View } from "nsh";
+import { WakeLock } from "nsh-wake-lock";
+import { announce } from "../../state/feedback";
+import { lyricsShown, nowPlayingOpen } from "../../state/overlays";
 import { t } from "../../i18n";
-import { lineAt, type Lyrics, positionAt } from "../../backend/types";
+import { lineAt, type LyricLine, type Lyrics, positionAt } from "../../backend/types";
 import { lyricsQuery } from "../../data/queries";
-import { controlsEnabled, currentTrackUri, player, seek, trackArtwork } from "../../state/player";
+import { controlsEnabled, currentTrackUri, isPlaying, player, seek, trackArtwork } from "../../state/player";
 import { Cover, focusRing, keyRing, Pressable, terminal } from "../ui/controls";
 import { ErrorState, Spinner } from "../ui/feedback";
 import { createListGroup, createListKeys, KEYS_VIEWABILITY } from "../ui/list-keys";
@@ -104,34 +107,77 @@ export function LyricsView(props: { large?: boolean; cover?: boolean; compact?: 
   );
 }
 
-function LyricLines(props: { lyrics: Lyrics; large?: boolean; compact?: boolean }) {
-  // The line sung now: worked out when the player says where it is, then
-  // again just as the next line starts (the shown position ticks only once
-  // a second, too late for a line). Only timing-relevant fields trigger a
-  // reschedule, so volume/like/playMode/quality changes don't disturb it.
+export const keepLyricsAwake = signal(false);
+
+function watchDisplay() {
+  effect(() => {
+    if (!keepLyricsAwake() || !nowPlayingOpen() || !lyricsShown() || !isPlaying() || lifecycle() !== "active") return;
+    let cancelled = false;
+    let release: (() => void) | undefined;
+    const failed = () => {
+      keepLyricsAwake.set(false);
+      announce(t("player.actions.unavailable"));
+    };
+    void (async () => {
+      const guard = await new WakeLock().acquire({ display: true, reason: "nsh-music lyrics" });
+      if (cancelled) guard.release();
+      else release = () => guard.release();
+    })().catch(() => { if (!cancelled) failed(); });
+    cleanup(() => {
+      cancelled = true;
+      try { release?.(); } catch { failed(); }
+    });
+  });
+}
+
+export function lyricClock(read: () => Lyrics | undefined) {
   const current = signal(-1);
+  const sung = signal(0);
   const timingKey = computed(() => {
     const p = player();
     return `${p.trackUri}|${p.positionMs}|${p.at}|${p.playing}|${Boolean(p.buffering)}|${p.durationMs}`;
   });
   effect(() => {
-    const lyrics = props.lyrics;
+    const lyrics = read();
     timingKey();
     const p = untracked(player);
-    let timer: ReturnType<typeof setTimeout> | null = null;
+    let timer: ReturnType<typeof setTimeout> | undefined;
     const step = () => {
       const at = positionAt(p, Date.now());
-      const index = lineAt(lyrics, at);
+      const index = lyrics ? lineAt(lyrics, at) : -1;
       current.set(index);
-      const next = lyrics.lines[index + 1];
-      if (!lyrics.synced || !p.playing || p.buffering || !next) return;
-      timer = setTimeout(step, Math.max(16, next.startMs - at + 10));
+      const parts = lyrics?.lines[index]?.syllables;
+      let length = 0;
+      let next = lyrics?.lines[index + 1]?.startMs ?? Infinity;
+      for (const part of parts ?? []) {
+        if (part.startMs > at) {
+          next = Math.min(next, part.startMs);
+          break;
+        }
+        length += part.text.length;
+      }
+      sung.set(length);
+      if (!lyrics?.synced || !p.playing || p.buffering || !Number.isFinite(next) || (p.durationMs && next > p.durationMs)) return;
+      timer = setTimeout(step, Math.max(16, next - at + 5));
     };
     step();
-    cleanup(() => {
-      if (timer !== null) clearTimeout(timer);
-    });
+    cleanup(() => { if (timer !== undefined) clearTimeout(timer); });
   });
+  return { current, sung };
+}
+
+export function SungLine(props: { line: LyricLine; sung: number; class: string }) {
+  return (
+    <Text class={props.class}>
+      <Text class="text-primary">{props.line.words.slice(0, props.sung)}</Text>
+      <Text class="text-muted-foreground">{props.line.words.slice(props.sung)}</Text>
+    </Text>
+  );
+}
+
+function LyricLines(props: { lyrics: Lyrics; large?: boolean; compact?: boolean }) {
+  watchDisplay();
+  const { current, sung } = lyricClock(() => props.lyrics);
 
   // The line sung now stays in view, gliding there as it changes; new
   // lyrics start there at once. Scrolled by hand, they stay where the user
@@ -220,9 +266,14 @@ function LyricLines(props: { lyrics: Lyrics; large?: boolean; compact?: boolean 
           }}
           class={terminal ? `px-1 selected:bg-secondary ${keys?.isActive(index()) ? keyRing : ""}` : `${props.compact ? "min-h-11 justify-center active:bg-foreground/10 " : ""}rounded-(--radius) px-3 py-1.5 transition duration-200 ease-out hover:bg-foreground/5 disabled:hover:bg-transparent motion-reduce:transition-none ${focusRing}`}
         >
-          <Text class={`font-semibold leading-normal tracking-tight transition duration-300 ease-out motion-reduce:transition-none ${size()} ${tone(index())}`}>
-            {line()?.words ?? ""}
-          </Text>
+          <If when={!terminal && current() === index() && !!line()?.syllables?.length}
+            else={(
+              <Text class={`font-semibold leading-normal tracking-tight transition duration-300 ease-out motion-reduce:transition-none ${size()} ${tone(index())}`}>
+                {line()?.words ?? ""}
+              </Text>
+            )}>
+            <SungLine line={line()} sung={sung()} class={`font-semibold leading-normal tracking-tight ${size()}`} />
+          </If>
         </Pressable>
       )}
     </List>

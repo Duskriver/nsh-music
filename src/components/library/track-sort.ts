@@ -3,7 +3,7 @@
 // changes: playing a track still plays the playlist in its original order
 // from that track.
 
-import { signal, Storage } from "nsh";
+import { locale, signal, Storage } from "nsh";
 import { t } from "../../i18n";
 import type { Track } from "../../backend/types";
 
@@ -71,9 +71,7 @@ function time(iso: string | undefined): number {
 
 type SortToken = string | number;
 
-/** Splits `text` once into lowercase non-digit runs and numeric runs for
- * natural sorting (`"c9"` before `"c10"`). Done by hand: the engine's
- * `localeCompare` takes no options. */
+/** Natural sort fallback for NSH 0.9.0, before Intl.Collator (#5740). */
 function tokenize(text: string): SortToken[] {
   const parts = text.toLowerCase().match(/\d+|\D+/g);
   if (!parts) return [];
@@ -103,7 +101,6 @@ function compareTokens(left: SortToken[], right: SortToken[]): number {
 export function sortTracks(tracks: Track[], order: TrackSort, reversed = false): Track[] {
   if (order === "custom") return tracks;
   const sign = reversed ? -1 : 1;
-  // Pre-compute keys O(N) once before sorting (Schwartzian transform).
   if (order === "added" || order === "release") {
     const field = order === "added" ? "addedAt" : "releaseDate";
     return tracks
@@ -125,6 +122,15 @@ export function sortTracks(tracks: Track[], order: TrackSort, reversed = false):
       .map((entry) => entry.track);
   }
   const field = order === "title" ? "name" : order === "artist" ? "artists" : "album";
+  if (typeof Intl.Collator === "function") {
+    const compare = new Intl.Collator(locale(), { numeric: true, sensitivity: "accent" }).compare;
+    // Keep ties stable in either direction and skip collation for repeated artists and albums.
+    return tracks.slice().sort((a, b) => {
+      const left = a[field];
+      const right = b[field];
+      return left === right ? 0 : compare(left, right) * sign;
+    });
+  }
   return tracks
     .map((track, index) => ({ track, index, tokens: tokenize(track[field]) }))
     .sort((a, b) => compareTokens(a.tokens, b.tokens) * sign || a.index - b.index)

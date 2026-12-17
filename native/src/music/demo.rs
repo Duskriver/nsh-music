@@ -40,7 +40,7 @@ fn demo_lyrics() -> Lyrics {
     let lines = WORDS
         .iter()
         .enumerate()
-        .map(|(i, words)| LyricLine { start_ms: i as f64 * 4000.0, words: (*words).to_string() })
+        .map(|(i, words)| LyricLine { start_ms: i as f64 * 4000.0, words: (*words).to_string(), syllables: vec![] })
         .collect();
     Lyrics { synced: true, lines, provider: "Demo".to_string() }
 }

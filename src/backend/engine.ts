@@ -99,7 +99,7 @@ function normalizeLyrics(l: Lyrics): Lyrics {
   return {
     synced: l.synced,
     provider: l.provider,
-    lines: l.lines.map((line) => ({ startMs: line.startMs, words: line.words })),
+    lines: l.lines.map((line) => ({ startMs: line.startMs, words: line.words, syllables: line.syllables })),
   };
 }
 

@@ -97,6 +97,17 @@ sort:
     list: 列表
 
 player:
+  actions:
+    label: 更多播放选项
+    share: 分享歌曲
+    copied: 已复制歌曲信息
+    poster: 生成歌词海报
+    saved: 歌词海报已保存
+    noLine: 当前没有可分享的歌词
+    awake: 播放歌词时保持屏幕常亮
+    float: 悬浮歌词
+    mini: 迷你播放器
+    unavailable: 当前无法完成此操作
   toolbar: 播放器
   playback: 播放控制
   play: 播放

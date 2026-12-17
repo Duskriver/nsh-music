@@ -12,6 +12,7 @@ import { lyricsShown, nowPlayingOpen, setLyricsShown, setNowPlayingOpen } from "
 import { hasTrack, isPlaying, trackArtwork, trackTitle } from "../../state/player";
 import { lightEffect } from "../../state/visual";
 import { phoneLayout } from "../layout";
+import { PlayerActions } from "./actions";
 import { LightMenu } from "./light-menu";
 import { QualityMenu } from "./quality-menu";
 import { LyricsView } from "./lyrics";
@@ -139,6 +140,7 @@ function NowPlayingContent() {
             <VolumeControl quiet />
           </If>
           <LightMenu placement="bottom" size={22} />
+          <PlayerActions />
         </View>
       </View>
       <If when={lyricsShown()} else={coverLayout()}>
@@ -223,6 +225,8 @@ function PhoneNowPlaying() {
           <NowPlayingSummary cover={36} />
           <LikeButton size={20} />
         </If>
+        <If when={!lyricsShown()}><View class="flex-1" /></If>
+        <PlayerActions />
       </View>
       <View class={`min-h-0 flex-1 px-6 pb-2 ${wide() ? "flex-row items-stretch gap-6" : "items-center gap-2"}`}>
         <View class={wide() ? "min-h-0 min-w-0 flex-1" : "min-h-0 w-full max-w-120 flex-1"}>

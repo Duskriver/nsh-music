@@ -441,6 +441,12 @@ impl CacheStore {
             );",
         )?;
 
+        // Keep old LRC rows available offline, but let their next read fetch
+        // word timestamps without waiting for the 30-day TTL or wiping audio.
+        if conn.execute("INSERT OR IGNORE INTO settings VALUES ('lyrics.yrc', '1')", [])? != 0 {
+            conn.execute("UPDATE entries SET fetched_at = 0 WHERE kind = 'lyrics'", [])?;
+        }
+
         if version != SCHEMA_VERSION {
             conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         }
@@ -1344,6 +1350,29 @@ mod tests {
     }
 
     #[test]
+    fn previous_lyrics_are_readable_and_revalidated_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let read = |store: &CacheStore| {
+            store.get_meta_at::<Lyrics>(GLOBAL_SCOPE, MetaKind::Lyrics, "song", 1100).unwrap()
+        };
+        {
+            let store = CacheStore::open(dir.path());
+            let old = serde_json::json!({"synced": true, "lines": [{"startMs": 50, "words": "旧歌词"}]});
+            store.put_meta(None, GLOBAL_SCOPE, MetaKind::Lyrics, "song", &old, 1000);
+            store.conn.lock().unwrap().execute("DELETE FROM settings WHERE key='lyrics.yrc'", []).unwrap();
+        }
+        {
+            let store = CacheStore::open(dir.path());
+            let cached = read(&store);
+            assert!(!cached.fresh);
+            assert_eq!(cached.value.lines[0].words, "旧歌词");
+            assert!(cached.value.lines[0].syllables.is_empty());
+            store.put_meta(None, GLOBAL_SCOPE, MetaKind::Lyrics, "song", &cached.value, 1000);
+        }
+        assert!(read(&CacheStore::open(dir.path())).fresh);
+    }
+
+    #[test]
     fn metadata_persists_isolates_accounts_and_preserves_lyrics_on_sign_out() {
         let dir = test_dir("isolation");
         {
@@ -1368,6 +1397,7 @@ mod tests {
                 lines: vec![LyricLine {
                     start_ms: 1000.0,
                     words: "Line".into(),
+                    syllables: vec![],
                 }],
                 provider: "NetEase".into(),
             };

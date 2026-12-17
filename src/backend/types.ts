@@ -178,6 +178,8 @@ export interface LyricLine {
   startMs: number;
   /** Its words ("♪" for an instrumental break). */
   words: string;
+  /** Absolute starts from YRC. Missing for plain text and standard LRC. */
+  syllables?: { startMs: number; durationMs: number; text: string }[];
 }
 
 /** A track's lyrics: no lines when there are none. */

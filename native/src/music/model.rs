@@ -287,6 +287,20 @@ pub struct LyricLine {
     pub start_ms: f64,
     /// Its words ("♪" for an instrumental break).
     pub words: String,
+    /// Timed syllables, empty for conventional LRC and legacy cache entries.
+    pub syllables: Vec<LyricWord>,
+}
+
+/// One timed part of a lyric line, with original whitespace.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize, JsObject)]
+#[serde(default, rename_all = "camelCase")]
+pub struct LyricWord {
+    /// Absolute playback position in milliseconds.
+    pub start_ms: f64,
+    /// Time sung, in milliseconds.
+    pub duration_ms: f64,
+    /// Text of this part.
+    pub text: String,
 }
 
 /// How the player advances through the queue.

@@ -220,3 +220,25 @@ test("Android mini player keeps track and transport presses separate", async () 
   await app.back();
   await app.waitFor(sheet, { state: "gone" });
 });
+
+test("the phone player exposes sharing without desktop panels", async () => {
+  const app = await open("../App.tsx", {
+    platform: "android", width: 390, height: 780,
+    storage: { ...LAUNCHED, "ui:locale": "en" },
+    host: { params: { backend: "demo" } },
+  });
+  await app.waitFor("role:header[Explore]");
+  await app.press("role:button[Paper Lanterns, 2021 · The Quiet Fields]");
+  await app.waitFor("role:button[Slow River, The Quiet Fields]");
+  await app.press("role:button[Slow River, The Quiet Fields]");
+  const mini = "id:mini-player >> role:button[Open Now Playing: Slow River]";
+  await app.waitFor(mini);
+  await app.press(mini);
+  const more = "role:button[More playback options]";
+  await app.waitFor(more);
+  await app.press(more);
+  await app.waitFor("role:menuitem[Share song]");
+  expect(app.shows("role:menuitemcheckbox[Mini player]")).toBe(false);
+  expect(app.shows("role:menuitem[Create lyric poster]")).toBe(true);
+  await app.back();
+});

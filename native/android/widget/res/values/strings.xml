@@ -1,0 +1,7 @@
+<resources>
+    <string name="music_open">Open player</string>
+    <string name="music_previous">Previous</string>
+    <string name="music_play">Play</string>
+    <string name="music_pause">Pause</string>
+    <string name="music_next">Next</string>
+</resources>

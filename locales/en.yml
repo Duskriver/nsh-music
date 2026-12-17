@@ -97,6 +97,17 @@ sort:
     list: List
 
 player:
+  actions:
+    label: More playback options
+    share: Share song
+    copied: Song copied to clipboard
+    poster: Create lyric poster
+    saved: Lyric poster saved
+    noLine: No lyric line to share yet
+    awake: Keep screen on during lyrics
+    float: Floating lyrics
+    mini: Mini player
+    unavailable: This action is unavailable right now
   toolbar: Player
   playback: Playback
   play: Play
