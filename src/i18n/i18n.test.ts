@@ -1,7 +1,7 @@
 // Runtime and compile-time type tests for the typed `src/i18n` wrapper.
 
 import { afterEach, expect, test } from "nsh/test";
-import { setLocale, t, tDynamic } from "./index";
+import { setLocale, t } from "./index";
 
 afterEach(() => {
   setLocale(null);
@@ -18,7 +18,6 @@ test("typed t resolves English, Chinese, and interpolated placeholders", () => {
 
   setLocale("zh-CN");
   expect(t("settings.title")).toBe("设置");
-  expect(tDynamic("nav.home")).toBe("首页");
 });
 
 // Compile-time type checks (verified by `nsh check` / `tsc`; never executed at runtime).

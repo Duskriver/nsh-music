@@ -9,10 +9,10 @@
     },
     {
       "name": "nsh-extra",
-      "version": "0.9.0",
-      "source": "git+https://github.com/longbridge/nsh?rev=ec27ee3d9a221604c786222ef70927fd26f02ac0",
-      "commit": "ec27ee3d9a221604c786222ef70927fd26f02ac0",
-      "dir": "github.com/longbridge/nsh/ec27ee3d9a22/crates/nsh-extra",
+      "version": "0.10.0",
+      "source": "crates.io",
+      "checksum": "sha256-0f6cbbe929acd115514c2fec4fb2dc323f6346716444c2775683988fc0ef835d",
+      "dir": "nsh-extra/0.10.0",
       "module": "nsh-extra"
     },
     {
@@ -36,19 +36,6 @@
       "dependencies": [
         "nsh-icon"
       ]
-    },
-    {
-      "name": "nsh-wake-lock",
-      "version": "0.3.0",
-      "source": "crates.io",
-      "checksum": "sha256-f00c30d9e644a2568d65dc50ef2d08df8446637e52c0319d0433de77880e8921",
-      "dir": "nsh-wake-lock/0.3.0",
-      "module": "nsh-wake-lock/native",
-      "exports": {
-        "nsh-wake-lock": "tsx/index.ts",
-        "nsh-wake-lock/memory": "tsx/memory.ts",
-        "nsh-wake-lock/rust": "tsx/rust.ts"
-      }
     }
   ]
 }

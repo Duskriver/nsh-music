@@ -22,14 +22,6 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Setup Node
-        uses: actions/setup-node@v4
-        with:
-          node-version: 22
-
-      - name: Check i18n
-        run: node scripts/i18n.mjs check
-
       # Headless tests need QuickJS (bindgen) and rodio (ALSA). Only the desktop host needs GTK and GStreamer.
       - name: Install clang and ALSA
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends clang libclang-dev libasound2-dev

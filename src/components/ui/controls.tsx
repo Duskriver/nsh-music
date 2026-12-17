@@ -29,10 +29,8 @@ export const focusRing = "focus-visible:outline focus-visible:outline-2 focus-vi
  * items are no stops of their own. */
 export const keyRing = platform.idiom === "terminal" ? "bg-muted" : "outline outline-2 outline-ring";
 
-/** What takes a press: a `Button` (a stop of Tab), or with
- * `focusable={false}` a view that takes presses with a button's role and
- * states, left to the pointer and to its list's arrow keys
- * (`createListKeys`). `Button` has no `focusable` of its own. Read once. */
+/** A list handles its own arrow keys. Keep its rows out of both the
+ * window's Tab order and the app's focus regions. */
 export function Pressable(props: {
   focusable?: boolean;
   testID?: string;
@@ -47,29 +45,11 @@ export function Pressable(props: {
   style?: ViewProps["style"];
   children?: JSX.Element;
 }) {
-  if (untracked(() => props.focusable) === false) {
-    return (
-      <View
-        role="button"
-        testID={props.testID}
-        focusable={false}
-        accessibilityLabel={props.accessibilityLabel}
-        accessibilityState={{ selected: props.selected ?? false, disabled: props.disabled ?? false }}
-        disabled={props.disabled ?? false}
-        tooltip={props.tooltip}
-        onPress={props.onPress}
-        onMouseEnter={props.onMouseEnter}
-        class={props.class}
-        classList={props.classList}
-        style={props.style}
-      >
-        {props.children}
-      </View>
-    );
-  }
+  const focusable = untracked(() => props.focusable) !== false;
   return (
     <Button
-      ref={regionItem()}
+      ref={focusable ? regionItem() : undefined}
+      focusable={focusable}
       testID={props.testID}
       accessibilityLabel={props.accessibilityLabel}
       selected={props.selected ?? false}

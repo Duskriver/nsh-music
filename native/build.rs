@@ -11,6 +11,15 @@ fn main() {
     }
 
     let manifest_dir = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap());
+    // NSH can retarget the manifest to its generated host workspace.
+    let manifest_dir = match fs::read_to_string(manifest_dir.join("nsh-source-dir")) {
+        Ok(source) => {
+            println!("cargo:rerun-if-changed=nsh-source-dir");
+            PathBuf::from(source.trim())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => manifest_dir,
+        Err(e) => panic!("Read the native source directory: {e}"),
+    };
     let repo_root = manifest_dir
         .parent()
         .expect("native crate lives under the repository root");
@@ -55,6 +64,7 @@ fn main() {
         .arg(&classes)
         .arg(source.join("MediaBridge.java"))
         .arg(source.join("RoomDiscovery.java"))
+        .arg(source.join("SessionKey.java"))
         .arg(source.join("PlaybackWidget.java"))
         .arg(source.join("PlaybackService.java")));
 

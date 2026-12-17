@@ -2,7 +2,7 @@
 // desktop tray behavior, local cache, account and updates.
 
 import { fpsEnabled, Scroll, setFpsEnabled, signal, Text, untracked, View, type ViewRef } from "nsh";
-import { Button, MenuSeparator, Slider } from "nsh/base";
+import { Button, MenuItem, MenuSeparator, Slider } from "nsh/base";
 import { t } from "../i18n";
 import { Version } from "nsh-music/native";
 import type { AudioQuality, PlayMode } from "../backend/types";
@@ -23,7 +23,7 @@ import {
   terminal,
 } from "../components/ui/controls";
 import { Icon } from "../components/ui/icons";
-import { AppMenu, AppMenuItem, menuRow } from "../components/ui/app-menu";
+import { AppMenu, menuRow } from "../components/ui/app-menu";
 import { enter } from "../components/ui/motion";
 import { confirmSignOut } from "../components/ui/overlays";
 import { TOOLBAR_EFFECTS } from "../components/ui/toolbar-fx";
@@ -106,7 +106,7 @@ function MusicLightSelect() {
   const rows = () => (
     <Each of={TOOLBAR_EFFECTS} key={(e) => e}>
       {(effect) => (
-        <AppMenuItem
+        <MenuItem
           role="menuitemradio"
           checked={!lightRandom() && lightEffect() === effect()}
           onSelect={() => setLight(effect())}
@@ -125,7 +125,7 @@ function MusicLightSelect() {
           <If when={lightRandom() && lightEffect() === effect()}>
             <Icon name="shuffle" size={12} color="muted-foreground" />
           </If>
-        </AppMenuItem>
+        </MenuItem>
       )}
     </Each>
   );
@@ -138,10 +138,8 @@ function MusicLightSelect() {
       align="end"
       offset={6}
       popupClass={`w-52 ${popupSurface}`}
-      trigger={(drawer) => (
+      trigger={(
         <Button
-          onPress={drawer?.onPress}
-          accessibilityState={drawer?.accessibilityState}
           accessibilityLabel={t("settings.musicLight.a11y", { name: lightName() })}
           selected={open()}
           class={`${phoneLayout() ? (touchTarget === 48 ? "min-h-12" : "min-h-11") : "h-9"} flex-row items-center gap-2 rounded-full border border-border bg-secondary px-4 transition duration-180 ease-out hover:border-muted-foreground hover:bg-row-hover active:scale-[0.97] selected:border-muted-foreground selected:bg-muted motion-reduce:transition-none ${focusRing}`}
@@ -151,7 +149,7 @@ function MusicLightSelect() {
         </Button>
       )}
     >
-      <AppMenuItem
+      <MenuItem
         role="menuitemradio"
         checked={lightRandom()}
         onSelect={() => setLight("random")}
@@ -165,7 +163,7 @@ function MusicLightSelect() {
         <If when={lightRandom()}>
           <Icon name="check" size={12} color="foreground" />
         </If>
-      </AppMenuItem>
+      </MenuItem>
       <MenuSeparator class="-mx-1 my-1 h-px bg-border" />
       <If when={phoneLayout()} else={<Scroll class="max-h-72">{rows()}</Scroll>}>
         {rows()}

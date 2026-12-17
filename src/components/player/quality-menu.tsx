@@ -3,7 +3,7 @@
 // current track at the new quality, and is remembered between runs (`state/player`).
 
 import { Text, View, signal } from "nsh";
-import { Button } from "nsh/base";
+import { Button, MenuItem } from "nsh/base";
 import { phoneLayout, touchTarget } from "../layout";
 import { t } from "../../i18n";
 import type { AudioQuality } from "../../backend/types";
@@ -11,7 +11,7 @@ import { audioQuality, setQuality } from "../../state/player";
 import { ready } from "../../state/session";
 import { focusRing, Hint, LAYER, popupSurface, terminal } from "../ui/controls";
 import { Icon } from "../ui/icons";
-import { AppMenu, AppMenuItem, menuRow } from "../ui/app-menu";
+import { AppMenu, menuRow } from "../ui/app-menu";
 import { regionItem } from "../ui/regions";
 
 interface QualityOption {
@@ -42,10 +42,8 @@ export function QualityMenu(props: { placement: "top" | "bottom" }) {
       align="end"
       offset={6}
       popupClass={`w-56 ${popupSurface}`}
-      trigger={(drawer) => (
+      trigger={(
         <Button
-          onPress={drawer?.onPress}
-          accessibilityState={drawer?.accessibilityState}
           ref={regionItem()}
           accessibilityLabel={label()}
           selected={open()}
@@ -73,7 +71,7 @@ export function QualityMenu(props: { placement: "top" | "bottom" }) {
     >
       <Each of={QUALITIES} key={(q) => q.id}>
         {(q) => (
-          <AppMenuItem
+          <MenuItem
             role="menuitemradio"
             checked={audioQuality() === q().id}
             onSelect={() => setQuality(q().id)}
@@ -88,7 +86,7 @@ export function QualityMenu(props: { placement: "top" | "bottom" }) {
                 <Icon name="check" size={12} color="foreground" />
               </If>
             </View>
-          </AppMenuItem>
+          </MenuItem>
         )}
       </Each>
     </AppMenu>

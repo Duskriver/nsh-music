@@ -1,5 +1,6 @@
 package io.github.duskriver.nshmusic;
 
+import android.app.Activity;
 import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
@@ -23,12 +24,15 @@ import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
 import android.util.Log;
+import android.view.Window;
+import android.view.WindowManager;
 
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.net.URI;
 import java.util.Arrays;
+import java.util.WeakHashMap;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.ExecutionException;
@@ -52,6 +56,46 @@ final class MediaBridge {
             .setUsage(AudioAttributes.USAGE_MEDIA)
             .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
             .build();
+
+    /** One request per visible lyrics view. The main looper owns the window counts. */
+    static final class LyricsDisplay {
+        private static final int KEEP = WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON;
+        private static final WeakHashMap<Window, Integer> counts = new WeakHashMap<>();
+        private final Activity activity;
+        private final Window window;
+        private boolean held;
+
+        LyricsDisplay(Activity activity) {
+            this.activity = activity;
+            window = activity.getWindow();
+        }
+
+        void acquire() {
+            Integer current = counts.get(window);
+            int count = current == null ? 0 : current;
+            if (count == 0) {
+                if ((window.getAttributes().flags & KEEP) != 0) return;
+                window.addFlags(KEEP);
+            }
+            counts.put(window, count + 1);
+            held = true;
+        }
+
+        void release() {
+            // The Rust guard can drop on the engine thread or after activity recreation.
+            activity.runOnUiThread(() -> {
+                if (!held) return;
+                held = false;
+                int count = counts.get(window);
+                if (count == 1) {
+                    counts.remove(window);
+                    if (!activity.isDestroyed()) window.clearFlags(KEEP);
+                } else {
+                    counts.put(window, count - 1);
+                }
+            });
+        }
+    }
 
     // The process-wide Rust engine owns this bridge. The service runs in the same process.
     static MediaBridge current;

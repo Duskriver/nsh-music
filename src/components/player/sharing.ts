@@ -1,7 +1,6 @@
 import { mkdir, readdir, unlink, writeFile } from "fs/promises";
 import { Clipboard } from "nsh";
 import * as desktop from "nsh/desktop";
-import { homedir } from "os";
 import { Share } from "nsh-extra";
 import { lineAt, positionAt } from "../../backend/types";
 import { loadLyrics } from "../../data/queries";
@@ -31,21 +30,11 @@ export async function createPoster() {
   const words = lyrics.lines[lyrics.synced ? lineAt(lyrics, at) : 0]?.words;
   if (!words || words === "♪") return announce(t("player.actions.noLine"));
   const svg = lyricPoster(words, title, artist);
-  // pickSavePath is present on newer NSH desktop hosts. The 0.9.0
-  // release has the macOS share sheet and no native save dialog yet.
-  const { pickSavePath } = desktop as typeof desktop & {
-    pickSavePath?: (options: { fileName: string }) => Promise<string | null>;
-  };
-  if (desktop.isAvailable && pickSavePath) {
-    const path = await pickSavePath({ fileName: "nsh-music.svg" });
+  if (desktop.isAvailable) {
+    const path = await desktop.pickSavePath({ fileName: "nsh-music.svg" });
     if (!path) return;
     await writeFile(path, svg);
     return announce(t("player.actions.saved"));
-  }
-  if (desktop.isAvailable && !(await Share.available())) {
-    const path = `${homedir()}/nsh-music-${Date.now()}.svg`;
-    await writeFile(path, svg);
-    return announce(`${t("player.actions.saved")} · ${path}`);
   }
   // A recipient may read the file after the chooser closes. Prune old
   // exports on the next share, leaving recent files alone.

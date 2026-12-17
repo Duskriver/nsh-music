@@ -4,7 +4,7 @@
 
 import { hasAppWindow, quitApp } from "../../platform/desktop";
 import { type AnimatedValue, computed, createAnimatedValue, createMotion, effect, fpsEnabled, List, reduceMotion, setFpsEnabled, signal, Text, untracked, View } from "nsh";
-import { Button, MenuSeparator } from "nsh/base";
+import { Button, MenuItem, MenuSeparator } from "nsh/base";
 import { t } from "../../i18n";
 import type { Item } from "../../backend/types";
 import { libraryQuery, meQuery } from "../../data/queries";
@@ -21,7 +21,7 @@ import { Icon, iconMotion, type IconName } from "../ui/icons";
 import { PlayingBars } from "../ui/playing";
 import { createListWave, listItemEntrance, type ListWave, WAVE } from "../ui/motion";
 import { DURATION, EASING, SPRING } from "../ui/tokens";
-import { AppMenu, AppMenuItem, menuRow } from "../ui/app-menu";
+import { AppMenu, menuRow } from "../ui/app-menu";
 import { fallbackIcon } from "./cards";
 import { accountMenuWidth, layout, phoneLayout, sidebarShown } from "../layout";
 
@@ -316,7 +316,7 @@ function SignedOutPrompt(props: { compact: boolean }) {
 function Entry(props: { icon: IconName; label: string; external?: boolean; checked?: boolean; destructive?: boolean; onSelect: () => void }) {
   const hover = iconMotion();
   return (
-    <AppMenuItem onSelect={props.onSelect} checked={props.checked} destructive={props.destructive} class={terminal ? "px-1 focus:bg-muted" : menuRow()}>
+    <MenuItem onSelect={props.onSelect} checked={props.checked} destructive={props.destructive} class={terminal ? "px-1 focus:bg-muted" : menuRow()}>
       <View onMouseEnter={() => hover.play(props.icon)} class="flex-1 flex-row items-center gap-2.5">
         <If when={!terminal}>
           <View class="w-8 items-center" style={hover.style}>
@@ -331,7 +331,7 @@ function Entry(props: { icon: IconName; label: string; external?: boolean; check
           <Icon name="check" size={14} color="popover-foreground" />
         </If>
       </View>
-    </AppMenuItem>
+    </MenuItem>
   );
 }
 
@@ -350,14 +350,14 @@ function MenuEntries(props: { name: string; image: string }) {
           {/* Log out belongs to the account, so it sits on the account's
               row; an item still, for the menu's keys. It asks first. */}
           <If when={!phoneLayout()}>
-            <AppMenuItem
+            <MenuItem
               onSelect={() => void confirmSignOut()}
               accessibilityLabel={t("account.logOut")}
               tooltip={<Hint label={t("account.logOut")} />}
               class="size-8 items-center justify-center rounded-(--radius) hover:bg-muted focus:bg-muted active:bg-muted"
             >
               <Icon name="logOut" size={16} color="muted-foreground" />
-            </AppMenuItem>
+            </MenuItem>
           </If>
         </View>
         <Separator />
@@ -409,10 +409,8 @@ export function Account(props: { compact: boolean; placement?: "top" | "bottom";
       popupClass={popupSurface}
       // As wide as the account row, so it opens flush with it.
       popupStyle={phoneLayout() ? undefined : { width: accountMenuWidth() }}
-      trigger={(drawer) => (
+      trigger={(
         <Button
-          onPress={drawer?.onPress}
-          accessibilityState={drawer?.accessibilityState}
           accessibilityLabel={t("account.userMenu", { name: name() })}
           selected={open()}
           tooltip={props.compact && !phoneLayout() ? <Hint label={name()} /> : undefined}

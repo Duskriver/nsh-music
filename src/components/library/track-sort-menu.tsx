@@ -1,12 +1,12 @@
 // The control above a playlist's tracks that picks their order and view.
 
 import { signal, Text, View } from "nsh";
-import { Button, MenuSeparator } from "nsh/base";
+import { Button, MenuItem, MenuSeparator } from "nsh/base";
 import { phoneLayout } from "../layout";
 import { t } from "../../i18n";
 import { focusRing, popupSurface, terminal } from "../ui/controls";
 import { Icon, type IconColor } from "../ui/icons";
-import { AppMenu, AppMenuItem, menuRow } from "../ui/app-menu";
+import { AppMenu, menuRow } from "../ui/app-menu";
 import { chooseSort, directionOf, setTrackView, sortLabel, TRACK_SORT_IDS, trackReversed, trackSort, trackView, type TrackView, viewLabel } from "./track-sort";
 
 const VIEW_IDS: readonly TrackView[] = ["compact", "list"];
@@ -44,10 +44,8 @@ export function TrackSortMenu() {
         align="end"
         offset={6}
         popupClass={`w-48 ${popupSurface}`}
-        trigger={(drawer) => (
+        trigger={(
           <Button
-            onPress={drawer?.onPress}
-            accessibilityState={drawer?.accessibilityState}
             accessibilityLabel={spoken() ? t("sort.labelDir", { label: label(), direction: spoken() }) : t("sort.label", { label: label() })}
             selected={open()}
             class={
@@ -66,7 +64,7 @@ export function TrackSortMenu() {
       >
         <Heading label={t("sort.sortBy")} />
         {TRACK_SORT_IDS.map((id) => (
-          <AppMenuItem
+          <MenuItem
             onSelect={() => chooseSort(id)}
             checked={trackSort() === id}
             accessibilityLabel={trackSort() === id && spoken() ? t("sort.itemDir", { label: sortLabel(id), direction: spoken() }) : sortLabel(id)}
@@ -79,18 +77,18 @@ export function TrackSortMenu() {
             <If when={trackSort() === id && !terminal}>
               <Icon name="check" size={14} color="popover-foreground" />
             </If>
-          </AppMenuItem>
+          </MenuItem>
         ))}
         <If when={!terminal}>
           <MenuSeparator class="my-1 h-px bg-border" />
           <Heading label={t("sort.viewAs")} />
           {VIEW_IDS.map((id) => (
-            <AppMenuItem onSelect={() => setTrackView(id)} checked={trackView() === id} class={menuRow()}>
+            <MenuItem onSelect={() => setTrackView(id)} checked={trackView() === id} class={menuRow()}>
               <Text class="flex-1 text-sm text-popover-foreground">{viewLabel(id)}</Text>
               <If when={trackView() === id}>
                 <Icon name="check" size={14} color="popover-foreground" />
               </If>
-            </AppMenuItem>
+            </MenuItem>
           ))}
         </If>
       </AppMenu>

@@ -19,7 +19,7 @@
       "height": 52
     }
   },
-  "minRuntime": "0.9.0",
+  "minRuntime": "0.10.0",
   "ios": {
     "infoPlist": {
       "NSLocalNetworkUsageDescription": "Find and connect to music rooms on your local network.",
@@ -57,7 +57,6 @@
     },
     "nsh-icon-tabler": "^0.2.2",
     "nsh-icon": "^0.2.2",
-    "nsh-wake-lock": "^0.3.0",
-    "nsh-extra": { "version": "^0.9.0", "features": ["share"] }
+    "nsh-extra": { "version": "^0.10.0", "features": ["share"] }
   }
 }

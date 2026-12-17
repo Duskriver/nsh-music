@@ -2,9 +2,11 @@
 // forced refetch, DemoBackend account/global isolation, audio quota, and
 // legacy Storage key cleanup.
 
+import "../../tests/fixtures/demo-host";
 import { signal, Storage } from "nsh";
 import { expect, test } from "nsh/test";
 import { DemoBackend } from "../backend/demo";
+import { isDemo } from "../state/engine";
 import type { CacheEntryKind } from "../backend/types";
 import { lyricsQuery } from "./queries";
 import {
@@ -27,6 +29,10 @@ async function until(condition: () => boolean, timeout = 2000) {
     await tick(5);
   }
 }
+
+test("cache tests use the in-memory backend", () => {
+  expect(isDemo).toBe(true);
+});
 
 test("fresh synchronous peek skips both fetcher and revalidate", async () => {
   let peeks = 0;

@@ -4,65 +4,107 @@ use std::{
     fs,
     io::{self, Write},
     path::Path,
-    sync::{OnceLock, mpsc},
 };
 
-use nsh_secure_storage::SecureStorage;
+use zeroize::Zeroizing;
 
 const PREFIX: &str = "nsh-music-v1:";
-
 #[cfg(not(test))]
-fn store() -> SecureStorage {
-    let mut options = nsh_secure_storage::SecureStorageOptions::default();
-    let app = "io.github.duskriver.nsh-music";
-    let p = &mut options.platform;
-    p.macos.apple.account_name = app.into();
-    // The desktop and terminal builds can be ad-hoc signed.
-    p.macos.uses_data_protection_keychain = false;
-    p.ios.apple.account_name = app.into();
-    p.android.storage_namespace = Some(app.into());
-    p.windows.app_id = Some(app.into());
-    p.linux.account_name = app.into();
-    SecureStorage::new(options)
+const SERVICE: &str = "io.github.duskriver.nsh-music";
+
+#[cfg(all(not(test), any(target_os = "android", windows)))]
+#[path = "vault/encrypted.rs"]
+mod store;
+
+#[cfg(all(not(test), target_vendor = "apple"))]
+mod store {
+    use super::*;
+    use security_framework::passwords;
+
+    pub(super) fn put(key: &str, value: &[u8]) -> io::Result<()> {
+        let options = passwords::PasswordOptions::new_generic_password(SERVICE, key);
+        #[cfg(target_os = "ios")]
+        let options = {
+            use security_framework::access_control::{ProtectionMode, SecAccessControl};
+            let mut options = options;
+            options.set_access_control(
+                SecAccessControl::create_with_protection(
+                    Some(ProtectionMode::AccessibleWhenUnlockedThisDeviceOnly),
+                    0,
+                )
+                .map_err(|_| unavailable())?,
+            );
+            options
+        };
+        passwords::set_generic_password_options(value, options).map_err(|_| unavailable())
+    }
+
+    pub(super) fn get(key: &str) -> io::Result<Vec<u8>> {
+        passwords::get_generic_password(SERVICE, key).map_err(|_| unavailable())
+    }
+
+    pub(super) fn remove(key: &str) -> io::Result<()> {
+        passwords::delete_generic_password(SERVICE, key).map_err(|_| unavailable())
+    }
+}
+
+#[cfg(all(not(test), target_os = "linux"))]
+mod store {
+    use super::*;
+    use keyring_core::{CredentialStore, Entry};
+    use std::sync::Arc;
+
+    fn item(key: &str) -> io::Result<Entry> {
+        let store: Arc<CredentialStore> =
+            zbus_secret_service_keyring_store::Store::new().map_err(|_| unavailable())?;
+        store.build(SERVICE, key, None).map_err(|_| unavailable())
+    }
+
+    pub(super) fn put(key: &str, value: &[u8]) -> io::Result<()> {
+        item(key)?.set_secret(value).map_err(|_| unavailable())
+    }
+
+    pub(super) fn get(key: &str) -> io::Result<Vec<u8>> {
+        item(key)?.get_secret().map_err(|_| unavailable())
+    }
+
+    pub(super) fn remove(key: &str) -> io::Result<()> {
+        item(key)?.delete_credential().map_err(|_| unavailable())
+    }
 }
 
 #[cfg(test)]
-fn store() -> SecureStorage {
-    SecureStorage::memory()
-}
+mod store {
+    use super::*;
+    use std::{collections::BTreeMap, sync::Mutex};
 
-// SecureStorage is thread-affine. Use one instance for the native session
-// and all HTTP workers, even when called from inside another Tokio runtime.
-type Job = Box<dyn FnOnce(SecureStorage, &tokio::runtime::Runtime) + Send>;
-fn access<T: Send + 'static>(
-    work: impl FnOnce(SecureStorage, &tokio::runtime::Runtime) -> io::Result<T> + Send + 'static,
-) -> io::Result<T> {
-    static JOBS: OnceLock<mpsc::Sender<Job>> = OnceLock::new();
-    let queue = JOBS.get_or_init(|| {
-        let (tx, rx) = mpsc::channel::<Job>();
-        let _ = std::thread::Builder::new()
-            .name("music-vault".into())
-            .spawn(move || {
-                let Ok(rt) = tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                else {
-                    return;
-                };
-                let vault = store();
-                for job in rx {
-                    job(vault, &rt);
-                }
-            });
-        tx
-    });
-    let (tx, rx) = mpsc::channel();
-    queue
-        .send(Box::new(move |vault, rt| {
-            let _ = tx.send(work(vault, rt));
-        }))
-        .map_err(|_| unavailable())?;
-    rx.recv().map_err(|_| unavailable())?
+    thread_local! {
+        pub(super) static FAIL_NEXT_READ: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    static SECRETS: Mutex<BTreeMap<String, Vec<u8>>> = Mutex::new(BTreeMap::new());
+
+    pub(super) fn get(key: &str) -> io::Result<Vec<u8>> {
+        if FAIL_NEXT_READ.replace(false) {
+            return Err(unavailable());
+        }
+        SECRETS
+            .lock()
+            .unwrap()
+            .get(key)
+            .cloned()
+            .ok_or_else(unavailable)
+    }
+
+    pub(super) fn put(key: &str, value: &[u8]) -> io::Result<()> {
+        SECRETS.lock().unwrap().insert(key.into(), value.into());
+        Ok(())
+    }
+
+    pub(super) fn remove(key: &str) -> io::Result<()> {
+        SECRETS.lock().unwrap().remove(key);
+        Ok(())
+    }
 }
 
 fn unavailable() -> io::Error {
@@ -74,22 +116,6 @@ fn reference(text: &str) -> Option<String> {
     (id.len() == 32 && id.bytes().all(|c| c.is_ascii_hexdigit())).then(|| text.to_owned())
 }
 
-fn read(key: String) -> io::Result<String> {
-    access(move |vault, rt| {
-        rt.block_on(vault.read(&key, &Default::default()))
-            .map_err(|_| unavailable())?
-            .map(|value| value.to_string())
-            .ok_or_else(unavailable)
-    })
-}
-
-fn forget(key: String) -> io::Result<()> {
-    access(move |vault, rt| {
-        rt.block_on(vault.delete(&key, &Default::default()))
-            .map_err(|_| unavailable())
-    })
-}
-
 pub(super) fn load(path: &Path) -> io::Result<Option<super::client::StoredSession>> {
     let text = match fs::read_to_string(path) {
         Ok(text) => text,
@@ -97,7 +123,8 @@ pub(super) fn load(path: &Path) -> io::Result<Option<super::client::StoredSessio
         Err(e) => return Err(e),
     };
     if let Some(key) = reference(&text) {
-        return Ok(Some(serde_json::from_str(&read(key)?)?));
+        let bytes = Zeroizing::new(store::get(&key)?);
+        return Ok(Some(serde_json::from_slice(&bytes)?));
     }
     // Read the former format once. Replace it only after a verified write.
     let legacy = serde_json::from_str(&text)?;
@@ -122,29 +149,23 @@ pub(super) fn save(path: &Path, value: String) -> io::Result<()> {
     let mut file = tempfile::NamedTempFile::new_in(dir)?;
     file.write_all(key.as_bytes())?;
     file.as_file().sync_all()?;
-    let new_key = key.clone();
-    let result = access(move |vault, rt| {
-        rt.block_on(async {
-            vault
-                .write(&new_key, Some(&value), &Default::default())
-                .await
-                .map_err(|_| unavailable())?;
-            let saved = vault
-                .read(&new_key, &Default::default())
-                .await
-                .map_err(|_| unavailable())?;
-            if saved.as_deref() != Some(&value) {
-                return Err(unavailable());
-            }
-            Ok(())
-        })
+    let value = Zeroizing::new(value);
+    store::put(&key, value.as_bytes())?;
+    let result = store::get(&key).and_then(|bytes| {
+        let saved = Zeroizing::new(bytes);
+        if saved.as_slice() != value.as_bytes() {
+            return Err(unavailable());
+        }
+        file.persist(path).map_err(|e| e.error)
     });
-    if let Err(e) = result.and_then(|()| file.persist(path).map_err(|e| e.error)) {
-        let _ = forget(key);
+    if let Err(e) = result {
+        if store::remove(&key).is_err() {
+            log::warn!("could not discard uncommitted login");
+        }
         return Err(e);
     }
     if let Some(key) = old
-        && forget(key).is_err()
+        && store::remove(&key).is_err()
     {
         log::warn!("could not remove previous login from system storage");
     }
@@ -157,7 +178,7 @@ pub(super) fn clear(path: &Path) -> io::Result<()> {
         .and_then(|text| reference(&text));
     let removed = fs::remove_file(path);
     if let Some(key) = key {
-        forget(key)?;
+        store::remove(&key)?;
     }
     match removed {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
@@ -178,13 +199,36 @@ mod tests {
         assert!(load(&file).unwrap().is_some());
         let old = fs::read_to_string(&file).unwrap();
         assert!(reference(&old).is_some() && !old.contains("fixture"));
-        assert_eq!(read(old.clone()).unwrap(), legacy);
+        assert_eq!(store::get(&old).unwrap(), legacy.as_bytes());
         save(&file, legacy.into()).unwrap();
-        assert!(read(old).is_err());
+        assert!(store::get(&old).is_err());
         let new = fs::read_to_string(&file).unwrap();
         clear(&file).unwrap();
-        assert!(read(new).is_err());
+        assert!(store::get(&new).is_err());
         assert!(load(&file).unwrap().is_none());
+    }
+
+    #[test]
+    fn a_failed_read_back_never_publishes_the_new_login() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("session");
+        let login = r#"{"cookies":{"MUSIC_U":"fixture"},"device_id":"test","profile":null}"#;
+        store::FAIL_NEXT_READ.set(true);
+        assert!(save(&file, login.into()).is_err());
+        assert!(!file.exists());
+
+        fs::write(&file, login).unwrap();
+        store::FAIL_NEXT_READ.set(true);
+        assert!(load(&file).unwrap().is_some());
+        assert_eq!(fs::read_to_string(&file).unwrap(), login);
+
+        save(&file, login.into()).unwrap();
+        let original = fs::read_to_string(&file).unwrap();
+        store::FAIL_NEXT_READ.set(true);
+        assert!(save(&file, "new login".into()).is_err());
+        assert_eq!(fs::read_to_string(&file).unwrap(), original);
+        assert_eq!(store::get(&original).unwrap(), login.as_bytes());
+        clear(&file).unwrap();
     }
 
     #[test]

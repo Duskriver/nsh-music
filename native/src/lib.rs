@@ -1,6 +1,7 @@
 //! Native NetEase Cloud Music playback and platform integrations for the TSX app.
 
 pub mod audio;
+mod display;
 pub mod exports;
 pub mod media;
 pub mod music;
@@ -15,6 +16,7 @@ mod android_update;
 use nsh_core::prelude::*;
 
 pub use audio::AudioMeter;
+pub use display::LyricsDisplay;
 pub use exports::MusicEngine;
 pub use media::MediaControls;
 pub use room::MusicRoom;
@@ -43,6 +45,7 @@ fn native(registry: &mut Registry) {
         .class::<MediaControls>()
         .class::<SystemTheme>()
         .class::<AudioMeter>()
+        .class::<LyricsDisplay>()
         .module::<android_update::AndroidUpdate>()
         .module::<Version>();
 }

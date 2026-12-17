@@ -6,14 +6,14 @@
 // changes both, and is remembered (`state/visual`).
 
 import { Scroll, signal, Text, View } from "nsh";
-import { Button, MenuSeparator } from "nsh/base";
+import { Button, MenuItem, MenuSeparator } from "nsh/base";
 import { phoneLayout, touchTarget } from "../layout";
 import { t } from "../../i18n";
 import { regionItem } from "../ui/regions";
 import { effectLabel, lightEffect, lightName, lightRandom, setLight } from "../../state/visual";
 import { focusRing, Hint, LAYER, popupSurface, terminal } from "../ui/controls";
 import { Icon, iconMotion } from "../ui/icons";
-import { AppMenu, AppMenuItem, menuRow } from "../ui/app-menu";
+import { AppMenu, menuRow } from "../ui/app-menu";
 import { TOOLBAR_EFFECTS } from "../ui/toolbar-fx";
 
 // A row's height (`menuItem`'s h-8) and the list's (`max-h-72`).
@@ -36,7 +36,7 @@ export function LightMenu(props: { placement: "top" | "bottom"; size?: number })
   const rows = () => (
     <Each of={TOOLBAR_EFFECTS} key={(e) => e}>
       {(effect) => (
-        <AppMenuItem
+        <MenuItem
           role="menuitemradio"
           checked={!lightRandom() && lightEffect() === effect()}
           onSelect={() => setLight(effect())}
@@ -55,7 +55,7 @@ export function LightMenu(props: { placement: "top" | "bottom"; size?: number })
           <If when={!terminal && lightRandom() && lightEffect() === effect()}>
             <Icon name="shuffle" size={12} color="muted-foreground" />
           </If>
-        </AppMenuItem>
+        </MenuItem>
       )}
     </Each>
   );
@@ -68,10 +68,8 @@ export function LightMenu(props: { placement: "top" | "bottom"; size?: number })
       align="end"
       offset={6}
       popupClass={`w-52 ${popupSurface}`}
-      trigger={(drawer) => (
+      trigger={(
         <Button
-          onPress={drawer?.onPress}
-          accessibilityState={drawer?.accessibilityState}
           ref={regionItem()}
           accessibilityLabel={label()}
           selected={open()}
@@ -104,7 +102,7 @@ export function LightMenu(props: { placement: "top" | "bottom"; size?: number })
         </Button>
       )}
     >
-      <AppMenuItem
+      <MenuItem
         role="menuitemradio"
         checked={lightRandom()}
         onSelect={() => setLight("random")}
@@ -121,7 +119,7 @@ export function LightMenu(props: { placement: "top" | "bottom"; size?: number })
         <If when={!terminal && lightRandom()}>
           <Icon name="check" size={12} color="foreground" />
         </If>
-      </AppMenuItem>
+      </MenuItem>
       {/* Random apart from the effects, above a line; the effects scroll
           under it when they are taller than the window allows. */}
       <MenuSeparator class={terminal ? "hidden" : "-mx-1 my-1 h-px bg-border"} />

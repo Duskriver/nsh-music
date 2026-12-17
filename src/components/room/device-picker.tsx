@@ -1,4 +1,4 @@
-import { platform, safeArea, Scroll, signal, Text, View, windowSize } from "nsh";
+import { safeArea, Scroll, signal, Text, View, windowSize } from "nsh";
 import type { RoomDevice } from "nsh-music/native";
 import { t } from "../../i18n";
 import { roomDevices, roomEnabled, setRoomDeviceVolume } from "../../state/room";
@@ -18,9 +18,7 @@ function PlaybackDevices() {
       pressed={open()} expanded={open()} onPress={onPress} />
   );
 
-  // On macOS Tab can leave a popover for the main window between sliders.
-  // A dialog keeps keyboard navigation in the list, as it does in a terminal.
-  if (terminal || platform.os === "macos") {
+  if (terminal) {
     return (
       <>
         {trigger(() => open.set(true))}

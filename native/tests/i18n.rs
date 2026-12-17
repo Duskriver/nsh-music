@@ -1,7 +1,4 @@
-//! Verifies `locales/*.yml`, generated TypeScript declarations in
-//! `src/i18n/translations.generated.ts`, and `t(...)` usage across `App.tsx`
-//! and `src/`. Pure stdlib so `cargo test` and `nsh test` run it with no
-//! extra dependencies.
+//! Check locale parity and unused keys. NSH generates and checks the TypeScript declarations.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -231,7 +228,7 @@ fn extract_template_prefixes(text: &str) -> Vec<String> {
 }
 
 #[test]
-fn locales_generated_types_and_usages_are_consistent() {
+fn locales_and_usages_are_consistent() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .expect("native crate lives under the repository root");
@@ -253,38 +250,14 @@ fn locales_generated_types_and_usages_are_consistent() {
         assert!(en.contains_key(key), "zh has extra key {key:?} missing from en");
     }
 
-    let generated = fs::read_to_string(root.join("src/i18n/translations.generated.ts")).unwrap();
-    for (key, value) in &en {
-        let line_prefix = format!("\"{key}\":");
-        assert!(
-            generated.contains(&line_prefix),
-            "translations.generated.ts is missing key {key:?}"
-        );
-        for param in extract_params(value) {
-            let needle = format!("{param}: string | number");
-            let line = generated
-                .lines()
-                .find(|l| l.trim_start().starts_with(&line_prefix))
-                .unwrap();
-            assert!(
-                line.contains(&needle),
-                "translations.generated.ts line for {key:?} missing param {param:?}"
-            );
-        }
-    }
-
     let mut files = vec![root.join("App.tsx")];
     collect_ts_files(&root.join("src"), &mut files);
     let wrapper = root.join("src/i18n/index.ts");
-    let generated_path = root.join("src/i18n/translations.generated.ts");
 
     let mut used_literals = BTreeSet::new();
     let mut template_prefixes = BTreeSet::new();
 
     for file in files {
-        if file == generated_path {
-            continue;
-        }
         let name = file.file_name().and_then(|s| s.to_str()).unwrap_or("");
         if name.ends_with(".test.ts") || name.ends_with(".test.tsx") {
             continue;
