@@ -116,16 +116,20 @@ const STROKE = 1.5;
 
 const SVG = "data:image/svg+xml,";
 
+/** The native tab bar accepts an SVG document and applies its own tint. */
+export function iconSvg(name: IconName): string {
+  return decodeURIComponent(GLYPHS[name].slice(SVG.length));
+}
+
 /** A glyph's SVG split around its drawing: `[open, body, close]`. */
-function split(uri: string): [string, string, string] {
-  const svg = decodeURIComponent(uri.slice(SVG.length));
+function split(svg: string): [string, string, string] {
   const open = svg.indexOf(">") + 1;
   const close = svg.lastIndexOf("</");
   return [svg.slice(0, open), svg.slice(open, close), svg.slice(close)];
 }
 
 /** The inside of `name`'s SVG (24×24, in `currentColor`). */
-const bodyOf = (name: IconName) => split(GLYPHS[name])[1];
+const bodyOf = (name: IconName) => split(iconSvg(name))[1];
 
 /** The speaker alone: the first frame of the volume icons' morph. */
 const speaker = () => bodyOf("volumeMute").match(/<path d='M6 15h-2[^>]*>/)?.[0] ?? bodyOf("volumeMute");
@@ -186,7 +190,7 @@ function glyphUri(name: IconName, t = 0): string {
   const key = `${name}|${q}`;
   let uri = URIS.get(key);
   if (!uri) {
-    const [open, body, close] = split(GLYPHS[name]);
+    const [open, body, close] = split(iconSvg(name));
     const svg = open + morph[0](body, q / STEPS) + close;
     uri = SVG + svg.replaceAll("%", "%25").replaceAll("<", "%3C").replaceAll(">", "%3E").replaceAll("#", "%23").replaceAll('"', "%22");
     URIS.set(key, uri);
@@ -245,9 +249,14 @@ const SWAP_OUT: MotionSpec = {
   duration: DURATION.base,
   easing: EASING.inOut,
 };
-/** NSH draws a blur but cannot animate one: it steps, this many times
- * through the swap (a few timeouts per swap, nothing at rest). */
-const BLUR_STEPS = 4;
+// The motion owns opacity and scale. A CSS transition interpolates the
+// single blur radius on each glyph, even between JavaScript frames.
+const BLURRED = `blur(${BLUR.small}px)`;
+const BLUR_TRANSITION = {
+  transitionProperty: "filter",
+  transitionDuration: DURATION.base,
+  transitionTimingFunction: "ease-in-out",
+} as const;
 /** The same glyph changing colour (the like heart turning red): the old
  * colour fades off the new one, like transitions.dev's 150ms colour fade. */
 const RECOLOR: MotionSpec = {
@@ -266,13 +275,8 @@ export function SwapIcon(props: IconProps) {
   const outgoing = lazyMotion();
   /** The glyph going: swapped out (`swap`, blurring) or a colour fading off. */
   const leaving = signal<{ name: IconName; hex: string; swap: boolean } | null>(null);
-  /** How far through the swap's blur: `BLUR_STEPS` at rest. */
-  const step = signal(BLUR_STEPS);
-  let timers: ReturnType<typeof setTimeout>[] = [];
-  const stopBlur = () => {
-    for (const timer of timers) clearTimeout(timer);
-    timers = [];
-  };
+  const starting = signal(false);
+  let frame: number | undefined;
   let name = untracked(() => props.name);
   let hex = untracked(() => colorOf(props));
   effect(() => {
@@ -295,40 +299,42 @@ export function SwapIcon(props: IconProps) {
     name = now;
     hex = color;
     untracked(() => {
-      stopBlur();
+      if (frame !== undefined) {
+        cancelAnimationFrame(frame);
+        frame = undefined;
+      }
       incoming.stop();
       outgoing.stop();
       if (reduceMotion()) {
         batch(() => {
           leaving.set(null);
-          step.set(BLUR_STEPS);
+          starting.set(false);
         });
         incoming.reset();
         return;
       }
       batch(() => {
         leaving.set(was);
-        step.set(0);
+        starting.set(true);
       });
       void incoming.play(SWAP_IN);
       void outgoing.play(SWAP_OUT).then(({ finished }) => finished && leaving.set(null));
-      for (let i = 1; i <= BLUR_STEPS; i++) {
-        timers.push(setTimeout(() => step.set(i), (DURATION.base * i) / BLUR_STEPS));
-      }
+      // Commit both initial filters before changing their targets.
+      frame = requestAnimationFrame(() => {
+        frame = undefined;
+        starting.set(false);
+      });
     });
   });
   cleanup(() => {
-    stopBlur();
+    if (frame !== undefined) cancelAnimationFrame(frame);
     incoming.stop();
     outgoing.stop();
   });
   const size = () => props.size ?? 24;
-  const blur = (amount: number) => (amount > 0 ? `blur(${amount.toFixed(2)}px)` : undefined);
   const incomingStyle = () => {
-    const motionStyle = incoming.style;
-    const filter = blur(BLUR.small * (1 - step() / BLUR_STEPS));
-    if (!motionStyle && !filter) return undefined;
-    return filter ? { ...motionStyle, filter } : motionStyle;
+    if (!leaving()?.swap) return incoming.style;
+    return starting() ? { ...incoming.style, filter: BLURRED } : { ...incoming.style, ...BLUR_TRANSITION };
   };
   return (
     <View class="items-center justify-center" style={{ width: size(), height: size() }}>
@@ -339,7 +345,7 @@ export function SwapIcon(props: IconProps) {
         {(was) => (
           <View
             class="absolute inset-0 items-center justify-center"
-            style={was().swap ? { ...outgoing.style, filter: blur((BLUR.small * step()) / BLUR_STEPS) } : outgoing.style}
+            style={was().swap && !starting() ? { ...outgoing.style, ...BLUR_TRANSITION, filter: BLURRED } : outgoing.style}
           >
             <Icon name={was().name} size={size()} hex={was().hex} />
           </View>

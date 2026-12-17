@@ -141,9 +141,9 @@ test("mobile search clears the text and results from its 44pt clear button", asy
   expect(app.shows(row)).toBe(false);
 });
 
-test("Android tabs stay inside the safe area and switch between Explore, Search and Library", async () => {
+test("Mobile web tabs stay inside the safe area", async () => {
   const app = await open("../App.tsx", {
-    platform: "android",
+    platform: "web",
     width: 390,
     height: 780,
     storage: LAUNCHED,
@@ -152,27 +152,45 @@ test("Android tabs stay inside the safe area and switch between Explore, Search 
   });
   const explore = "role:tab[Explore]";
   const library = "role:tab[Library]";
-  const search = "role:tab[Search]";
   expect(app.accessibility(explore)?.selected).toBe(true);
   expect(app.layout(explore)!.x).toBeGreaterThanOrEqual(24);
   const last = app.layout(library)!;
   expect(last.x + last.width).toBeLessThanOrEqual(390 - 32);
   expect(last.y + last.height).toBeLessThanOrEqual(780 - 32);
+});
 
-  await app.press(search);
+test("Android native tabs switch between Explore, Search and Library and follow Back", async () => {
+  const app = await open("../App.tsx", {
+    platform: "android",
+    width: 390,
+    height: 780,
+    storage: LAUNCHED,
+    safeArea: { top: 24, right: 32, bottom: 32, left: 24 },
+    host: { params: { backend: "demo" } },
+  });
+  const bar = "id:phone-tabs";
+  const props = () => app.nativeProps(bar)!.props as {
+    items: { title: string; svg: string }[];
+    selectedIndex: number;
+  };
+  expect(app.nativeProps(bar)?.name).toBe("nsh/tab-bar");
+  expect(props().items.map((item) => item.title)).toEqual(["Explore", "Search", "Library"]);
+  expect(props().items.every((item) => item.svg.startsWith("<svg"))).toBe(true);
+  expect(props().selectedIndex).toBe(0);
+  await app.nativeEvent(bar, "change", 1);
   await app.waitFor("label:Search music");
-  expect(app.accessibility(search)?.selected).toBe(true);
-  await app.press(library);
-  expect(app.accessibility(library)?.selected).toBe(true);
+  expect(props().selectedIndex).toBe(1);
+  await app.nativeEvent(bar, "change", 2);
+  expect(props().selectedIndex).toBe(2);
   await app.waitFor("Late Trains");
   await app.press("role:button[Late Trains]");
   await app.waitFor("For the last ride home.");
   await app.back();
   await app.waitFor("Late Trains");
-  expect(app.accessibility(library)?.selected).toBe(true);
+  expect(props().selectedIndex).toBe(2);
   // Pressing back at a non-Explore tab root returns to Explore.
   await app.back();
-  expect(app.accessibility(explore)?.selected).toBe(true);
+  expect(props().selectedIndex).toBe(0);
 });
 
 test("Android mini player keeps track and transport presses separate", async () => {

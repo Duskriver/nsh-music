@@ -1,14 +1,14 @@
 // The phone's shell: full-screen pages in the navigation stack, the mini
-// player, and bottom tabs for Explore, Search and Library. iOS uses its system tab bar;
-// Android and mobile web use `AppTabs`.
+// player, and bottom tabs for Explore, Search and Library. iOS and Android use their system bars.
+// Mobile web uses `AppTabs`.
 
 import { cleanup, effect, platform, Text, View } from "nsh";
 import { Tab, Tabs } from "nsh/base";
 import { t } from "../i18n";
-import { BackHandler, TabBar } from "nsh/mobile";
+import { BackHandler, Icon as TabIcon, TabBar } from "nsh/mobile";
 import { MiniPlayer } from "../components/player/player-bar";
 import { focusRing, LAYER } from "../components/ui/controls";
-import { Icon, type IconName } from "../components/ui/icons";
+import { Icon, iconSvg, type IconName } from "../components/ui/icons";
 import { selectionHaptic } from "../platform/haptics";
 import { canBack, currentRoot, HOME, LIBRARY, SEARCH, switchRoot, type Route } from "../state/nav";
 import { MainStack } from "./main";
@@ -29,7 +29,7 @@ function choose(root: Route) {
   switchRoot(root);
 }
 
-/** The app's tabs on Android and the web. */
+/** The tabs on mobile web. */
 function AppTabs() {
   return (
     <Tabs
@@ -75,9 +75,15 @@ export function PhoneShell(props: { onTabHeight: (height: number) => void }) {
       <MainStack />
       <MiniPlayer />
       <View class="shrink-0" onLayout={(e) => props.onTabHeight(e.bounds.size.height)}>
-        <If when={platform.os === "ios"} else={<AppTabs />}>
+        <If when={platform.os === "ios" || platform.os === "android"} else={<AppTabs />}>
           <TabBar
-            items={tabs().map((tab) => ({ title: tab.label, icon: tab.symbol }))}
+            testID="phone-tabs"
+            // Reserve the Material minimum until the native bar reports its height and insets.
+            class={platform.os === "android" ? "min-h-16 bg-player" : undefined}
+            items={tabs().map((tab) => ({
+              title: tab.label,
+              icon: platform.os === "android" ? <TabIcon svg={iconSvg(tab.icon)} /> : tab.symbol,
+            }))}
             selectedIndex={tabs().findIndex((tab) => tab.root === selectedTab())}
             onChange={({ index }) => {
               const tab = tabs()[index];

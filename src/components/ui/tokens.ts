@@ -55,8 +55,7 @@ export const SCALE = {
   swap: 0.25,
 } as const;
 
-/** Blurs, points (transitions.dev's blur tokens). NSH draws `filter:
- * blur()` but cannot transition it: motion steps it (see `SwapIcon`). */
+/** Blur radii in points, interpolated by a filter transition. */
 export const BLUR = {
   /** An icon swapping. */
   small: 2,
