@@ -54,8 +54,11 @@ url = "2"
 percent-encoding = "2.3"
 qrcode = { version = "0.15", default-features = false, features = ["svg"] }
 tempfile = "3"
-rodio = { version = "0.23", default-features = false, features = ["playback", "mp3", "flac", "vorbis", "wav", "symphonia-aac", "symphonia-isomp4"] }
+rodio = { version = "0.23", default-features = false, features = ["mp3", "flac", "vorbis", "wav", "symphonia-aac", "symphonia-isomp4"] }
 
+# The Linux host that only describes an Android package needs the exports,
+# codecs and mixer, but never opens a device. All runtime builds keep CPAL.
+[target.'cfg(not(nsh_music_describe))'.dependencies]
 # Keep the Android fallback on the default media route, without CPAL's
 # realtime feature (which requests AAudio low latency).
 cpal = "0.18"
@@ -100,6 +103,9 @@ core-foundation = "0.10"
 objc2 = "0.6"
 objc2-ui-kit = { version = "0.3", default-features = false, features = ["std", "UIApplication", "UIResponder"] }
 dispatch2 = "0.3"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(nsh_music_describe)"] }
 
 [dev-dependencies]
 nsh-engine = "0.10"

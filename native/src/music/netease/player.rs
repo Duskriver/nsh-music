@@ -14,6 +14,7 @@ use std::{
 };
 
 use log::warn;
+#[cfg(not(nsh_music_describe))]
 use cpal::{FromSample, SizedSample, traits::{DeviceTrait, HostTrait, StreamTrait}};
 use rodio::{Decoder, Player as RodioPlayer, Source, source::SeekError};
 
@@ -69,6 +70,7 @@ const POSITION_DRIFT_MS: f64 = 350.0;
 
 const NO_PENDING_SEEK: u64 = u64::MAX;
 const PRESENTATION_HISTORY: usize = 1024;
+#[cfg(any(not(nsh_music_describe), test))]
 const MAX_OUTPUT_DELAY_US: u64 = 500_000;
 
 #[derive(Clone, Copy)]
@@ -476,6 +478,7 @@ impl<S: Source<Item = f32>> Iterator for MeteredSource<S> {
 #[cfg(any(target_os = "android", test))]
 mod android_output;
 
+#[cfg(not(nsh_music_describe))]
 enum OutputStream {
     Cpal(cpal::Stream),
     #[cfg(target_os = "android")]
@@ -483,6 +486,7 @@ enum OutputStream {
 }
 
 struct StreamState {
+    #[cfg(not(nsh_music_describe))]
     _stream: OutputStream,
     player: RodioPlayer,
     timing: Arc<OutputTiming>,
@@ -493,6 +497,14 @@ struct OutputTiming {
     delay_us: AtomicU64,
 }
 
+#[cfg(nsh_music_describe)]
+impl StreamState {
+    fn open() -> Option<Self> {
+        None
+    }
+}
+
+#[cfg(not(nsh_music_describe))]
 impl StreamState {
     fn open() -> Option<Self> {
         let host = cpal::default_host();
@@ -567,6 +579,7 @@ impl StreamState {
     }
 }
 
+#[cfg(not(nsh_music_describe))]
 struct OutputRenderer {
     config: cpal::StreamConfig,
     samples: rodio::mixer::MixerSource,
@@ -574,6 +587,7 @@ struct OutputRenderer {
     next_frame_us: Option<u64>,
 }
 
+#[cfg(not(nsh_music_describe))]
 impl OutputRenderer {
     fn open_cpal(self, device: &cpal::Device, format: cpal::SampleFormat) -> Option<OutputStream> {
         macro_rules! formats {
@@ -647,6 +661,7 @@ impl OutputRenderer {
     }
 }
 
+#[cfg(any(not(nsh_music_describe), test))]
 fn presentation_time_us(predicted: Option<u64>, observed: u64) -> u64 {
     match predicted {
         Some(expected) if expected.abs_diff(observed) <= 4_000 => {
@@ -657,6 +672,7 @@ fn presentation_time_us(predicted: Option<u64>, observed: u64) -> u64 {
     }
 }
 
+#[cfg(any(not(nsh_music_describe), test))]
 pub(super) fn measured_delay_us(observed: u64, previous: u64, buffer: u64) -> u64 {
     // Some backends report no playback timestamp during startup or after an
     // underrun. Use the last valid measurement, with one buffer as the initial estimate.
@@ -2055,6 +2071,7 @@ pub(crate) fn test_presentation_positions(delay_us: u64) -> (u64, u64) {
 mod tests {
     use super::*;
 
+    #[cfg(not(nsh_music_describe))]
     #[test]
     fn deep_buffer_render_keeps_stereo_samples_and_schedules_them_at_the_output() {
         let channels = NonZeroU16::new(2).unwrap();

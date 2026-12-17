@@ -263,9 +263,8 @@ jobs:
           sdkmanager=$(find "$ANDROID_HOME/cmdline-tools" -path '*/bin/sdkmanager' -type f | sort -V | tail -n 1)
           [ -n "$sdkmanager" ] || { echo '::error::Android SDK command-line tools are missing'; exit 1; }
           "$sdkmanager" --sdk_root="$ANDROID_HOME" 'platforms;android-36' 'build-tools;36.0.0' 'ndk;28.2.13676358'
-      # NSH first links the app's Rust modules on the Linux host to describe their exports.
-      - name: Install clang and ALSA for the Linux build host
-        run: sudo apt-get update && sudo apt-get install -y clang libclang-dev libasound2-dev
+      - name: Install clang for the Linux build host
+        run: sudo apt-get update && sudo apt-get install -y clang libclang-dev
       - name: Read locked NSH version
         id: nsh-version
         run: |
@@ -279,6 +278,9 @@ jobs:
           components: android
       - name: Build and verify the signed Android APK
         env:
+          # NSH describes exports on the Linux runner before cross-compiling.
+          # Only that host skips the audio device. The Android ABIs keep CPAL.
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "--cfg nsh_music_describe"
           ANDROID_KEYSTORE: ${{ secrets.ANDROID_RELEASE_KEYSTORE }}
           NSH_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_RELEASE_KEYSTORE_PASSWORD }}
         run: |
