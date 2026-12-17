@@ -4,7 +4,7 @@
 // With none, the cover can keep their place (`cover`).
 
 import { cleanup, computed, effect, lifecycle, List, type ListRef, reduceMotion, signal, Text, untracked, View } from "nsh";
-import { WakeLock } from "nsh-wake-lock";
+import * as Native from "nsh-music/native";
 import { announce } from "../../state/feedback";
 import { lyricsShown, nowPlayingOpen } from "../../state/overlays";
 import { t } from "../../i18n";
@@ -119,9 +119,10 @@ function watchDisplay() {
       announce(t("player.actions.unavailable"));
     };
     void (async () => {
-      const guard = await new WakeLock().acquire({ display: true, reason: "nsh-music lyrics" });
-      if (cancelled) guard.release();
-      else release = () => guard.release();
+      if (Native.Version.api() < 5) return failed();
+      const guard = await Native.LyricsDisplay.acquire();
+      if (cancelled) guard.dispose();
+      else release = () => guard.dispose();
     })().catch(() => { if (!cancelled) failed(); });
     cleanup(() => {
       cancelled = true;
