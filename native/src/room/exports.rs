@@ -161,7 +161,7 @@ impl MusicRoom {
             let guard = cancel.clone().drop_guard();
             let port =
                 server::start(Arc::clone(&group)).map_err(|err| format!("ROOM_LISTEN: {err}"))?;
-            discovery::start(Arc::clone(&group), port)?;
+            discovery::start(Arc::clone(&group), port);
             let (reply, answer) = oneshot::channel();
             session.send_room(PlayerRequest::Enable {
                 group: Arc::clone(&group),

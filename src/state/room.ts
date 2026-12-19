@@ -75,7 +75,7 @@ async function restorePreferences(connection: RoomHandle): Promise<void> {
   ]);
   if (handle !== connection) return;
   if (!offsetEdited) applyLatency(saved === null ? 0 : Number(saved));
-  if (!enabledEdited && enabled === "1" && !roomEnabled()) await setRoomEnabled(true);
+  if (!enabledEdited && enabled === "1" && !roomEnabled()) await enableRoom(connection, true);
 }
 
 export async function setRoomEnabled(enabled: boolean): Promise<void> {
@@ -93,19 +93,38 @@ export async function setRoomEnabled(enabled: boolean): Promise<void> {
     return;
   }
 
+  await enableRoom(connection, false);
+}
+
+async function enableRoom(connection: RoomHandle, restoring: boolean): Promise<void> {
   starting.set(true);
+  startupError.set(null);
   try {
-    connection.enabling ??= connection.controller.enable().finally(() => { connection.enabling = undefined; });
+    connection.enabling ??= startController(connection, restoring).finally(() => { connection.enabling = undefined; });
     const enabledState = await connection.enabling;
     if (handle !== connection) return;
     state.set(enabledState);
-    await Storage.setItem(ENABLED_KEY, "1").catch(() => {});
+    if (!restoring) await Storage.setItem(ENABLED_KEY, "1").catch(() => {});
   } catch (error) {
     if (handle !== connection) return;
+    // A temporary listener/player failure must not erase the user's preference.
     startupError.set(errorMessage(error));
-    await Storage.setItem(ENABLED_KEY, "0").catch(() => {});
   } finally {
     if (handle === connection) starting.set(false);
+  }
+}
+
+async function startController(connection: RoomHandle, restoring: boolean): Promise<RoomState> {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await connection.controller.enable();
+    } catch (error) {
+      if (!restoring || attempt >= 3 || !/ROOM_(LISTEN|PLAYER_UNAVAILABLE|BUSY|DISCOVERY):/.test(errorMessage(error))) {
+        throw error;
+      }
+      await new Promise<void>((resolve) => setTimeout(resolve, 500 * 2 ** attempt));
+      if (runtime.__nshMusicRoom !== connection) throw error;
+    }
   }
 }
 

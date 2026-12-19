@@ -30,6 +30,7 @@ pub(crate) struct Backend {
     bridge: GlobalRef,
     id: i64,
     last: Player,
+    room: (bool, bool),
 }
 
 impl Backend {
@@ -76,6 +77,7 @@ impl Backend {
                     bridge,
                     id,
                     last: Player::default(),
+                    room: (false, false),
                 })
             }
             Err(error) => {
@@ -127,6 +129,21 @@ impl Backend {
         });
         if result.is_ok() {
             self.last = player.clone();
+        }
+    }
+
+    // Driven by the native room, even when the activity and TSX are suspended.
+    pub(crate) fn set_room(&mut self, enabled: bool, connected: bool) {
+        if self.room == (enabled, connected) {
+            return;
+        }
+        if self.call(|env, bridge| {
+            env.call_method(bridge.as_obj(), "setRoom", "(ZZ)V", &[
+                JValue::Bool(enabled.into()), JValue::Bool(connected.into()),
+            ])?;
+            Ok(())
+        }).is_ok() {
+            self.room = (enabled, connected);
         }
     }
 

@@ -132,6 +132,17 @@ test("keyboard adjusts individual devices and returns to the player", async () =
   expect(app.accessibility(kitchenVolume)?.value).toBe("1");
 });
 
+test("Android restores grouping after a transient listener failure without another toggle", async () => {
+  const app = await open("./fixtures/music-room.tsx", {
+    platform: "android", width: 390, height: 844, storage: { ...launched, "room:enabled": "1" },
+    host: { params: { backend: "demo", failFirstEnable: true } },
+  });
+  await app.waitFor("id:mini-player >> " + selector);
+  expect(app.storage()["room:enabled"]).toBe("1");
+  await app.press(selector);
+  await app.waitFor(officeVolume);
+});
+
 test("phone volume sliders mute a single device and restore previously disabled output", async () => {
   const app = await open("./fixtures/music-room.tsx", {
     platform: "android", width: 390, height: 844, storage: { ...launched, "room:enabled": "1" },

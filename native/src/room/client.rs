@@ -215,16 +215,18 @@ pub(crate) async fn run_link(
             let Message::Hello(remote) = link.recv().await? else {
                 return None;
             };
-            let direction_ok = match expected_id {
-                Some(id) => remote.device.id == id && group.key.id.as_str() < id,
-                None => remote.device.id < group.key.id,
-            };
-            if !direction_ok {
+            // A one-sided discovery may reverse the usual dialing order.
+            // Group::join still rejects self-links and duplicate peer IDs.
+            if expected_id.is_some_and(|id| remote.device.id != id) {
                 return None;
             }
             group.join(remote, address, token)
         };
-        let Ok(Some(peer)) = time::timeout(Duration::from_secs(3), exchange).await else {
+        let handshake = tokio::select! {
+            _ = stop.cancelled() => return None,
+            result = time::timeout(Duration::from_secs(3), exchange) => result,
+        };
+        let Ok(Some(peer)) = handshake else {
             return None;
         };
         let mut replica = group.replica.subscribe();
@@ -303,8 +305,9 @@ pub(crate) async fn run_link(
         }
         Some(())
     };
+    // A DNS record expiring or gaining another address does not mean the
+    // connected peer went away. Let the live socket and heartbeat decide.
     tokio::select! {
-        _ = stop.cancelled() => {}
         _ = group.closed.cancelled() => {}
         _ = run => {}
     }

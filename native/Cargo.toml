@@ -6,9 +6,9 @@ publish = false
 
 # The NSH Android development host takes its manifest entries from crate metadata.
 [package.metadata.nsh.android]
-permissions = ["FOREGROUND_SERVICE", "FOREGROUND_SERVICE_MEDIA_PLAYBACK", "WAKE_LOCK", "REQUEST_INSTALL_PACKAGES", "CHANGE_WIFI_MULTICAST_STATE"]
+permissions = ["FOREGROUND_SERVICE", "FOREGROUND_SERVICE_MEDIA_PLAYBACK", "FOREGROUND_SERVICE_CONNECTED_DEVICE", "WAKE_LOCK", "REQUEST_INSTALL_PACKAGES", "CHANGE_WIFI_MULTICAST_STATE"]
 application = [
-    '<service android:name="io.github.duskriver.nshmusic.PlaybackService" android:exported="false" android:foregroundServiceType="mediaPlayback" />',
+    '<service android:name="io.github.duskriver.nshmusic.PlaybackService" android:exported="false" android:foregroundServiceType="mediaPlayback|connectedDevice" />',
     '<receiver android:name="io.github.duskriver.nshmusic.PlaybackWidget" android:exported="false"><intent-filter><action android:name="android.appwidget.action.APPWIDGET_UPDATE" /></intent-filter><meta-data android:name="android.appwidget.provider" android:resource="@xml/music_widget" /></receiver>',
 ]
 
@@ -21,7 +21,7 @@ application = [
 # Linked as a path nshm (`nsh.json` `"dependencies"`) with per-target filtering,
 # so `nsh-core` uses a crates.io version requirement that `nsh` patches to match
 # whichever CLI (release, nightly, or local checkout) is building the app.
-nsh-core = "0.10"
+nsh-core = "0.10.1"
 zeroize = "1"
 log = "0.4"
 serde = { version = "1", features = ["derive", "rc"] }
@@ -69,7 +69,7 @@ cpal = "0.18"
 dirs = "7"
 
 [target.'cfg(target_os = "android")'.dependencies]
-nsh-android = { package = "nsh-platform-android", version = "0.10", default-features = false }
+nsh-android = { package = "nsh-platform-android", version = "0.10.1", default-features = false }
 jni = "0.21"
 ndk = { version = "0.9", default-features = false, features = ["audio"] }
 ndk-context = "0.1"
@@ -108,8 +108,8 @@ dispatch2 = "0.3"
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(nsh_music_describe)"] }
 
 [dev-dependencies]
-nsh-engine = "0.10"
-nsh-testing = "0.10"
+nsh-engine = "0.10.1"
+nsh-testing = "0.10.1"
 
 [profile.release]
 opt-level = "z"

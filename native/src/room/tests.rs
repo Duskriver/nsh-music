@@ -288,6 +288,63 @@ fn identity_is_stable_across_controllers_and_first_writes() {
 }
 
 #[tokio::test]
+async fn one_sided_discovery_can_connect_from_the_larger_id_and_survive_mdns_loss() {
+    let a = Node::new(A, CacheStore::open_in_memory());
+    let b = Node::new(B, CacheStore::open_in_memory());
+    let stop = b.group.closed.child_token();
+    tokio::spawn(discovery::reconnect(
+        b.group.clone(),
+        b.port,
+        A.into(),
+        vec![SocketAddr::from((Ipv4Addr::LOCALHOST, a.port))],
+        stop.clone(),
+    ));
+    a.devices(2).await;
+    b.devices(2).await;
+    stop.cancel(); // mDNS record expired, but the TCP session is still healthy.
+    let id = a.group.select(true, 0);
+    a.group.ready(&id, media(42), None);
+    b.track(42).await;
+    assert_eq!(b.group.coordinator(), A);
+    a.group.closed.cancel();
+    b.devices(1).await;
+}
+
+#[tokio::test]
+async fn both_dialers_recover_after_a_peer_restarts_with_a_new_port() {
+    let a = Node::new(A, CacheStore::open_in_memory());
+    let b = Node::new(B, CacheStore::open_in_memory());
+    let reverse = |peer: &Node| {
+        tokio::spawn(discovery::reconnect(
+            a.group.clone(),
+            a.port,
+            B.into(),
+            vec![SocketAddr::from((Ipv4Addr::LOCALHOST, peer.port))],
+            a.group.closed.child_token(),
+        ))
+    };
+    let first = reverse(&b);
+    a.devices(2).await;
+    b.group.closed.cancel();
+    a.devices(1).await;
+    first.abort();
+    let b = Node::new(B, CacheStore::open_in_memory());
+    reverse(&b);
+    tokio::spawn(discovery::reconnect(
+        b.group.clone(),
+        b.port,
+        A.into(),
+        vec![SocketAddr::from((Ipv4Addr::LOCALHOST, a.port))],
+        b.group.closed.child_token(),
+    ));
+    b.devices(2).await;
+    a.devices(2).await;
+    sleep(Duration::from_millis(1700)).await;
+    assert_eq!(a.group.state.borrow().devices.len(), 2);
+    assert_eq!(b.group.state.borrow().devices.len(), 2);
+}
+
+#[tokio::test]
 async fn automatic_links_elect_and_re_elect_without_resetting_playback() {
     let a = Node::new(A, CacheStore::open_in_memory());
     let b = Node::new(B, CacheStore::open_in_memory());
@@ -885,8 +942,8 @@ fn music_room_native_exports_match_the_peer_api() {
 async fn real_mdns_advertises_and_discovers_two_devices() {
     let a = Node::new(A, CacheStore::open_in_memory());
     let b = Node::new(B, CacheStore::open_in_memory());
-    discovery::start(Arc::clone(&a.group), a.port).unwrap();
-    discovery::start(Arc::clone(&b.group), b.port).unwrap();
+    discovery::start(Arc::clone(&a.group), a.port);
+    discovery::start(Arc::clone(&b.group), b.port);
     a.devices(2).await;
     b.devices(2).await;
     b.group.rename("Renamed device".into());

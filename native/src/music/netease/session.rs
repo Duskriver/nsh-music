@@ -1238,6 +1238,10 @@ impl NetEaseRunner {
 
     fn stop_room(&mut self) {
         if let Some(room) = self.room.take() {
+            #[cfg(target_os = "android")]
+            if let Some(media) = &mut self.media {
+                media.set_room(false, false);
+            }
             room.group.metrics.send_replace(None);
             if room.follows_remote() {
                 self.clear_followed_track();
@@ -1277,6 +1281,10 @@ impl NetEaseRunner {
             return;
         }
         let group = Arc::clone(&room.group);
+        #[cfg(target_os = "android")]
+        if let Some(media) = &mut self.media {
+            media.set_room(true, group.state.borrow().devices.len() > 1);
+        }
         let mut output = group.settings();
         output.enabled &= !room.device_paused;
         if output.enabled && output.volume > 0.0 {

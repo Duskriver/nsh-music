@@ -1,6 +1,7 @@
 package io.github.duskriver.nshmusic;
 
 import android.app.Activity;
+import android.app.Application;
 import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
@@ -20,6 +21,7 @@ import android.media.MediaMetadata;
 import android.media.session.MediaSession;
 import android.media.session.PlaybackState;
 import android.os.Build;
+import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
@@ -115,6 +117,20 @@ final class MediaBridge {
     private boolean focusInterrupted;
     private boolean resumeOnFocusGain;
     private boolean visible;
+    private boolean roomEnabled, roomConnected;
+
+    // A background launch may have been refused while restoring preferences.
+    private final Application.ActivityLifecycleCallbacks lifecycle = new Application.ActivityLifecycleCallbacks() {
+        @Override public void onActivityResumed(Activity activity) {
+            if (current == MediaBridge.this && roomEnabled && service == null) startForeground(0);
+        }
+        @Override public void onActivityCreated(Activity activity, Bundle saved) {}
+        @Override public void onActivityStarted(Activity activity) {}
+        @Override public void onActivityPaused(Activity activity) {}
+        @Override public void onActivityStopped(Activity activity) {}
+        @Override public void onActivitySaveInstanceState(Activity activity, Bundle state) {}
+        @Override public void onActivityDestroyed(Activity activity) {}
+    };
 
     private String track = "", title = "", artist = "";
     private MediaMetadata metadata;
@@ -158,9 +174,32 @@ final class MediaBridge {
         });
     }
 
+    void setRoom(boolean enabled, boolean connected) {
+        main.post(() -> {
+            if (current != this) return;
+            if (enabled != roomEnabled) {
+                Application app = (Application) context.getApplicationContext();
+                if (enabled) app.registerActivityLifecycleCallbacks(lifecycle);
+                else app.unregisterActivityLifecycleCallbacks(lifecycle);
+            }
+            roomEnabled = enabled;
+            roomConnected = enabled && connected;
+            if (roomEnabled || ongoing()) {
+                if (service == null) startForeground(0);
+                else refreshForeground();
+            } else if (state == PlaybackState.STATE_NONE) {
+                hideControls();
+            } else {
+                stopForeground();
+                if (visible) showNotification();
+            }
+        });
+    }
+
     void setPlayback(int state, long position, boolean canPrevious, boolean canNext) {
         main.post(() -> {
             if (current != this) return;
+            boolean wasPlaying = ongoing();
             boolean refresh = metadataChanged || state != this.state
                     || canPrevious != this.canPrevious || canNext != this.canNext;
             this.state = state;
@@ -175,7 +214,14 @@ final class MediaBridge {
             if (state == PlaybackState.STATE_NONE) {
                 resumeOnFocusGain = false;
                 releaseFocus();
-                hideControls();
+                if (!roomEnabled) hideControls();
+                else if (service != null && refresh) {
+                    if (session != null) {
+                        session.release();
+                        session = null;
+                    }
+                    refreshForeground();
+                }
                 return;
             }
             if (!ongoing() && !visible) return;
@@ -197,8 +243,11 @@ final class MediaBridge {
             if (ongoing() && service == null) {
                 startForeground(0);
             } else if (refresh) {
-                if (!ongoing()) stopForeground();
-                showNotification();
+                if (roomEnabled && service != null && wasPlaying != ongoing()) refreshForeground();
+                else {
+                    if (!ongoing() && !roomEnabled) stopForeground();
+                    showNotification();
+                }
             }
         });
     }
@@ -396,7 +445,7 @@ final class MediaBridge {
         if (command == DISMISS) {
             resumeOnFocusGain = false;
             releaseFocus();
-            if (!ongoing()) hideControls();
+            if (!ongoing() && !roomEnabled) hideControls();
         } else if (command == PAUSE) {
             resumeOnFocusGain = false;
             send(PAUSE, 0);
@@ -419,7 +468,7 @@ final class MediaBridge {
             startPending = true;
         } catch (IllegalStateException | SecurityException error) {
             Log.w(TAG, "Starting media playback service", error);
-            if (ongoing()) send(PAUSE, 0);
+            if (ongoing() && !roomEnabled) send(PAUSE, 0);
         }
     }
 
@@ -433,28 +482,38 @@ final class MediaBridge {
         startPending = false;
         if (session == null) makeSession();
         try {
-            started.promote(notification());
+            // A queued start can arrive after the switch was turned off.
+            started.promote(notification(), ongoing() || command != 0 || !roomEnabled,
+                    roomEnabled, roomConnected);
         } catch (IllegalStateException | SecurityException error) {
             Log.w(TAG, "Promoting media playback service", error);
             finishWaitingForForeground(false);
             started.stopSelf(startId);
-            if (ongoing()) send(PAUSE, 0);
+            if (ongoing() && !roomEnabled) send(PAUSE, 0);
             return;
         }
         service = started;
         visible = true;
         finishWaitingForForeground(true);
         if (command != 0) transport(command);
-        if (!ongoing()) {
+        if (!ongoing() && !roomEnabled) {
             // A resume command first goes through the Rust player. A no-op or
             // failed command must not hold foreground priority indefinitely.
             main.postDelayed(() -> {
-                if (service == started && !ongoing()) {
+                if (service == started && !ongoing() && !roomEnabled) {
                     stopForeground();
                     if (state == PlaybackState.STATE_NONE) hideControls();
                     else showNotification();
                 }
             }, command == 0 ? 0 : 3000);
+        }
+    }
+
+    private void refreshForeground() {
+        try {
+            service.promote(notification(), ongoing(), roomEnabled, roomConnected);
+        } catch (IllegalStateException | SecurityException error) {
+            Log.w(TAG, "Updating playback service", error);
         }
     }
 
@@ -469,6 +528,7 @@ final class MediaBridge {
         if (service == null) return;
         PlaybackService stopped = service;
         service = null;
+        stopped.releaseLock();
         stopped.stopForeground(Service.STOP_FOREGROUND_DETACH);
         stopped.stopSelf();
     }
@@ -502,8 +562,16 @@ final class MediaBridge {
                 .setContentText(artist)
                 .setContentIntent(openApp)
                 .setLargeIcon(cover)
-                .setOngoing(ongoing())
+                .setOngoing(ongoing() || roomEnabled)
                 .setDeleteIntent(actionIntent(DISMISS));
+        if (roomEnabled && state == PlaybackState.STATE_NONE) {
+            boolean zh = "zh".equals(context.getResources().getConfiguration().getLocales().get(0).getLanguage());
+            return builder.setContentTitle("nsh-music").setLargeIcon((Bitmap) null)
+                    .setContentText(roomConnected
+                            ? (zh ? "局域网同步已连接" : "LAN sync connected")
+                            : (zh ? "正在查找局域网设备" : "Looking for LAN devices"))
+                    .build();
+        }
         int[] indices = new int[3];
         int count = 0;
         if (canPrevious) {
@@ -533,6 +601,10 @@ final class MediaBridge {
 
     void close() {
         main.post(() -> {
+            if (roomEnabled) {
+                ((Application) context.getApplicationContext()).unregisterActivityLifecycleCallbacks(lifecycle);
+                roomEnabled = roomConnected = false;
+            }
             artworkWorker.shutdownNow();
             finishWaitingForForeground(false);
             releaseFocus();

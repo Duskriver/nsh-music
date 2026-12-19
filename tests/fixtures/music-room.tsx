@@ -14,6 +14,7 @@ let state: RoomState = { enabled: false, deviceId: "local", deviceName: "Laptop"
 let publish: ((state: RoomState) => void) | undefined;
 let publishMetrics: ((metrics: SyncMetrics | null) => void) | undefined;
 let latency = 0;
+let failFirstEnable = host.params.failFirstEnable === true;
 function update(next: Partial<RoomState>) {
   state = { ...state, ...next };
   publish?.(state);
@@ -33,6 +34,10 @@ function sync() {
 startMusicRoom({
   get state() { return state; },
   async enable() {
+    if (failFirstEnable) {
+      failFirstEnable = false;
+      throw new Error("ROOM_LISTEN: network not ready");
+    }
     update({ enabled: true, devices: devices.map((device) => device.deviceId === "local"
       ? { ...device, deviceName: state.deviceName } : device) });
     sync();

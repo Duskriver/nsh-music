@@ -31,61 +31,91 @@ impl Drop for Mdns {
     }
 }
 
-pub(crate) fn start(group: Arc<Group>, port: u16) -> Result<(), String> {
+pub(crate) fn start(group: Arc<Group>, port: u16) {
+    // Discovery can fail while Wi-Fi is coming up. Keep the listener, player
+    // and established links alive while recreating only the mDNS daemon.
+    tokio::spawn(async move {
+        let mut delay = 1;
+        while !group.closed.is_cancelled() {
+            let Err(error) = discover(&group, port, &mut delay).await else {
+                break;
+            };
+            log::warn!("LAN discovery: {error}");
+            group
+                .state
+                .send_modify(|state| state.error = Some(format!("ROOM_DISCOVERY: {error}")));
+            tokio::select! {
+                _ = group.closed.cancelled() => break,
+                _ = tokio::time::sleep(Duration::from_secs(delay)) => {}
+            }
+            delay = (delay * 2).min(30);
+        }
+    });
+}
+
+async fn discover(group: &Arc<Group>, port: u16, delay: &mut u64) -> Result<(), String> {
     let mdns = Mdns {
         #[cfg(target_os = "android")]
         _lock: crate::android::MulticastLock::acquire().map_err(|err| err.to_string())?,
         daemon: ServiceDaemon::new().map_err(|err| err.to_string())?,
     };
+    let daemon = &mdns.daemon;
     let mut name = group.name.subscribe();
-    let fullname = advertise(&mdns.daemon, &group.key.id, &name.borrow_and_update(), port)?;
-    let events = mdns
-        .daemon
-        .browse(SERVICE_TYPE)
-        .map_err(|err| err.to_string())?;
-    tokio::spawn(async move {
-        let mut peers = BTreeMap::<String, (Vec<SocketAddr>, CancellationToken)>::new();
-        loop {
-            tokio::select! {
-                _ = group.closed.cancelled() => break,
-                Ok(()) = name.changed() => {
-                    if let Err(error) = advertise(&mdns.daemon, &group.key.id, &name.borrow_and_update(), port) {
-                        group.state.send_modify(|state| state.error = Some(error));
-                    }
+    let fullname = advertise(daemon, &group.key.id, &name.borrow_and_update(), port)?;
+    let mut events = daemon.browse(SERVICE_TYPE).map_err(|err| err.to_string())?;
+    group
+        .state
+        .send_if_modified(|state| state.error.take().is_some());
+    let mut peers = BTreeMap::<String, (Vec<SocketAddr>, CancellationToken)>::new();
+    let scan = group.closed.child_token();
+    let _cancel = scan.clone().drop_guard();
+    // mDNS normally backs off for minutes. A phone may have missed all the
+    // initial queries while the Wi-Fi interface or multicast lock was settling.
+    let refresh = tokio::time::sleep(Duration::from_secs(10));
+    tokio::pin!(refresh);
+    loop {
+        tokio::select! {
+            _ = group.closed.cancelled() => break,
+            Ok(()) = name.changed() => {
+                advertise(daemon, &group.key.id, &name.borrow_and_update(), port)?;
+            }
+            _ = &mut refresh => {
+                *delay = 1;
+                if group.state.borrow().devices.len() == 1 {
+                    advertise(daemon, &group.key.id, &name.borrow_and_update(), port)?;
+                    // mdns-sd replaces the existing subscription for this type.
+                    events = daemon.browse(SERVICE_TYPE).map_err(|err| err.to_string())?;
                 }
-                event = events.recv_async() => match event {
-                    Ok(ServiceEvent::ServiceResolved(service)) => {
-                        let Some((id, addresses)) = endpoints(&service) else { continue };
-                        if id <= group.key.id { continue; }
-                        let fullname = service.get_fullname().to_owned();
-                        if peers.get(&fullname).is_some_and(|(known, _)| *known == addresses) { continue; }
-                        if let Some((_, previous)) = peers.remove(&fullname) {
-                            previous.cancel();
-                        } else if peers.len() >= MAX_DEVICES - 1 {
-                            continue;
-                        }
-                        let stop = group.closed.child_token();
-                        peers.insert(fullname, (addresses.clone(), stop.clone()));
-                        tokio::spawn(reconnect(Arc::clone(&group), port, id, addresses, stop));
+                refresh.as_mut().reset(tokio::time::Instant::now() + Duration::from_secs(20));
+            }
+            event = events.recv_async() => match event {
+                Ok(ServiceEvent::ServiceResolved(service)) => {
+                    let Some((id, addresses)) = endpoints(&service) else { continue };
+                    if id == group.key.id { continue; }
+                    let fullname = service.get_fullname().to_owned();
+                    if peers.get(&fullname).is_some_and(|(known, _)| *known == addresses) { continue; }
+                    if let Some((_, previous)) = peers.remove(&fullname) {
+                        previous.cancel();
+                    } else if peers.len() >= MAX_DEVICES - 1 {
+                        continue;
                     }
-                    Ok(ServiceEvent::ServiceRemoved(_, fullname)) => {
-                        if let Some((_, stop)) = peers.remove(&fullname) { stop.cancel(); }
-                    }
-                    Ok(ServiceEvent::SearchStopped(_)) | Err(_) => {
-                        group.state.send_modify(|state| state.error = Some("ROOM_DISCOVERY: 局域网发现已停止".into()));
-                        break;
-                    }
-                    _ => {}
+                    let stop = scan.child_token();
+                    peers.insert(fullname, (addresses.clone(), stop.clone()));
+                    tokio::spawn(reconnect(Arc::clone(group), port, id, addresses, stop));
                 }
+                Ok(ServiceEvent::ServiceRemoved(_, fullname)) => {
+                    if let Some((_, stop)) = peers.remove(&fullname) { stop.cancel(); }
+                }
+                Ok(ServiceEvent::SearchStopped(_)) | Err(_) => {
+                    return Err("局域网发现已停止".into());
+                }
+                _ => {}
             }
         }
-        for (_, stop) in peers.into_values() {
-            stop.cancel();
-        }
-        if let Ok(done) = mdns.daemon.unregister(&fullname) {
-            let _ = tokio::time::timeout(Duration::from_millis(300), done.recv_async()).await;
-        }
-    });
+    }
+    if let Ok(done) = daemon.unregister(&fullname) {
+        let _ = tokio::time::timeout(Duration::from_millis(300), done.recv_async()).await;
+    }
     Ok(())
 }
 
@@ -119,17 +149,36 @@ pub(super) async fn reconnect(
     addresses: Vec<SocketAddr>,
     stop: CancellationToken,
 ) {
-    let run = async {
-        loop {
-            for &address in &addresses {
-                if on_link(address.ip()) {
-                    dial(Arc::clone(&group), port, &id, address, &stop).await;
-                }
-            }
-            tokio::time::sleep(Duration::from_millis(600)).await;
+    let mut state = group.state.subscribe();
+    let missing =
+        |state: &super::RoomState| !state.devices.iter().any(|device| device.device_id == id);
+    // Give the smaller id the first attempt. If only the other device heard
+    // the advertisement, let it initiate instead of waiting forever.
+    let fallback = group.key.id > id;
+    loop {
+        tokio::select! {
+            _ = stop.cancelled() => return,
+            result = state.wait_for(missing) => if result.is_err() { return; },
         }
-    };
-    tokio::select! { _ = stop.cancelled() => {}, _ = run => {} }
+        if fallback {
+            tokio::select! {
+                _ = stop.cancelled() => return,
+                _ = tokio::time::sleep(Duration::from_millis(1500)) => {}
+            }
+        }
+        for &address in &addresses {
+            if stop.is_cancelled() || !missing(&state.borrow()) {
+                break;
+            }
+            if on_link(address.ip()) {
+                dial(Arc::clone(&group), port, &id, address, &stop).await;
+            }
+        }
+        tokio::select! {
+            _ = stop.cancelled() => return,
+            _ = tokio::time::sleep(Duration::from_millis(600)) => {}
+        }
+    }
 }
 
 pub(crate) fn endpoints(service: &ResolvedService) -> Option<(String, Vec<SocketAddr>)> {
