@@ -34,8 +34,7 @@ jobs:
         id: nsh-version
         shell: bash
         run: |
-          ver="$(awk '{sub(/\r$/, "")} /^\[\[package\]\]$/{p=0} /^name = "nsh-core"$/{p=1} p && /^version = /{sub(/^version = "/, ""); sub(/"$/, ""); print; exit}' native/Cargo.lock)"
-          [ -n "$ver" ] || { echo "::error::Could not read nsh-core version from native/Cargo.lock"; exit 1; }
+          ver=$(python3 scripts/release.py --check)
           echo "version=$ver" >> "$GITHUB_OUTPUT"
 
           # A release bumps the local app version without changing external modules.

@@ -93,11 +93,13 @@ const densityOptions = (): { value: TrackView; label: string }[] => [
   { value: "compact", label: t("sort.views.compact") },
 ];
 
+const FALLBACK_VERSION = "0.1.10";
+
 function appVersion(): string {
   try {
-    return Version.crateVersion() || "0.1.9";
+    return Version.crateVersion() || FALLBACK_VERSION;
   } catch {
-    return "0.1.9";
+    return FALLBACK_VERSION;
   }
 }
 
