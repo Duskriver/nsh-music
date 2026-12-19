@@ -18,7 +18,7 @@ mkdir -p "$DIST_DIR" target/agents/tmp
 export TMPDIR="$PWD/target/agents/tmp"
 
 echo "==> Packaging macOS App with nsh (version $VERSION, build $BUILD_NUM)..."
-nsh package --target macos -o "$TEMP_BUILD" --app-version "$VERSION" --build "$BUILD_NUM"
+nsh package --target macos --sign - -o "$TEMP_BUILD" --app-version "$VERSION" --build "$BUILD_NUM"
 
 APP_PATH="$TEMP_BUILD/$APP_NAME.app"
 if [ ! -d "$APP_PATH" ]; then
@@ -44,7 +44,7 @@ rm -f "$ZIP_OUT"
 ditto -c -k --keepParent "$APP_PATH" "$ZIP_OUT"
 
 echo "==> Copying updater tarball and generating latest.json manifest..."
-cp "$TEMP_BUILD"/nsh-music-*.tar.gz "$DIST_DIR/" 2>/dev/null || true
+cp "$TEMP_BUILD"/nsh-music-"$VERSION"-macos-*.tar.gz "$DIST_DIR/"
 UPDATER_ARCHIVES=()
 for f in "$DIST_DIR"/nsh-music-"$VERSION"-*.tar.gz "$DIST_DIR"/nsh-music-"$VERSION"-*.zip; do
   [ -f "$f" ] && UPDATER_ARCHIVES+=("$f")

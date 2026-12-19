@@ -117,7 +117,10 @@ jobs:
         run: |
           out="$RUNNER_TEMP/out"
           mkdir -p release-assets
-          nsh package --target "$TARGET" -o "$out" --build "$GITHUB_RUN_NUMBER"
+          args=(--build "$GITHUB_RUN_NUMBER")
+          # NSH 0.10 only creates the macOS updater archive for a signed app.
+          if [ "$TARGET" = macos ]; then args+=(--sign -); fi
+          nsh package --target "$TARGET" -o "$out" "${args[@]}"
           ls -l "$out"
           # The installers' archive, and the versioned one for the updater.
           case "$TARGET" in
