@@ -1,8 +1,8 @@
 {
   "name": "nsh-music",
   "id": "io.github.duskriver.nsh-music",
-  "version": "0.1.10",
-  "build": 10,
+  "version": "0.1.11",
+  "build": 11,
   "icon": {
     "macos": "assets/icon-macos.png",
     "windows": "assets/icon.png",
