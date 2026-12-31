@@ -6,7 +6,6 @@
 import { cleanup, createMotion, effect, platform, safeArea, safeAreaInsets, signal, View, windowSize } from "nsh";
 import { Toolbar } from "nsh/base";
 import { t } from "../../i18n";
-import { coverColorsQuery } from "../../data/queries";
 import { selectionHaptic } from "../../platform/haptics";
 import { lyricsShown, nowPlayingOpen, setLyricsShown, setNowPlayingOpen } from "../../state/overlays";
 import { hasTrack, isPlaying, trackArtwork, trackTitle } from "../../state/player";
@@ -35,7 +34,6 @@ function NowPlayingContent() {
   cleanup(() => coverIn.stop());
 
   // The same colour as the desktop's player: the cover's.
-  const colors = coverColorsQuery(trackArtwork);
 
   // Responsive: the cover takes what room the window leaves. Tall, it sits
   // above the rest; wide and short, beside it; with too little room for
@@ -111,7 +109,7 @@ function NowPlayingContent() {
   return (
     <View class="flex-1 bg-sidebar pt-[env(safe-area-inset-top)] pb-[env(safe-area-inset-bottom)] pl-[env(safe-area-inset-left)] pr-[env(safe-area-inset-right)]">
       {/* The music's light rises from the bottom of the page. */}
-      <MusicLight effect={lightEffect()} colors={colors()} hasTrack={hasTrack()} playing={isPlaying()} reach={windowSize().height * 0.45} />
+      <MusicLight effect={lightEffect()} hasTrack={hasTrack()} playing={isPlaying()} reach={windowSize().height * 0.45} />
       {/* The top row starts under the window controls (the band the
           system's title bar had, which drags the window), its close button
           under the traffic lights' left end: clear of them, hover
@@ -204,7 +202,6 @@ function PhoneArtwork() {
 
 function PhoneNowPlaying() {
   const insets = safeAreaInsets();
-  const colors = coverColorsQuery(trackArtwork);
   const wide = () => {
     const { width, height } = windowSize();
     const { top, right, bottom, left } = insets();
@@ -217,7 +214,7 @@ function PhoneNowPlaying() {
       class="flex-1 bg-sidebar"
       style={{ paddingTop: insets().top, paddingBottom: insets().bottom, paddingLeft: insets().left, paddingRight: insets().right }}
     >
-      <MusicLight effect={lightEffect()} colors={colors()} hasTrack={hasTrack()} playing={isPlaying()} reach={windowSize().height * 0.4} strength={0.5} />
+      <MusicLight effect={lightEffect()} hasTrack={hasTrack()} playing={isPlaying()} reach={windowSize().height * 0.4} strength={0.5} />
       <SheetHandle />
       <View class="shrink-0 flex-row items-center gap-2 px-3">
         <IconButton name="chevronDown" label={t("player.closeNowPlaying")} size={22} onPress={() => setNowPlayingOpen(false)} />

@@ -212,12 +212,6 @@ export class EngineBackend implements Backend {
     return call(() => this.#engine.library(force ?? false));
   }
 
-  async coverColors(imageUrl: string): Promise<string[]> {
-    if (!imageUrl) return [];
-    const color = await call(() => this.#engine.colors(imageUrl));
-    return color.palette.length ? color.palette : color.hex ? [color.hex] : [];
-  }
-
   async lyrics(trackUri: string, force?: boolean): Promise<Lyrics> {
     const l = await call(() => this.#engine.lyrics(trackUri, force ?? false));
     return normalizeLyrics(l);

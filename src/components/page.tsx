@@ -4,11 +4,12 @@
 // over it. Desktop, Android and compact web pages draw their own header
 // over the optional `backdrop`. iOS uses its system header.
 
-import { cleanup, colorScheme, computed, effect, type JSX, platform, signal, View } from "nsh";
+import { cleanup, colorScheme, computed, effect, type JSX, platform, View } from "nsh";
 import { NavPage } from "nsh/base";
 import { AccountAction, PageHeader, PhoneHeaderAccount } from "./header";
 import { layout, phoneLayout, phonePageHeader } from "./layout";
 import { PageArtwork, terminal } from "./ui/controls";
+import { exitPending } from "./ui/motion";
 import { DURATION } from "./ui/tokens";
 import { pageAnimation } from "../state/nav";
 
@@ -38,12 +39,9 @@ export function AppPage(props: {
   };
   // Keep the outgoing page's artwork through the transition. The page
   // itself stays mounted, so its lists keep their scroll positions.
-  const outgoing = signal(props.shown());
+  const outgoing = exitPending(() => props.shown());
   effect(() => {
-    if (props.shown()) {
-      outgoing.set(true);
-      return;
-    }
+    if (terminal || !outgoing()) return;
     const timer = setTimeout(() => outgoing.set(false), DURATION.slower);
     cleanup(() => clearTimeout(timer));
   });

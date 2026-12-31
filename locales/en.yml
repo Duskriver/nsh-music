@@ -249,6 +249,7 @@ settings:
     androidReady: The update is ready to install.
     androidInstall: Install update
     androidFailed: Could not download or open the update.
+    androidPermission: Allow installation from this app and try again.
     androidRetry: Try again
   help:
     title: Help

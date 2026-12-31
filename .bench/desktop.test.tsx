@@ -2,20 +2,21 @@
 // covers everywhere, 8 rows on Home, playlists of 60). They measure, they do
 // not check, so they run only when asked:
 //
-//   NSH_MUSIC_BENCH=1 nsh test --target macos --fps -v tests/bench.test.tsx
+//   nsh test --target macos --headless --fps -v .bench/desktop.test.tsx
 //
 // (or `--target linux`: the platform follows the machine's.)
 // Each scenario logs a `bench:` mark before its per-second perf lines.
 import os from "os";
-import process from "process";
-import { open, test as plainTest } from "nsh/test";
+import { open, test } from "nsh/test";
 
-const test = process.env.NSH_MUSIC_BENCH === "1" ? plainTest : plainTest.skip;
+// With continuous playback, the native driver can wait up to two seconds
+// for animations to settle after each action in a multi-step scenario.
+const SCENARIO_TIMEOUT = 120_000;
 
 async function start() {
   const app = await open("../App.tsx", {
     platform: os.platform() === "linux" ? "linux" : "macos", width: 1280, height: 800,
-    storage: { "firstRun:done": "1" },
+    storage: { "firstRun:done": "1", "ui:locale": "en" },
     host: { params: { backend: "demo", demo: "rich" } },
   });
   await app.waitFor("Good evening, Ada");
@@ -24,6 +25,11 @@ async function start() {
   await app.press("role:button[Slow River, The Quiet Fields]");
   await app.waitFor("id:player >> role:button[Pause]");
   return app;
+}
+
+// The rich library lists playlists first, then albums with repeated names.
+function sidebarPage(name: string) {
+  return `id:sidebar >> role:button[${name}] >> nth=0`;
 }
 
 function mark(name: string) {
@@ -37,7 +43,7 @@ test("bench 1: playing, idle on Home", async () => {
   await app.wait(1500);
   mark("idle");
   await app.wait(4000);
-});
+}, SCENARIO_TIMEOUT);
 
 test("bench 2: scroll Home far down and back", async () => {
   const app = await start();
@@ -47,7 +53,7 @@ test("bench 2: scroll Home far down and back", async () => {
   mark("home-scroll");
   for (let i = 0; i < 6; i++) await app.scroll("Made for you", 300);
   for (let i = 0; i < 6; i++) await app.scroll("Made for you", -300);
-});
+}, SCENARIO_TIMEOUT);
 
 test("bench 3: scroll a long playlist under the player", async () => {
   const app = await start();
@@ -55,7 +61,7 @@ test("bench 3: scroll a long playlist under the player", async () => {
   mark("playlist-scroll");
   for (let i = 0; i < 6; i++) await app.scroll("Soft starts for slow mornings.", 400);
   for (let i = 0; i < 6; i++) await app.scroll("Soft starts for slow mornings.", -400);
-});
+}, SCENARIO_TIMEOUT);
 
 test("bench 4: switch pages from the sidebar", async () => {
   const app = await start();
@@ -63,11 +69,11 @@ test("bench 4: switch pages from the sidebar", async () => {
   mark("switch");
   for (let i = 0; i < 2; i++) {
     for (const page of ["Home", "Late Trains", "Harbor Walk", "Liked Songs", "Quiet Machines", "Little Streets"]) {
-      await app.press(`role:button[${page}]`);
+      await app.press(sidebarPage(page));
       await app.wait(400);
     }
   }
-});
+}, SCENARIO_TIMEOUT);
 
 test("bench 5: open and close Now Playing", async () => {
   const app = await start();
@@ -79,7 +85,7 @@ test("bench 5: open and close Now Playing", async () => {
     await app.press("role:button[Close Now Playing]");
     await app.wait(900);
   }
-});
+}, SCENARIO_TIMEOUT);
 
 test("bench 6: visit many pages from the sidebar, then rest", async () => {
   const app = await start();
@@ -88,13 +94,13 @@ test("bench 6: visit many pages from the sidebar, then rest", async () => {
   const pages = ["Late Trains", "Harbor Walk", "Liked Songs", "Quiet Machines", "Little Streets", "Distant Echoes", "Amber Gardens", "Copper Rooms", "Golden Windows", "Northern Islands"];
   for (let i = 0; i < 2; i++) {
     for (const page of pages) {
-      await app.press(`role:button[${page}] >> nth=0`);
+      await app.press(sidebarPage(page));
       await app.wait(700);
     }
   }
   mark("rest");
   await app.wait(5000);
-}, 120000);
+}, SCENARIO_TIMEOUT);
 
 test("bench 7: collapse and expand sidebar", async () => {
   const app = await start();
@@ -118,4 +124,4 @@ test("bench 7: collapse and expand sidebar", async () => {
     await app.press("role:button[Expand sidebar]");
     await app.wait(700);
   }
-}, 120000);
+}, SCENARIO_TIMEOUT);

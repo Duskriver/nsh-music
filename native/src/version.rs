@@ -14,11 +14,11 @@ use nsh_core::prelude::*;
 pub struct Version;
 
 /// Raise by one with every release that adds or changes a native export.
-pub const API: u32 = 5;
+pub const API: u32 = 6;
 
 #[module]
 impl Version {
-    /// The API version of the installed app's Rust exports. Version 5 adds LyricsDisplay.
+    /// The API version of the installed app's Rust exports. Version 6 adds AndroidUpdate.verifyDownloaded.
     pub fn api() -> u32 {
         API
     }

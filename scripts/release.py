@@ -43,11 +43,19 @@ def prepare(tag, bump):
     replace("nsh.lock", f'"name": "{APP}",\n      "version": ', f'"{current}"', f'"{new}"')
     for file in ("native/Cargo.toml", "native/Cargo.lock"):
         replace(file, f'name = "{APP}"\nversion = ', f'"{current}"', f'"{new}"')
-    replace("src/pages/settings.tsx", "const FALLBACK_VERSION = ", f'"{current}"', f'"{new}"')
 
     packages = tomllib.loads(changes[ROOT / "native/Cargo.lock"])["package"]
-    cli, = [p["version"] for p in packages if p["name"] == "nsh-core"]
-    version(cli)
+    core = [p["version"] for p in packages if p["name"] == "nsh-core"]
+    if len(core) != 1:
+        raise SystemExit(f"native/Cargo.lock: expected one nsh-core version, found {core}")
+    cli = core[0]
+    if version(manifest["minRuntime"]) > version(cli):
+        raise SystemExit(f"nsh.json: minRuntime exceeds the build runtime {cli}")
+    # nsh-extra pins nsh-core exactly. Catch drift before CI rebuilds the hosts.
+    modules = json.loads(changes[ROOT / "nsh.lock"])["packages"]
+    extra = [p["version"] for p in modules if p["name"] == "nsh-extra"]
+    if extra != [cli]:
+        raise SystemExit(f"nsh.lock: expected nsh-extra {cli} to match nsh-core, found {extra}")
     if bump:
         for path, contents in changes.items():
             path.write_text(contents)

@@ -1,10 +1,10 @@
 // Settings: playback quality & mode, language, appearance, music light,
 // desktop tray behavior, local cache, account and updates.
 
-import { fpsEnabled, Scroll, setFpsEnabled, signal, Text, untracked, View, type ViewRef } from "nsh";
+import { appInfo, fpsEnabled, Scroll, setFpsEnabled, signal, Text, untracked, View, type ViewRef } from "nsh";
 import { Button, MenuItem, MenuSeparator, Slider } from "nsh/base";
 import { t } from "../i18n";
-import { Version } from "nsh-music/native";
+import { shellInfo } from "nsh/updater";
 import type { AudioQuality, PlayMode } from "../backend/types";
 import { layout, pageEnd, phoneLayout, touchTarget } from "../components/layout";
 import type { TrackView } from "../components/library/track-sort";
@@ -93,14 +93,10 @@ const densityOptions = (): { value: TrackView; label: string }[] => [
   { value: "compact", label: t("sort.views.compact") },
 ];
 
-const FALLBACK_VERSION = "0.1.10";
-
 function appVersion(): string {
-  try {
-    return Version.crateVersion() || FALLBACK_VERSION;
-  } catch {
-    return FALLBACK_VERSION;
-  }
+  // Settings checks for installed app updates. Development and web runs
+  // have no packaged shell, so show the running bundle's version there.
+  return shellInfo().version ?? appInfo().version ?? "—";
 }
 
 function MusicLightSelect() {

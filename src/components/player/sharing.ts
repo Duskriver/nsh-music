@@ -31,7 +31,7 @@ export async function createPoster() {
   if (!words || words === "♪") return announce(t("player.actions.noLine"));
   const svg = lyricPoster(words, title, artist);
   if (desktop.isAvailable) {
-    const path = await desktop.pickSavePath({ fileName: "nsh-music.svg" });
+    const path = await desktop.FileDialog.saveFile({ fileName: "nsh-music.svg" });
     if (!path) return;
     await writeFile(path, svg);
     return announce(t("player.actions.saved"));

@@ -1,53 +1,12 @@
 // The player's controls' colour (the play button, the position and volume,
 // toggles that are on): the theme's foreground, white on the dark player,
-// so they read over whatever light the cover gives the bar behind them.
-// `vivid` turns a cover colour into a control colour, should one be wanted.
+// so they read over the music light.
 
 import { token } from "nsh";
-
-function parse(hex: string): [number, number, number] | null {
-  const m = /^#?([0-9a-f]{6})$/i.exec(hex.trim());
-  if (!m) return null;
-  const n = parseInt(m[1], 16);
-  return [(n >> 16) & 255, (n >> 8) & 255, n & 255];
-}
 
 function toHex(r: number, g: number, b: number): string {
   const c = (v: number) => Math.round(Math.max(0, Math.min(255, v))).toString(16).padStart(2, "0");
   return `#${c(r)}${c(g)}${c(b)}`;
-}
-
-function hsl([r, g, b]: [number, number, number]): [number, number, number] {
-  r /= 255;
-  g /= 255;
-  b /= 255;
-  const hi = Math.max(r, g, b);
-  const lo = Math.min(r, g, b);
-  const l = (hi + lo) / 2;
-  if (hi === lo) return [0, 0, l];
-  const d = hi - lo;
-  const s = l > 0.5 ? d / (2 - hi - lo) : d / (hi + lo);
-  const h = hi === r ? (g - b) / d + (g < b ? 6 : 0) : hi === g ? (b - r) / d + 2 : (r - g) / d + 4;
-  return [h / 6, s, l];
-}
-
-function fromHsl(h: number, s: number, l: number): string {
-  const f = (n: number) => {
-    const k = (n + h * 12) % 12;
-    const a = s * Math.min(l, 1 - l);
-    return l - a * Math.max(-1, Math.min(k - 3, 9 - k, 1));
-  };
-  return toHex(f(0) * 255, f(8) * 255, f(4) * 255);
-}
-
-/** A cover colour as a control colour: saturated and of a middle
- * lightness, or null for a grey (no hue to show). Exported for tests. */
-export function vivid(hex: string): string | null {
-  const rgb = parse(hex);
-  if (!rgb) return null;
-  const [h, s] = hsl(rgb);
-  if (s < 0.12) return null;
-  return fromHsl(h, Math.max(0.6, Math.min(0.85, s)), 0.58);
 }
 
 /** The controls' colour now (tracked). */

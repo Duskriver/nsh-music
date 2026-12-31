@@ -60,6 +60,9 @@ jobs:
       - name: nsh check
         run: nsh check
 
+      - name: Check native API compatibility
+        run: python3 scripts/check-native-api.py
+
       - name: nsh build
         run: nsh build
 

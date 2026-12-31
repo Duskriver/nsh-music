@@ -249,6 +249,7 @@ settings:
     androidReady: 更新已下载，可以安装。
     androidInstall: 安装更新
     androidFailed: 无法下载或打开更新包。
+    androidPermission: 请允许安装未知应用后重试。
     androidRetry: 重试
   help:
     title: 帮助

@@ -5,13 +5,12 @@ import { signal, Text, token, View, windowSize } from "nsh";
 import { Toolbar } from "nsh/base";
 import { t } from "../../i18n";
 import { nowPlayingOpen, openLyrics, setShortcutsOpen } from "../../state/overlays";
-import { canNext, controlsEnabled, hasTrack, isPlaying, next, positionFill, toggle, trackArtist, trackArtwork, trackTitle } from "../../state/player";
+import { canNext, controlsEnabled, hasTrack, isPlaying, next, positionFill, toggle, trackArtist, trackTitle } from "../../state/player";
 import { ready } from "../../state/session";
 import { roomEnabled } from "../../state/room";
 import { IconButton, PlayButton } from "../ui/controls";
 import { DevicePicker } from "../room/device-picker";
-import { coverColorsQuery } from "../../data/queries";
-import { alpha, tint, vivid } from "../../state/tint";
+import { alpha, tint } from "../../state/tint";
 import { lightEffect } from "../../state/visual";
 import { LightMenu } from "./light-menu";
 import { QualityMenu } from "./quality-menu";
@@ -24,8 +23,6 @@ import { LikeButton, NowPlayingSummary, SeekBar, TransportControls, VolumeContro
 /** The desktop's bar: what plays, the transport over the position, the
  * volume, in a flat pill floating over the pages; it rises in. */
 export function PlayerBar() {
-  // The light takes the cover's color (the theme's primary until it is known).
-  const colors = coverColorsQuery(trackArtwork);
   // Too narrow for the play mode button beside the rest.
   const tiny = () => windowSize().width < 560;
   const stacked = () => barSize() === "stacked";
@@ -38,7 +35,6 @@ export function PlayerBar() {
     <Toolbar accessibilityLabel={t("player.toolbar")}>
     <PlayerGlass
       effect={lightEffect()}
-      colors={colors()}
       hasTrack={hasTrack()}
       playing={isPlaying()}
       testID="player"
@@ -129,7 +125,6 @@ export function MiniPlayer() {
 }
 
 function MiniPlayerCard() {
-  const colors = coverColorsQuery(trackArtwork);
   const barWidth = signal(0);
   const entrance = enter("fadeInUp");
   return (
@@ -146,7 +141,6 @@ function MiniPlayerCard() {
       <View class="overflow-hidden rounded-(--radius-mini-player)" style={{ height: MINI_PLAYER_HEIGHT }}>
         <PlayerGlass
           effect={lightEffect()}
-          colors={colors()}
           hasTrack={hasTrack()}
           playing={isPlaying() && !nowPlayingOpen() && !listScrolling()}
           radius={Number(token("radius-mini-player"))}
@@ -168,7 +162,7 @@ function MiniPlayerCard() {
             <View
               class="absolute inset-0"
               style={{
-                backgroundColor: alpha(vivid(colors()[0] ?? "") ?? tint(), 0.8),
+                backgroundColor: alpha(tint(), 0.8),
                 opacity: barWidth() > 0 ? 1 : 0,
                 translate: positionFill.mul(barWidth()).sub(barWidth()),
               }}

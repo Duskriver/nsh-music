@@ -2,6 +2,9 @@
 
 use std::path::PathBuf;
 
+#[cfg(target_os = "android")]
+use nsh_android::jni;
+
 #[cfg(any(not(target_os = "android"), test))]
 use std::{fs, path::Path};
 

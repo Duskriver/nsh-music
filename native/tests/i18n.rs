@@ -1,140 +1,10 @@
 //! Check locale parity and unused keys. NSH generates and checks the TypeScript declarations.
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeSet,
     fs,
     path::{Path, PathBuf},
 };
-
-fn strip_comment(line: &str) -> &str {
-    let bytes = line.as_bytes();
-    let mut quote: Option<u8> = None;
-    let mut escaped = false;
-    for (i, &b) in bytes.iter().enumerate() {
-        if escaped {
-            escaped = false;
-            continue;
-        }
-        if quote == Some(b'"') && b == b'\\' {
-            escaped = true;
-            continue;
-        }
-        if let Some(q) = quote {
-            if b == q {
-                quote = None;
-            }
-            continue;
-        }
-        if b == b'"' || b == b'\'' {
-            quote = Some(b);
-            continue;
-        }
-        if b == b'#' && (i == 0 || bytes[i - 1].is_ascii_whitespace()) {
-            return &line[..i];
-        }
-    }
-    line
-}
-
-fn find_unquoted_colon(line: &str) -> Option<usize> {
-    let bytes = line.as_bytes();
-    let mut quote: Option<u8> = None;
-    let mut escaped = false;
-    for (i, &b) in bytes.iter().enumerate() {
-        if escaped {
-            escaped = false;
-            continue;
-        }
-        if quote == Some(b'"') && b == b'\\' {
-            escaped = true;
-            continue;
-        }
-        if let Some(q) = quote {
-            if b == q {
-                quote = None;
-            }
-            continue;
-        }
-        if b == b'"' || b == b'\'' {
-            quote = Some(b);
-            continue;
-        }
-        if b == b':' && (i + 1 == bytes.len() || bytes[i + 1].is_ascii_whitespace()) {
-            return Some(i);
-        }
-    }
-    None
-}
-
-fn unquote_scalar(raw: &str) -> String {
-    let trimmed = raw.trim();
-    if trimmed.len() >= 2 && trimmed.starts_with('"') && trimmed.ends_with('"') {
-        let inner = &trimmed[1..trimmed.len() - 1];
-        let mut out = String::with_capacity(inner.len());
-        let mut chars = inner.chars();
-        while let Some(c) = chars.next() {
-            if c == '\\' {
-                match chars.next() {
-                    Some('n') => out.push('\n'),
-                    Some('t') => out.push('\t'),
-                    Some('"') => out.push('"'),
-                    Some('\\') => out.push('\\'),
-                    Some(other) => {
-                        out.push('\\');
-                        out.push(other);
-                    }
-                    None => out.push('\\'),
-                }
-            } else {
-                out.push(c);
-            }
-        }
-        return out;
-    }
-    if trimmed.len() >= 2 && trimmed.starts_with('\'') && trimmed.ends_with('\'') {
-        return trimmed[1..trimmed.len() - 1].replace("''", "'");
-    }
-    trimmed.to_string()
-}
-
-fn parse_yaml_locale(path: &Path) -> BTreeMap<String, String> {
-    let content = fs::read_to_string(path).unwrap();
-    let mut stack: Vec<(isize, Vec<String>)> = vec![(-1, Vec::new())];
-    let mut entries = BTreeMap::new();
-
-    for (line_idx, raw) in content.lines().enumerate() {
-        let no_comment = strip_comment(raw);
-        let trimmed = no_comment.trim();
-        if trimmed.is_empty() || trimmed == "---" {
-            continue;
-        }
-        assert!(!raw.contains('\t'), "{}:{}: tab indentation unsupported", path.display(), line_idx + 1);
-        let indent = no_comment.bytes().take_while(|&b| b == b' ').count() as isize;
-        let part = &no_comment[indent as usize..];
-        let colon = find_unquoted_colon(part)
-            .unwrap_or_else(|| panic!("{}:{}: expected key: value", path.display(), line_idx + 1));
-        let key = unquote_scalar(&part[..colon]);
-        let rest = part[colon + 1..].trim();
-
-        while stack.len() > 1 && indent <= stack.last().unwrap().0 {
-            stack.pop();
-        }
-        let mut prefix = stack.last().unwrap().1.clone();
-        prefix.push(key);
-        if rest.is_empty() {
-            stack.push((indent, prefix));
-        } else {
-            let joined = prefix.join(".");
-            assert!(
-                entries.insert(joined.clone(), unquote_scalar(rest)).is_none(),
-                "{}:{}: duplicate key {joined:?}",
-                path.display(),
-                line_idx + 1
-            );
-        }
-    }
-    entries
-}
 
 fn extract_params(text: &str) -> BTreeSet<String> {
     let mut params = BTreeSet::new();
@@ -232,8 +102,9 @@ fn locales_and_usages_are_consistent() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .expect("native crate lives under the repository root");
-    let en = parse_yaml_locale(&root.join("locales/en.yml"));
-    let zh = parse_yaml_locale(&root.join("locales/zh.yml"));
+    let mut messages = nsh_i18n::read_translations(root).expect("valid locale files");
+    let en = messages.remove("en").expect("en locale");
+    let zh = messages.remove("zh").expect("zh locale");
     assert!(!en.is_empty(), "locales/en.yml must not be empty");
 
     for (key, value) in &en {
@@ -287,4 +158,12 @@ fn locales_and_usages_are_consistent() {
         let is_used = used_literals.contains(key) || template_prefixes.iter().any(|p| key.starts_with(p));
         assert!(is_used, "unused translation key {key:?} in locales/");
     }
+}
+
+#[test]
+fn duplicate_translation_keys_are_rejected() {
+    let tmp = tempfile::tempdir().unwrap();
+    fs::create_dir(tmp.path().join("locales")).unwrap();
+    fs::write(tmp.path().join("locales/en.yml"), "title: first\ntitle: second\n").unwrap();
+    assert!(nsh_i18n::read_translations(tmp.path()).is_err());
 }

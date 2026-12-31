@@ -1,5 +1,21 @@
-import { expect, test } from "nsh/test";
+import { expect, open, test } from "nsh/test";
 import { desktop, LAUNCHED } from "./demo";
+
+test("browser playback uses the demo without a native engine", async () => {
+  const app = await open("../App.tsx", {
+    platform: "web", width: 1280, height: 800,
+    storage: { ...LAUNCHED, "ui:locale": "en" },
+  });
+  await app.waitFor("Good evening, Ada");
+  await app.press("role:button[Search]");
+  await app.type("label:Search music", "kites");
+  await app.submit("label:Search music");
+  await app.waitFor("role:button[Kites, The Quiet Fields]");
+  await app.press("role:button[Kites, The Quiet Fields]");
+  await app.waitFor("id:player >> role:button[Pause]");
+  await app.press("id:player >> role:button[Pause]");
+  await app.waitFor("id:player >> role:button[Play]");
+});
 
 test("a collection's track plays, and the player bar shows it", async () => {
   const app = await desktop();

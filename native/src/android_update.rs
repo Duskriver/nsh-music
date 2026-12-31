@@ -1,12 +1,32 @@
 use nsh_core::prelude::*;
 
-/// Downloads and opens a release APK in Android's package installer.
+/// APK version checks and compatibility with releases predating NSH APK manifests.
 #[module]
 pub struct AndroidUpdate;
 
 #[module]
 impl AndroidUpdate {
-    /// Verifies the download before opening it. Returns false if the app left the foreground.
+    /// Check versionName too, before NSH stages and opens the verified download.
+    pub async fn verify_downloaded(version: String) -> Result<(), String> {
+        #[cfg(target_os = "android")]
+        {
+            let dir = nsh_core::data_dir()
+                .ok_or("Android app data is unavailable")?
+                .join("updates");
+            nsh_core::element::blocking(move || {
+                with_download(&dir, |path| apk::verify_package(path, &version))
+            })
+            .await
+            .map_err(|error| error.to_string())?
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            let _ = version;
+            Err("APK updates are available on Android".into())
+        }
+    }
+
+    /// For legacy link-only manifests. Returns false if the app left the foreground.
     pub async fn download_and_install(version: String, url: String) -> Result<bool, String> {
         #[cfg(target_os = "android")]
         {
@@ -21,6 +41,61 @@ impl AndroidUpdate {
     }
 }
 
+// NSH 0.12 exposes no archive path. After downloadUpdate it prunes obsolete
+// downloads and keeps updates/download-<sha256>. Never guess between files.
+// PackageManager needs an .apk suffix. Android can deny hard links even
+// within private storage, so use a temporary copy and leave NSH's file alone.
+// NSH rechecks the selected archive's digest and size when staging it.
+#[cfg(any(target_os = "android", test))]
+fn with_download(
+    dir: &std::path::Path,
+    verify: impl FnOnce(&std::path::Path) -> Result<(), String>,
+) -> Result<(), String> {
+    use std::{fs, io};
+    let error = |e: io::Error| e.to_string();
+    let mut archive = None;
+    for entry in fs::read_dir(dir).map_err(error)? {
+        let entry = entry.map_err(error)?;
+        let name = entry.file_name();
+        let Some(hash) = name.to_str().and_then(|s| s.strip_prefix("download-")) else {
+            continue;
+        };
+        if hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+            if !entry.file_type().map_err(error)?.is_file() || archive.is_some() {
+                return Err("Unexpected Android update archive".into());
+            }
+            archive = Some(entry.path());
+        }
+    }
+    let archive = archive.ok_or("No downloaded Android update")?;
+    let temp = tempfile::tempdir_in(dir).map_err(error)?;
+    let apk = temp.path().join("update.apk");
+    fs::copy(archive, &apk).map_err(|e| format!("Copy APK for version check: {e}"))?;
+    verify(&apk)
+}
+
+#[test]
+fn verify_only_one_complete_download_and_clean_up_on_rejection() {
+    use std::fs;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let name = format!("download-{}", "a".repeat(64));
+    fs::write(root.join(format!("{name}.part")), "partial").unwrap();
+    assert!(with_download(root, |_| panic!()).is_err());
+    fs::write(root.join(&name), "apk").unwrap();
+    let result = with_download(root, |path| {
+        assert!(path.ends_with("update.apk"));
+        assert_eq!(fs::read(path).unwrap(), b"apk");
+        fs::write(path, "changed copy").unwrap();
+        Err("wrong version".into())
+    });
+    assert_eq!(result.unwrap_err(), "wrong version");
+    assert_eq!(fs::read(root.join(name)).unwrap(), b"apk");
+    assert_eq!(fs::read_dir(root).unwrap().count(), 2);
+    fs::write(root.join(format!("download-{}", "b".repeat(64))), "other").unwrap();
+    assert!(with_download(root, |_| panic!()).is_err());
+}
+
 #[cfg(target_os = "android")]
 mod apk {
     use std::{
@@ -30,7 +105,7 @@ mod apk {
         time::Duration,
     };
 
-    use jni::objects::{JString, JValue};
+    use nsh_android::jni::objects::{JString, JValue};
     use nsh_core::{
         element::{blocking, lifecycle, open_path},
         platform::Lifecycle,
@@ -136,7 +211,7 @@ mod apk {
         }
     }
 
-    fn verify_package(path: &Path, version: &str) -> Result<(), String> {
+    pub(super) fn verify_package(path: &Path, version: &str) -> Result<(), String> {
         let path = path.to_str().ok_or("APK cache path is not UTF-8")?;
         let matches = crate::android::with_context(|env, context| {
             let manager = env

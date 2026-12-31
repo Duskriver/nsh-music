@@ -1,14 +1,14 @@
 // Feedback surfaces: the toasts, a page's error state, and the skeletons
 // that stand in for content while it loads.
 
-import { type AnimatedValue, cleanup, createAnimatedValue, createMotion, effect, Overlay, reduceMotion, safeArea, signal, Text, untracked, View, windowSize } from "nsh";
+import { type AnimatedValue, cleanup, computed, createAnimatedValue, createMotion, effect, Overlay, reduceMotion, safeArea, Text, untracked, View, windowSize } from "nsh";
 import type { JSX } from "nsh";
 import { Button, Toast, type ToastEntry, ToastStack } from "nsh/base";
 import { t } from "../../i18n";
 import { choose, dismiss, dismissNewest, setToastsExpanded, toastContent, toasts } from "../../state/feedback";
 import { PHONE_CARD_WIDTH, PHONE_HERO_SIZE, PHONE_LIBRARY_COVER, PHONE_TRACK_COVER, phoneLayout, phoneTrackHeightClass, touchTarget } from "../layout";
 import { ActionButton, focusRing, terminal } from "./controls";
-import { REVEAL_IN, REVEAL_OUT, SKELETON_PULSE } from "./motion";
+import { exitPending, REVEAL_IN, REVEAL_OUT, SKELETON_PULSE } from "./motion";
 import { EASE_CLASS } from "./tokens";
 
 function ToastItem(props: { entry: ToastEntry }) {
@@ -200,11 +200,9 @@ export function Reveal<T>(props: {
       </If>
     );
   }
-  // Whether the placeholder has finished leaving.
-  const gone = signal(instant);
-  effect(() => {
-    if (props.data == null) gone.set(false);
-  });
+  // Only a change in readiness starts a new reveal, never a data refresh.
+  const ready = computed(() => props.data != null);
+  const leaving = exitPending(() => !ready());
   return (
     <View class={`relative ${props.class ?? ""}`}>
       <If when={props.data}>
@@ -214,8 +212,8 @@ export function Reveal<T>(props: {
           </Revealed>
         )}
       </If>
-      <If when={!gone()}>
-        <Leaving leaving={props.data != null} onGone={() => gone.set(true)}>
+      <If when={leaving() || !ready()}>
+        <Leaving leaving={ready()} onGone={() => leaving.set(false)}>
           {props.placeholder}
         </Leaving>
       </If>
@@ -239,9 +237,11 @@ function Leaving(props: { leaving: boolean; onGone: () => void; children: JSX.El
   const motion = createMotion();
   effect(() => {
     if (!props.leaving) return;
-    untracked(() => void motion.play(REVEAL_OUT).then(() => props.onGone()));
+    untracked(() => void motion.play(REVEAL_OUT).then(({ finished }) => {
+      if (finished && props.leaving) props.onGone();
+    }));
+    cleanup(() => motion.reset());
   });
-  cleanup(() => motion.stop());
   return (
     <View class={props.leaving ? "pointer-events-none absolute inset-x-0 top-0" : ""} style={motion.style}>
       {props.children}

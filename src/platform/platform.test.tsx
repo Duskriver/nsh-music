@@ -4,12 +4,11 @@ import { describe, expect, test } from "nsh/test";
 
 import { adventure, catppuccinLatte } from "./fixtures/palettes";
 import { contrast, mapPalette, mix, parseHex } from "./palette";
-import { needsPlaybackUpdate } from "./media";
+import { iosMediaSession, needsPlaybackUpdate } from "./media";
 import { trayIcon, trayTitle } from "./desktop";
 import { themeFor } from "./theme";
-import { checkForUpdates, type Updater } from "./updater";
-import { colorScheme, setColorScheme, setTheme, token } from "nsh";
-import { isAvailable as canRestart } from "nsh/desktop";
+import { checkForUpdates, downloadingAndroidUpdate, type Updater } from "./updater";
+import { type MediaMetadata, type MediaSessionPlaybackState, colorScheme, setColorScheme, setTheme, token } from "nsh";
 
 /** Every token theme.json defines a color for. */
 const COLOR_TOKENS = [
@@ -99,6 +98,57 @@ describe("themeFor", () => {
 });
 
 describe("media controls", () => {
+  test("iOS mirrors tracks and transport changes and releases all remote commands", () => {
+    const writes: string[] = [];
+    const handlers = new Map<string, () => void>();
+    const controls = iosMediaSession({
+      setActionHandler(action, handler) {
+        if (handler) handlers.set(action, handler);
+        else handlers.delete(action);
+      },
+      set metadata(value: MediaMetadata | null) { writes.push(value ? [value.title, value.artist, value.album].join("/") : "clear"); },
+      set playbackState(value: MediaSessionPlaybackState) { writes.push(value); },
+    }, { play: () => writes.push("play"), pause: () => writes.push("pause") });
+    const track = { title: "Song", artist: "Artist", album: "Album", artwork: "", durationMs: 1000, playing: true, positionMs: 0 };
+    controls.update({ ...track, title: "" });
+    expect(handlers.size).toBe(0);
+    controls.update(track);
+    controls.update({ ...track, positionMs: 100 });
+    handlers.get("pause")!();
+    controls.update({ ...track, playing: false });
+    handlers.get("play")!();
+    controls.update({ ...track, title: "Next" });
+    handlers.get("stop")!();
+    controls.update({ ...track, title: "" });
+    expect(handlers.size).toBe(0);
+    controls.clear();
+    expect(writes).toEqual(["Song/Artist/Album", "playing", "pause", "paused", "play", "Next/Artist/Album", "playing", "pause", "none", "clear"]);
+    controls.update(track);
+    expect(handlers.size).toBe(3);
+    controls.clear();
+    expect(handlers.size).toBe(0);
+  });
+
+  test("iOS releases partially registered actions if the session is unavailable", () => {
+    const handlers = new Set<string>();
+    let attempts = 0;
+    const controls = iosMediaSession({
+      metadata: null,
+      playbackState: "none",
+      setActionHandler(action, handler) {
+        if (!handler) { handlers.delete(action); return; }
+        attempts++;
+        if (action === "pause") throw new Error("media unavailable");
+        handlers.add(action);
+      },
+    }, { play() {}, pause() {} });
+    const track = { title: "Song", artist: "", album: "", artwork: "", durationMs: 1000, playing: true, positionMs: 0 };
+    controls.update(track);
+    controls.update({ ...track, playing: false });
+    expect(attempts).toBe(2);
+    expect(handlers.size).toBe(0);
+  });
+
   test("report play/pause and seeks, not every tick", () => {
     const last = { playing: true, positionMs: 10_000, at: 0 };
     expect(needsPlaybackUpdate(null, last)).toBe(true);
@@ -127,6 +177,8 @@ describe("updates", () => {
   interface Release {
     version: string;
     sha256: string;
+    url?: string;
+    canInstall?: boolean;
   }
 
   interface Source {
@@ -149,6 +201,9 @@ describe("updates", () => {
     let pending: Release | null = null;
     let archive: string | null = null;
     let nextPackage: string | null = null;
+    const missingArchive = () => Object.assign(new Error("Archive unavailable"), {
+      code: "ERR_NSH_UPDATE_NOT_DOWNLOADED",
+    });
     let busy = false;
     async function operation<T>(work: () => Promise<T>): Promise<T> {
       if (busy) throw new Error("an update operation is already in progress");
@@ -190,8 +245,8 @@ describe("updates", () => {
             pending = found;
             archive = null;
           }
-          const url = `https://example.invalid/nsh-music-${found.version}.tar.gz`;
-          return { version: found.version, notes: null, url, canInstall: true, shell: fail.shell ?? false };
+          const url = found.url ?? `https://example.invalid/nsh-music-${found.version}.tar.gz`;
+          return { version: found.version, notes: null, url, canInstall: found.canInstall ?? true, shell: fail.shell ?? false };
         }),
       downloadUpdate: () =>
         operation(async () => {
@@ -201,13 +256,15 @@ describe("updates", () => {
         }),
       installAndRestart: () =>
         operation(async () => {
-          if (!archive) throw new Error("nothing is downloaded: call downloadUpdate first");
+          if (!archive) throw missingArchive();
           steps.push(`install ${archive}`);
           if (fail.install) throw new Error("its code signature is not valid");
+          if (pending?.url?.endsWith(".apk")) return; // Android installer opened.
           return new Promise<void>(() => undefined); // Restarts: never settles.
         }),
       installOnQuit: () =>
         operation(async () => {
+          if (!archive) throw missingArchive();
           steps.push("stage");
           if (fail.stage) throw new Error("its code signature is not valid");
         }),
@@ -254,6 +311,132 @@ describe("updates", () => {
       console.warn = warn;
     }
   }
+
+  const apk = {
+    version: "9.0.0", sha256: "a",
+    url: "https://github.com/Duskriver/nsh-music/releases/download/v9.0.0/nsh-music-android.apk",
+  };
+
+  function androidOffer(release: Release = apk) {
+    const steps: string[] = [];
+    const { opts, last } = recorder(steps, true);
+    const updater = fakeUpdater(release, steps);
+    const android = {
+      active: () => true,
+      supportsVerification: () => true,
+      verify: async (version: string) => { steps.push(`verify ${version}`); },
+      legacy: async () => { steps.push("legacy"); return true; },
+      openStore: async (url: string) => { steps.push(url); return { opened: true }; },
+    };
+    return { steps, last, updater, android, check: () => checkForUpdates(opts, updater, android) };
+  }
+
+  test("Android waits for a tap, coalesces duplicate taps and waits for foreground confirmation", async () => {
+    const { steps, last, check, android } = androidOffer();
+    android.active = () => false;
+    await check();
+    expect(steps.includes("download")).toBe(false);
+    expect(last.secondary).toBe(undefined);
+    const download = last.action!;
+    download.run();
+    download.run();
+    await settle();
+    expect(steps.slice(3, 5)).toEqual(["download", "verify 9.0.0"]);
+    expect(steps.length).toBe(6);
+    expect(downloadingAndroidUpdate()).toBe(false);
+    android.active = () => true;
+    last.action!.run();
+    await settle();
+    expect(steps.slice(6)).toEqual(["install 9.0.0/a"]);
+    expect(steps.includes("stage")).toBe(false);
+  });
+
+  test("Android permission retry reuses the verified download", async () => {
+    const { steps, last, updater, check } = androidOffer();
+    const install = updater.installAndRestart;
+    updater.installAndRestart = async () => {
+      throw Object.assign(new Error("permission"), { code: "ERR_NSH_UPDATE_PERMISSION_REQUIRED" });
+    };
+    await check();
+    last.action!.run();
+    await settle();
+    expect(downloadingAndroidUpdate()).toBe(false);
+    updater.installAndRestart = install;
+    last.action!.run();
+    await settle();
+    expect(steps.filter(s => s === "download").length).toBe(1);
+    expect(steps.slice(-1)).toEqual(["install 9.0.0/a"]);
+  });
+
+  test("Android rejects a mismatched APK and ignores stale actions when its digest changes", async () => {
+    const { steps, last, updater, check, android } = androidOffer();
+    const verify = android.verify;
+    android.verify = async () => { throw new Error("wrong APK version"); };
+    await check();
+    await expectUpdateWarning("Android update failed:", "wrong APK version", async () => {
+      last.action!.run();
+      await settle();
+    });
+    expect(steps.some(s => s.startsWith("install"))).toBe(false);
+    expect(downloadingAndroidUpdate()).toBe(false);
+    const stale = last.action!;
+    android.verify = verify;
+    updater.source.release = { ...apk, sha256: "b" };
+    await check();
+    stale.run();
+    await settle();
+    expect(steps.filter(s => s === "download").length).toBe(1);
+    last.action!.run();
+    await settle();
+    expect(steps.slice(-3)).toEqual(["download", "verify 9.0.0", "install 9.0.0/b"]);
+  });
+
+  test("Android clears the busy state after a corrupt download and verifies the retry", async () => {
+    const { steps, last, check, updater } = androidOffer();
+    const download = updater.downloadUpdate;
+    updater.downloadUpdate = async () => {
+      expect(downloadingAndroidUpdate()).toBe(true);
+      throw new Error("SHA-256 mismatch");
+    };
+    await check();
+    await expectUpdateWarning("Android update failed:", "SHA-256 mismatch", async () => {
+      last.action!.run();
+      await settle();
+    });
+    expect(downloadingAndroidUpdate()).toBe(false);
+    expect(steps.some(s => s.startsWith("verify") || s.startsWith("install"))).toBe(false);
+    updater.downloadUpdate = download;
+    last.action!.run();
+    await settle();
+    expect(steps.slice(-3)).toEqual(["download", "verify 9.0.0", "install 9.0.0/a"]);
+  });
+
+  test("Android still checks the release checksum on a shell without API 6", async () => {
+    const { steps, last, check, android } = androidOffer();
+    android.supportsVerification = () => false;
+    await check();
+    last.action!.run();
+    await settle();
+    expect(steps.slice(3)).toEqual(["legacy"]);
+  });
+
+  test("Android keeps legacy release verification separate from store links and rejects foreign APKs", async () => {
+    const legacy = androidOffer({ ...apk, canInstall: false });
+    await legacy.check();
+    legacy.last.action!.run();
+    await settle();
+    expect(legacy.steps.slice(3)).toEqual(["legacy"]);
+    const storeUrl = "https://play.google.com/store/apps/details?id=io.github.duskriver.nsh_music";
+    const store = androidOffer({ ...apk, url: storeUrl, canInstall: false });
+    await store.check();
+    store.last.action!.run();
+    await settle();
+    expect(store.steps.slice(2)).toEqual([storeUrl]);
+    const other = androidOffer({ ...apk, url: "https://example.invalid/other.apk" });
+    await other.check();
+    expect(other.last.action).toBe(undefined);
+    expect(other.steps.includes("download")).toBe(false);
+  });
 
   test("an app update is downloaded before it is offered, and Restart only installs it", async () => {
     const steps: string[] = [];
@@ -370,11 +553,7 @@ describe("updates", () => {
     expect(steps.slice(3, 4)).toEqual(["download package"]);
   });
 
-  // No package Restart is offered where the app cannot restart: these
-  // report as skipped there instead of passing without running.
-  const restartTest = canRestart ? test : test.skip;
-
-  restartTest("Restart from an older package offer does nothing once a later check offers an app update", async () => {
+  test("Restart from an older package offer does nothing once a later check offers an app update", async () => {
     const steps: string[] = [];
     const updater = fakeUpdater(null, steps);
     updater.source.pkg = "9.10.0";
@@ -393,7 +572,7 @@ describe("updates", () => {
     expect(steps.slice(-2)).toEqual(["Updating to nsh-music 9.11.0…", "install 9.11.0/a"]);
   });
 
-  restartTest("Restart into a package during a check waits for it, and restarts when it fails", async () => {
+  test("Restart into a package during a check waits for it, and restarts when it fails", async () => {
     const steps: string[] = [];
     const updater = fakeUpdater(null, steps);
     updater.source.pkg = "9.12.0";
@@ -407,8 +586,10 @@ describe("updates", () => {
     await settle();
     // Nothing collides with the check, which holds the updater.
     expect(steps.slice(2)).toEqual(["check"]);
-    fail(new Error("offline"));
-    await checking;
+    await expectUpdateWarning("update check failed:", "offline", async () => {
+      fail(new Error("offline"));
+      await checking;
+    });
     await settle();
     expect(steps.slice(3)).toEqual(["restart into 9.12.0"]);
   });
@@ -431,6 +612,20 @@ describe("updates", () => {
       "stage",
       "nsh-music 9.13.0 will install on quit.",
       "check",
+    ]);
+  });
+
+  test("On quit downloads a replaced archive before staging it", async () => {
+    const steps: string[] = [];
+    const updater = fakeUpdater({ version: "9.13.1", sha256: "a" }, steps);
+    const { last, opts } = recorder(steps, true);
+    await checkForUpdates(opts, updater);
+    updater.source.release = { version: "9.13.1", sha256: "b" };
+    await checkForUpdates(opts, updater);
+    last.secondary?.run();
+    await settle();
+    expect(steps.slice(-4)).toEqual([
+      "Downloading nsh-music 9.13.1…", "download", "stage", "nsh-music 9.13.1 will install on quit.",
     ]);
   });
 

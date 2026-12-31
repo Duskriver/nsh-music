@@ -9,44 +9,12 @@ use std::{
 use zeroize::Zeroizing;
 
 const PREFIX: &str = "nsh-music-v1:";
-#[cfg(not(test))]
+#[cfg(any(not(test), target_vendor = "apple", windows, target_os = "android"))]
 const SERVICE: &str = "io.github.duskriver.nsh-music";
 
-#[cfg(all(not(test), any(target_os = "android", windows)))]
-#[path = "vault/encrypted.rs"]
+#[cfg(any(target_vendor = "apple", windows, target_os = "android"))]
+#[path = "vault/secure.rs"]
 mod store;
-
-#[cfg(all(not(test), target_vendor = "apple"))]
-mod store {
-    use super::*;
-    use security_framework::passwords;
-
-    pub(super) fn put(key: &str, value: &[u8]) -> io::Result<()> {
-        let options = passwords::PasswordOptions::new_generic_password(SERVICE, key);
-        #[cfg(target_os = "ios")]
-        let options = {
-            use security_framework::access_control::{ProtectionMode, SecAccessControl};
-            let mut options = options;
-            options.set_access_control(
-                SecAccessControl::create_with_protection(
-                    Some(ProtectionMode::AccessibleWhenUnlockedThisDeviceOnly),
-                    0,
-                )
-                .map_err(|_| unavailable())?,
-            );
-            options
-        };
-        passwords::set_generic_password_options(value, options).map_err(|_| unavailable())
-    }
-
-    pub(super) fn get(key: &str) -> io::Result<Vec<u8>> {
-        passwords::get_generic_password(SERVICE, key).map_err(|_| unavailable())
-    }
-
-    pub(super) fn remove(key: &str) -> io::Result<()> {
-        passwords::delete_generic_password(SERVICE, key).map_err(|_| unavailable())
-    }
-}
 
 #[cfg(all(not(test), target_os = "linux"))]
 mod store {
@@ -73,7 +41,7 @@ mod store {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod store {
     use super::*;
     use std::{collections::BTreeMap, sync::Mutex};
@@ -135,6 +103,7 @@ pub(super) fn load(path: &Path) -> io::Result<Option<super::client::StoredSessio
 }
 
 pub(super) fn save(path: &Path, value: String) -> io::Result<()> {
+    let value = Zeroizing::new(value);
     let dir = path.parent().ok_or_else(unavailable)?;
     fs::create_dir_all(dir)?;
     let old = match fs::read_to_string(path) {
@@ -149,7 +118,6 @@ pub(super) fn save(path: &Path, value: String) -> io::Result<()> {
     let mut file = tempfile::NamedTempFile::new_in(dir)?;
     file.write_all(key.as_bytes())?;
     file.as_file().sync_all()?;
-    let value = Zeroizing::new(value);
     store::put(&key, value.as_bytes())?;
     let result = store::get(&key).and_then(|bytes| {
         let saved = Zeroizing::new(bytes);

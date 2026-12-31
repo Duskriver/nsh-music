@@ -2,7 +2,7 @@
 // colour, opaque, with a one-pixel rim; it reads nothing behind it
 // (a glass that did cost a picture of the page under it on every frame of
 // a scroll, more than a 120 Hz frame has). Over it, in a layer of its own,
-// the music's light (an effect in the cover's colours,
+// the music's light (an effect in the theme's colours,
 // src/platform/audio.ts); the controls are drawn on top as they are.
 //
 // Every effect is `fn glow(p: vec2f, uv: vec2f) -> vec4f`: the light's
@@ -11,7 +11,7 @@
 // systems, the demo) effects run at a resting level; paused, they hold
 // still; with reduced motion they rest. In a terminal: a plain box.
 
-import { Animated, type AnimatedValue, cleanup, computed, createAnimatedValue, Easing, effect, type JSX, lifecycle, reduceMotion, Shader, signal, token, View } from "nsh";
+import { Animated, type AnimatedValue, cleanup, computed, createAnimatedValue, Easing, effect, type JSX, lifecycle, linkedSignal, reduceMotion, Shader, token, View } from "nsh";
 import { audioLevels, liveValues, ZERO_FRAME } from "../../platform/audio";
 import { alpha } from "../../state/tint";
 import { terminal } from "./controls";
@@ -82,7 +82,7 @@ fn vivid(c: vec3f) -> vec3f {
   return mix(vec3f(0.85), mix(vec3f(0.3), vec3f(1.0), pure), chroma);
 }
 
-// The light's colour, held in a band of brightness: the cover's hue, never
+// The light's colour, held in a band of brightness: the theme's hue, never
 // so bright that the controls over it lose their contrast.
 fn tame(c: vec3f) -> vec3f {
   let v = vivid(c);
@@ -90,7 +90,7 @@ fn tame(c: vec3f) -> vec3f {
   return clamp(v * (0.32 / max(lum, 0.05)), vec3f(0.0), vec3f(0.9));
 }
 
-// The cover's three colours in a loop that travels (the phase), so they
+// The three colour stops in a loop that travels (the phase), so they
 // change places as the music plays; x is where along it, 0..1.
 fn cycle(x: f32) -> vec3f {
   let q = fract(x + uniforms.phase) * 3.0;
@@ -577,7 +577,7 @@ fn glow(p: vec2f, uv: vec2f) -> vec4f {
 // to the next and flickering on a quick clock of its own. Which pairs burn
 // changes every few seconds, and an arc comes and goes as its part of the
 // spectrum is loud; on the beat they flare and swell. Crisp: hard white
-// cores, anti-aliased, with only a narrow rim of the cover's colour.
+// cores, anti-aliased, with only a narrow rim of the theme's colour.
 const CURRENT = /* wgsl */ `
 // Smooth noise along x, -1..1.
 fn e_wave(x: f32, seed: f32) -> f32 {
@@ -705,7 +705,7 @@ fn shade(uv: vec2f) -> vec4f {
 
 // As LIGHT_TAIL, but white stays white (a light grey, held below the
 // controls' own white), and the coloured part (small, brief light) keeps
-// the cover's hue vivid.
+// the theme's hue vivid.
 const WHITE_TAIL = /* wgsl */ `
 fn shade(uv: vec2f) -> vec4f {
   let p = uv * nsh.size;
@@ -713,7 +713,7 @@ fn shade(uv: vec2f) -> vec4f {
   if (inside <= 0.001) { return vec4f(0.0); }
   let g = glow(p, uv);
   let chroma = max(max(g.r, g.g), g.b) - min(min(g.r, g.g), g.b);
-  // The coloured light (thin, small, brief) keeps the cover's hue vivid.
+  // The coloured light (thin, small, brief) keeps the theme's hue vivid.
   let rgb = mix(vec3f(0.72), vivid(g.rgb) * 0.9, smoothstep(0.04, 0.3, chroma));
   let light = clamp(g.a, 0.0, 1.0) * uniforms.strength * inside;
   let noise = (fract(52.9829189 * fract(dot(p * nsh.scale, vec2f(0.06711056, 0.00583715)))) - 0.5) / 255.0;
@@ -740,9 +740,6 @@ const LIGHTS = {
 } as const;
 
 export type ToolbarEffect = keyof typeof LIGHTS;
-
-/** How many of the cover's colours each effect uses (up to four). */
-const EFFECT_COLORS = 3;
 
 export const TOOLBAR_EFFECTS = Object.keys(LIGHTS) as ToolbarEffect[];
 
@@ -794,7 +791,7 @@ function lightVisible(): boolean {
  * numbers are animated values set as the levels change, so the uniforms
  * themselves (and the layer) change only with the colours, the effect or
  * the size. */
-function lightUniforms(props: { effect: ToolbarEffect; colors: string[]; playing: boolean }) {
+function lightUniforms(props: { effect: ToolbarEffect; playing: boolean }) {
   const audio = audioLevels();
   const on = computed(() => props.playing && lightVisible() && !reduceMotion());
   const live = liveValues(SLOTS);
@@ -809,7 +806,7 @@ function lightUniforms(props: { effect: ToolbarEffect; colors: string[]; playing
   const phase = createAnimatedValue(0);
   const clock = createAnimatedValue(0);
   // Whether the music's frames come now: the clock then steps with them.
-  const fed = signal(false);
+  const fed = linkedSignal(() => on() && audio() !== ZERO_FRAME);
   let started = 0;
   effect(() => {
     if (!on()) {
@@ -855,7 +852,6 @@ function lightUniforms(props: { effect: ToolbarEffect; colors: string[]; playing
       }
       for (let i = 0; i < SLOTS; i++) live.set(i, 0);
       live.set(SINCE, 2);
-      fed.set(false);
       return;
     }
     const a = audio();
@@ -864,7 +860,6 @@ function lightUniforms(props: { effect: ToolbarEffect; colors: string[]; playing
       const t = (lastFrame - started) / 1000;
       live.set(PHASE, (t / PHASE_S) % 1);
       live.set(CLOCK, t % CLOCK_S);
-      fed.set(true);
       if (watch === null) watchFrames();
     }
     // Without metering, a resting level keeps the light alive.
@@ -888,9 +883,9 @@ function lightUniforms(props: { effect: ToolbarEffect; colors: string[]; playing
   const v = live.values;
   const bands = (from: number) => [v[BAND0 + from], v[BAND0 + from + 1], v[BAND0 + from + 2], v[BAND0 + from + 3]];
   const palette = () => {
-    const given = props.colors.length ? props.colors : [String(token("primary"))];
-    const at = (i: number) => given[Math.min(i, EFFECT_COLORS - 1) % given.length];
-    return { c0: at(0), c1: at(1), c2: at(2), c3: at(3) };
+    // Both backends return empty cover palettes. Track the theme directly.
+    const primary = String(token("primary"));
+    return { c0: primary, c1: primary, c2: primary, c3: primary };
   };
   return {
     on,
@@ -921,9 +916,6 @@ function lightUniforms(props: { effect: ToolbarEffect; colors: string[]; playing
  * (cheap, with the music), and the controls on top, drawn as they are. */
 export function PlayerGlass(props: {
   effect: ToolbarEffect;
-  /** The cover's colours, most telling first; an effect takes the first it
-   * needs, repeating them when the cover has fewer. */
-  colors: string[];
   hasTrack: boolean;
   playing: boolean;
   radius?: number;
@@ -962,7 +954,7 @@ export function PlayerGlass(props: {
 /** The music's light along the bottom of its parent (`absolute`, first
  * child), the crests reaching up to `reach` points. Only that strip is
  * drawn: the rest of the page costs nothing. */
-export function MusicLight(props: { effect: ToolbarEffect; colors: string[]; hasTrack: boolean; playing: boolean; reach: number; strength?: number }) {
+export function MusicLight(props: { effect: ToolbarEffect; hasTrack: boolean; playing: boolean; reach: number; strength?: number }) {
   if (terminal) return <View class="hidden" />;
   const light = lightUniforms(props);
   // Each effect its own height (only that strip is drawn).

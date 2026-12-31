@@ -2,31 +2,7 @@
 //! instance, collection and engine teardown all release the same guard.
 
 use nsh_core::{element::lifecycle, platform::Lifecycle, prelude::*};
-
-#[cfg(target_os = "android")]
-mod android;
-#[cfg(target_os = "ios")]
-mod ios;
-#[cfg(target_os = "linux")]
-mod linux;
-#[cfg(target_os = "macos")]
-mod macos;
-#[cfg(target_os = "windows")]
-mod windows;
-
-#[cfg(target_os = "android")]
-use android as platform;
-#[cfg(target_os = "ios")]
-use ios as platform;
-#[cfg(target_os = "linux")]
-use linux as platform;
-#[cfg(target_os = "macos")]
-use macos as platform;
-#[cfg(target_os = "windows")]
-use windows as platform;
-
-#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
-const REASON: &str = "nsh-music is showing lyrics";
+use nsh_wake_lock::{WakeLock, WakeLockGuard, WakeLockOptions};
 
 /// Keeps the display on while the user follows the lyrics. Call `dispose()`
 /// as soon as playback pauses or the lyrics leave the foreground.
@@ -62,24 +38,21 @@ async fn while_active<T, F: Future<Output = Result<T, String>>>(
 }
 
 #[cfg(any(target_os = "android", target_os = "ios"))]
-type Lease = platform::Guard;
+type Lease = WakeLockGuard;
 
 #[cfg(any(target_os = "android", target_os = "ios"))]
 async fn acquire() -> Result<Lease, String> {
-    nsh_core::element::run_on_main_thread(platform::acquire)
-        .await
-        .map_err(|error| error.to_string())?
+    hold_display(WakeLock::new()).await
 }
 
-// A D-Bus round trip or system power request must never stall the player.
-// Keep the runtime handle for release from a JS finalizer, outside a task.
-#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+// D-Bus and power requests can block, including release from a JS finalizer.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 struct Lease {
     runtime: tokio::runtime::Handle,
-    guard: Option<platform::Guard>,
+    guard: Option<WakeLockGuard>,
 }
 
-#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 impl Drop for Lease {
     fn drop(&mut self) {
         let guard = self.guard.take();
@@ -87,68 +60,67 @@ impl Drop for Lease {
     }
 }
 
-#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 async fn acquire() -> Result<Lease, String> {
     nsh_core::element::blocking(|| {
+        let runtime = tokio::runtime::Handle::current();
+        let guard = runtime.block_on(hold_display(WakeLock::new()))?;
         Ok(Lease {
-            runtime: tokio::runtime::Handle::current(),
-            guard: Some(platform::acquire()?),
+            runtime,
+            guard: Some(guard),
         })
     })
     .await
     .map_err(|error| error.to_string())?
 }
 
-#[cfg(not(any(
-    target_os = "macos",
-    target_os = "windows",
-    target_os = "linux",
-    target_os = "android",
-    target_os = "ios"
-)))]
-type Lease = ();
-
-#[cfg(not(any(
-    target_os = "macos",
-    target_os = "windows",
-    target_os = "linux",
-    target_os = "android",
-    target_os = "ios"
-)))]
-async fn acquire() -> Result<Lease, String> {
-    Err("Display requests are unavailable on this platform".into())
+async fn hold_display(lock: WakeLock) -> Result<WakeLockGuard, String> {
+    let mut options = WakeLockOptions::default();
+    options.display = true;
+    options.app_name = Some("NSH Music".into());
+    options.app_reverse_domain = Some("io.github.duskriver.nsh-music".into());
+    options.reason = Some("nsh-music is showing lyrics".into());
+    lock.acquire(&options)
+        .await
+        .map_err(|error| error.to_string())
 }
 
 #[cfg(test)]
 mod tests {
-    use super::while_active;
+    use super::*;
+    use nsh_wake_lock::FakeBackend;
     use std::cell::Cell;
 
-    struct TestGuard<'a>(&'a Cell<bool>);
-    impl Drop for TestGuard<'_> {
-        fn drop(&mut self) {
-            self.0.set(false);
-        }
+    #[tokio::test(flavor = "current_thread")]
+    async fn each_view_holds_only_its_own_display_request() {
+        let backend = FakeBackend::new();
+        let lock = WakeLock::with_backend(backend.clone());
+        let first = hold_display(lock.clone()).await.unwrap();
+        let second = hold_display(lock).await.unwrap();
+        let options = backend.last_options().unwrap();
+        assert!(options.display && !options.idle && !options.sleep);
+        assert_eq!(backend.active_ids().len(), 2);
+        drop(first);
+        assert_eq!(backend.active_ids().len(), 1);
+        drop(second);
+        assert!(backend.active_ids().is_empty());
+        assert_eq!(backend.releases(), 2);
     }
 
     #[tokio::test(flavor = "current_thread")]
     async fn a_late_request_releases_as_soon_as_it_finishes() {
+        let backend = FakeBackend::new();
+        let lock = WakeLock::with_backend(backend.clone());
         let active = Cell::new(false);
-        let held = Cell::new(false);
         let request = || async {
-            held.set(true);
             active.set(false);
-            Ok(TestGuard(&held))
+            hold_display(lock.clone()).await
         };
-        let inactive: Result<(), String> =
-            while_active(|| active.get(), || async { panic!("inactive request") }).await;
-        assert!(inactive.is_err());
+        assert!(while_active(|| active.get(), request).await.is_err());
+        assert_eq!(backend.acquires(), 0);
         active.set(true);
         assert!(while_active(|| active.get(), request).await.is_err());
-        assert!(!held.get());
-        let guard = while_active(|| true, request).await.unwrap();
-        assert!(held.get());
-        drop(guard);
-        assert!(!held.get());
+        assert!(backend.active_ids().is_empty());
+        assert_eq!(backend.releases(), 1);
     }
 }

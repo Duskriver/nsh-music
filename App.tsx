@@ -4,7 +4,7 @@
 // shortcuts, and installs the desktop integration (`src/platform`). Pages
 // and state live under `src/`.
 
-import { cleanup, keymap, mount, safeArea, signal, View } from "nsh";
+import { cleanup, keymap, mount, platform, safeArea, signal, View } from "nsh";
 import { layout } from "./src/components/layout";
 import { NowPlayingSheet } from "./src/components/player/now-playing";
 import { MINI_PLAYER_GAP, MINI_PLAYER_HEIGHT, miniPlayerShown } from "./src/components/player/player-bar";
@@ -31,7 +31,7 @@ import { hideOnClose } from "./src/state/settings";
 /** How often a long-running app looks for updates again. */
 const UPDATE_EVERY = 6 * 60 * 60 * 1000;
 
-/** The desktop integration: the tray and hide-on-close, the system's media
+/** Platform integration: the tray and hide-on-close, the system's media
  * keys and Now Playing, Omarchy's theme, and updates. Each piece does
  * nothing where its platform has none; everything goes with the root. */
 function installPlatform() {
@@ -47,7 +47,8 @@ function installPlatform() {
     showNowPlaying: () => setNowPlayingOpen(true),
     hideOnClose,
   });
-  installMediaControls({
+  // A preview must not take over the iOS audio session.
+  if (platform.os !== "ios" || !isDemo) installMediaControls({
     // The position where it is now, so the system's own clock runs on from it.
     player: () => {
       const p = player();
@@ -62,7 +63,7 @@ function installPlatform() {
     raise: shell.showWindow,
   });
   followSystemTheme();
-  // The demo (tests, the web, phones) is no release to update.
+  // Demo backends have no installed release to update.
   if (!isDemo) {
     const check = () => void checkForUpdates({ notify: (message, action, secondary) => announce(message, action, secondary) });
     check();
@@ -85,7 +86,7 @@ function Shortcuts() {
 }
 
 function App() {
-  if (layout() !== "terminal") installPlatform();
+  if (platform.os !== "web" && layout() !== "terminal") installPlatform();
   const tabsHeight = signal<number | null>(null);
   const toastOffset = () => {
     if (layout() !== "phone") return layout() === "desktop" ? 96 : 140;

@@ -14,11 +14,13 @@ import {
   batch,
   cleanup,
   type CompositeAnimation,
+  computed,
   createAnimatedValue,
   createMotion,
   type Easing,
   effect,
   LayoutAnimation,
+  linkedSignal,
   platform,
   reduceMotion,
   signal,
@@ -30,6 +32,17 @@ import {
 } from "nsh";
 import { DURATION, EASING, SPRING } from "./tokens";
 import { phoneLayout } from "../layout";
+
+/** Keep a previously visible layer mounted through its exit. The caller
+ * clears the flag at completion. Reopening cancels the exit, and repeated
+ * updates while hidden must not start another one. */
+export function exitPending(visible: () => boolean) {
+  const phase = computed<"initial" | "shown" | "leaving">((previous) => {
+    if (visible()) return "shown";
+    return previous === "shown" || previous === "leaving" ? "leaving" : "initial";
+  });
+  return linkedSignal(() => phase() === "leaving" && !untracked(reduceMotion));
+}
 
 /** Tracks whether a mobile list is actively being scrolled/flung so ambient
  * shaders (e.g. MiniPlayer's PlayerGlass) yield the frame budget to scrolling. */
@@ -190,14 +203,16 @@ function leanMotion<C extends LeanChannel>(channels: readonly C[]) {
  * it goes. Read `style` where it binds (`style={m.style}`): it follows. */
 export function lazyMotion(options?: MotionOptions) {
   const made = signal<Motion | null>(null);
-  const get = (): Motion => {
-    let m = untracked(made);
+  // Lazy allocation is imperative. A caller tracking a glyph or a label
+  // must not subscribe to the motion it creates and replay the entrance.
+  const get = (): Motion => untracked(() => {
+    let m = made();
     if (!m) {
       m = createMotion(options);
       made.set(m);
     }
     return m;
-  };
+  });
   return {
     /** The motion's style once it is made (tracked). */
     get style() {

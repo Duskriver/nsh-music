@@ -21,7 +21,8 @@ application = [
 # Linked as a path nshm (`nsh.json` `"dependencies"`) with per-target filtering,
 # so `nsh-core` uses a crates.io version requirement that `nsh` patches to match
 # whichever CLI (release, nightly, or local checkout) is building the app.
-nsh-core = "0.10.1"
+nsh-core = "0.12.0"
+nsh-wake-lock = "=0.7.1"
 zeroize = "1"
 log = "0.4"
 serde = { version = "1", features = ["derive", "rc"] }
@@ -69,47 +70,43 @@ cpal = "0.18"
 dirs = "7"
 
 [target.'cfg(target_os = "android")'.dependencies]
-nsh-android = { package = "nsh-platform-android", version = "0.10.1", default-features = false }
-jni = "0.21"
+nsh-android = { package = "nsh-platform-android", version = "0.12.0", default-features = false }
 ndk = { version = "0.9", default-features = false, features = ["audio"] }
 ndk-context = "0.1"
 sha2 = "0.11"
 
-# Platform integrations (src/media.rs, src/theme.rs): desktop only.
+# Desktop media controls. Omarchy theme watching is Linux only.
 [target.'cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))'.dependencies]
 souvlaki = { version = "0.9", default-features = false, features = ["use_zbus"] }
-notify = "9"
 
 [target.'cfg(target_os = "windows")'.dependencies]
-windows-native-keyring-store = "1.1"
-aes-gcm = "0.11"
 sha2 = "0.11"
-windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_System_Threading", "Win32_System_Power"] }
+windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_System_Threading"] }
 
-[target.'cfg(any(target_os = "windows", target_os = "linux"))'.dependencies]
-keyring-core = "1"
+# Use the legacy per-platform service names. Linux keeps its unscoped
+# Secret Service entries and can still build without GTK for TUI and CI.
+[target.'cfg(any(target_vendor = "apple", target_os = "android", windows))'.dependencies]
+nsh-secure-storage = "=0.6.1"
 
 [target.'cfg(target_os = "linux")'.dependencies]
+keyring-core = "1"
+notify = "9"
 zbus-secret-service-keyring-store = { version = "1.0.1", default-features = false, features = ["rt-async-io-crypto-rust"] }
-zbus = { version = "5", features = ["blocking-api"] }
 
-[target.'cfg(target_vendor = "apple")'.dependencies]
+# Exercise Windows file compatibility on macOS with an in-memory keyring.
+[target.'cfg(any(target_os = "macos", windows))'.dev-dependencies]
+keyring-core = "1"
+sha2 = "0.11"
+
+[target.'cfg(target_os = "macos")'.dev-dependencies]
 security-framework = "3.7"
-
-[target.'cfg(target_os = "macos")'.dependencies]
-core-foundation = "0.10"
-
-[target.'cfg(target_os = "ios")'.dependencies]
-objc2 = "0.6"
-objc2-ui-kit = { version = "0.3", default-features = false, features = ["std", "UIApplication", "UIResponder"] }
-dispatch2 = "0.3"
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(nsh_music_describe)"] }
 
 [dev-dependencies]
-nsh-engine = "0.10.1"
-nsh-testing = "0.10.1"
+nsh-core = { version = "0.12.0", features = ["declarations", "shader"] }
+nsh-i18n = { version = "0.12.0", features = ["build"] }
 
 [profile.release]
 opt-level = "z"

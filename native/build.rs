@@ -64,7 +64,6 @@ fn main() {
         .arg(&classes)
         .arg(source.join("MediaBridge.java"))
         .arg(source.join("RoomDiscovery.java"))
-        .arg(source.join("SessionKey.java"))
         .arg(source.join("PlaybackWidget.java"))
         .arg(source.join("PlaybackService.java")));
 

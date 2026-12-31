@@ -290,9 +290,6 @@ export interface Backend {
   likedSongs(force?: boolean): Promise<Collection>;
   library(force?: boolean): Promise<Library>;
   me(force?: boolean): Promise<Me>;
-  /** A cover image's colours (`#rrggbb`), most telling first; empty when
-   * unknown. */
-  coverColors(imageUrl: string): Promise<string[]>;
   /** A track's lyrics by URI (no lines when it has none). */
   lyrics(trackUri: string, force?: boolean): Promise<Lyrics>;
 

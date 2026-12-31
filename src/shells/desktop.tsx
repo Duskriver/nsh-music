@@ -2,11 +2,11 @@
 // and the pages on the right with the player floating over their bottom, a
 // pill the pages scroll behind.
 
-import { Animated, cleanup, type CompositeAnimation, createAnimatedValue, effect, reduceMotion, signal, untracked, View } from "nsh";
+import { Animated, cleanup, type CompositeAnimation, createAnimatedValue, effect, reduceMotion, untracked, View } from "nsh";
 import { Toolbar } from "nsh/base";
 import { Region } from "../components/ui/regions";
 import { barSize, openSidebarWidth, railSidebar, sidebarShown } from "../components/layout";
-import { animateLayoutOn } from "../components/ui/motion";
+import { animateLayoutOn, exitPending } from "../components/ui/motion";
 import { DURATION, EASING, SPRING } from "../components/ui/tokens";
 import { Sidebar } from "../components/library/sidebar";
 import { PlayerBar } from "../components/player/player-bar";
@@ -40,7 +40,7 @@ export function DesktopShell() {
 
   const initialShown = untracked(sidebarShown);
   const slide = createAnimatedValue(initialShown ? 0 : -(untracked(openSidebarWidth) + SHELL_GAP));
-  const visible = signal(initialShown);
+  const closing = exitPending(sidebarShown);
   let running: CompositeAnimation | null = null;
   let lastShown = initialShown;
   let gen = 0;
@@ -49,18 +49,17 @@ export function DesktopShell() {
     const shown = sidebarShown();
     if (shown === lastShown) return;
     lastShown = shown;
+    const reversing = running !== null;
     running?.stop();
     running = null;
     const token = ++gen;
     const offX = -(untracked(openSidebarWidth) + SHELL_GAP);
     if (shown) {
-      const wasVisible = untracked(visible);
-      visible.set(true);
       if (reduceMotion()) {
         slide.set(0);
         return;
       }
-      if (!wasVisible) slide.set(offX);
+      if (!reversing) slide.set(offX);
       running = Animated.spring(slide, { toValue: 0, ...SPRING.snappy });
       void running.start(({ finished }) => {
         if (finished && token === gen) running = null;
@@ -68,14 +67,13 @@ export function DesktopShell() {
     } else {
       if (reduceMotion()) {
         slide.set(offX);
-        visible.set(false);
         return;
       }
       running = Animated.timing(slide, { toValue: offX, duration: DURATION.base, easing: EASING.out });
       void running.start(({ finished }) => {
         if (finished && token === gen) {
           running = null;
-          visible.set(false);
+          closing.set(false);
         }
       });
     }
@@ -101,6 +99,7 @@ export function DesktopShell() {
       <View class="flex-1 px-2 pb-2" style={{ paddingTop: titleBarArea().height > 0 ? 0 : 8 }}>
         <View class="relative flex-1 overflow-hidden">
           <View
+            testID="sidebar"
             accessibilityElementsHidden={!sidebarShown()}
             class="bg-sidebar"
             style={{
@@ -111,7 +110,7 @@ export function DesktopShell() {
               zIndex: 10,
               width: openSidebarWidth(),
               pointerEvents: sidebarShown() ? "auto" : "none",
-              visibility: visible() ? "visible" : "hidden",
+              visibility: closing() || sidebarShown() ? "visible" : "hidden",
               transform: [{ translateX: slide }],
             }}
           >

@@ -9,26 +9,26 @@
     },
     {
       "name": "nsh-extra",
-      "version": "0.10.1",
+      "version": "0.12.0",
       "source": "crates.io",
-      "checksum": "sha256-da4511a2b28a8759770fe6597698dd51d4cbff5a889c4f39363a50dd31b8c14e",
-      "dir": "nsh-extra/0.10.1",
+      "checksum": "sha256-4e96809ccd87954e4ae4e071bc26e2eec8e05dc5d9e48c7de852c5fe05e53903",
+      "dir": "nsh-extra/0.12.0",
       "module": "nsh-extra"
     },
     {
       "name": "nsh-icon",
-      "version": "0.2.5",
+      "version": "0.2.6",
       "source": "crates.io",
-      "checksum": "sha256-a432f0b1c3d327f27edc24ceef7cb7b7c964f1eea99ef06e311978ac7d2e81cf",
-      "dir": "nsh-icon/0.2.5",
+      "checksum": "sha256-706260762cf2f8160fbbcb63ee2af6ca8396ad118337844c446c7ba31a161004",
+      "dir": "nsh-icon/0.2.6",
       "module": "nsh-icon"
     },
     {
       "name": "nsh-icon-tabler",
-      "version": "0.2.5",
+      "version": "0.2.6",
       "source": "crates.io",
-      "checksum": "sha256-5802602962704c8467392d228db73815ac8988f6a56457f1f1ad3462ec9ea7d6",
-      "dir": "nsh-icon-tabler/0.2.5",
+      "checksum": "sha256-6b170ca13c0477e3fe249dfdb1f046b78093b1ac01871a8eae04ec67d3d12880",
+      "dir": "nsh-icon-tabler/0.2.6",
       "module": "nsh-icon-tabler/native",
       "exports": {
         "nsh-icon-tabler": "tsx/index.ts"

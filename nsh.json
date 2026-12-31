@@ -7,7 +7,7 @@
     "macos": "assets/icon-macos.png",
     "windows": "assets/icon.png",
     "linux": "assets/icon.png",
-    "ios": "assets/icon.png",
+    "ios": "assets/icon-ios.svg",
     "android": "assets/icon.png",
     "web": "assets/icon.png"
   },
@@ -19,10 +19,11 @@
       "height": 52
     }
   },
-  "minRuntime": "0.10.1",
+  "minRuntime": "0.12.0",
   "ios": {
     "infoPlist": {
       "NSLocalNetworkUsageDescription": "Find and connect to music rooms on your local network.",
+      "UIBackgroundModes": ["audio"],
       "NSBonjourServices": ["_nsh-music._tcp"]
     },
     "entitlements": {
@@ -50,13 +51,16 @@
   "updater": {
     "github": "Duskriver/nsh-music"
   },
+  "resolve": {
+    "alias": { "nsh-music/native": "./src/platform/native-web.ts" }
+  },
   "dependencies": {
     "nsh-app-nsh-music": {
       "path": "native",
       "targets": ["macos", "windows", "linux", "ios", "android"]
     },
-    "nsh-icon-tabler": "^0.2.2",
-    "nsh-icon": "^0.2.2",
-    "nsh-extra": { "version": "^0.10.1", "features": ["share"] }
+    "nsh-icon-tabler": "^0.2.6",
+    "nsh-icon": "^0.2.6",
+    "nsh-extra": { "version": "^0.12.0", "features": ["share"] }
   }
 }

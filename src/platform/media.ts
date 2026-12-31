@@ -15,10 +15,11 @@
 //     raise: shell.showWindow, // installDesktopShell's handle
 //   });
 //
+// iOS uses the NSH MediaSession for metadata and transport actions.
 // Android's engine owns its media session separately from the activity.
 // On Windows the controls start once the app's window exists (SMTC needs one).
 
-import { cleanup, effect, platform } from "nsh";
+import { cleanup, effect, MediaSession, platform } from "nsh";
 import { MediaControls } from "nsh-music/native";
 
 /** What the media controls read from the player (store.player() fits). */
@@ -63,12 +64,63 @@ export function needsPlaybackUpdate(
   return Math.abs(now.positionMs - expected) > JUMP_MS;
 }
 
+// NSH owns the iOS Now Playing session. Publish transport handlers only
+// while a track exists, and release the session when the queue is cleared.
+export function iosMediaSession(
+  session: typeof MediaSession,
+  actions: Pick<MediaControlsOptions, "play" | "pause">,
+) {
+  let current: { title: string; artist: string; album: string; playing: boolean } | undefined;
+  let disabled = false;
+
+  function clear() {
+    if (!current) return;
+    current = undefined;
+    for (const action of ["play", "pause", "stop"] as const) {
+      try { session.setActionHandler(action, null); } catch { /* capability revoked */ }
+    }
+    try { session.playbackState = "none"; } catch { /* capability revoked */ }
+    try { session.metadata = null; } catch { /* capability revoked */ }
+  }
+
+  function update(track: MediaPlayerView) {
+    if (disabled) return;
+    const { title, artist, album, playing } = track;
+    if (!title) return clear();
+    const last = current;
+    const changed = !last || last.title !== title || last.artist !== artist || last.album !== album;
+    if (!changed && last.playing === playing) return;
+    current = { title, artist, album, playing };
+    try {
+      if (!last) {
+        session.setActionHandler("play", actions.play);
+        session.setActionHandler("pause", actions.pause);
+        session.setActionHandler("stop", actions.pause);
+      }
+      if (changed) session.metadata = { title, artist: artist || null, album: album || null };
+      if (!last || playing !== last.playing) session.playbackState = playing ? "playing" : "paused";
+    } catch (error) {
+      disabled = true;
+      clear();
+      console.warn("media session unavailable:", error);
+    }
+  }
+
+  return { update, clear };
+}
+
 /**
  * Connects the player to the system's media controls until the calling
  * component goes. Returns whether this platform has them.
  */
 export function installMediaControls(opts: MediaControlsOptions): boolean {
-  if (platform.os === "android") return false;
+  if (platform.os === "android" || platform.os === "web") return false;
+  if (platform.os === "ios") {
+    const session = iosMediaSession(MediaSession, opts);
+    effect(() => session.update(opts.player()));
+    cleanup(session.clear);
+    return true;
+  }
   let controls: MediaControls;
   try {
     controls = new MediaControls();

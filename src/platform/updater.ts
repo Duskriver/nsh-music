@@ -44,10 +44,9 @@
 // Upload the archives and/or package, then latest.json and latest.json.sig,
 // as assets of a published (not draft, not prerelease) GitHub Release.
 
-import { openUrl, platform, signal } from "nsh";
-import { isAvailable as canRestart } from "nsh/desktop";
+import { lifecycle, openUrl, platform, signal } from "nsh";
 import * as nshUpdater from "nsh/updater";
-import { AndroidUpdate } from "nsh-music/native";
+import { AndroidUpdate, Version } from "nsh-music/native";
 import { t } from "../i18n";
 
 /** Where `checkForUpdates` reports what it found. */
@@ -75,6 +74,16 @@ export type Updater = Pick<
   | "restartToPackage"
 >;
 
+const androidInstaller = {
+  active: () => lifecycle() === "active",
+  supportsVerification: () => Version.api() >= 6,
+  verify: (version: string) => AndroidUpdate.verifyDownloaded(version),
+  legacy: (version: string, url: string) => AndroidUpdate.downloadAndInstall(version, url),
+  openStore: (url: string) => openUrl(url),
+};
+
+type AndroidInstaller = typeof androidInstaller;
+
 /** Where the updates of one `nsh/updater` stand (tests pass their own). */
 interface State {
   /** The check in progress, if any: it holds `nsh/updater`, which runs one
@@ -86,7 +95,7 @@ interface State {
    * Restart or On quit: its version and archive URL. `checkForUpdate`
    * keeps the download of the same version only while the manifest's
    * archive (its SHA-256, which it does not report) stays the same, so
-   * `restart` downloads again when it finds the download gone. */
+   * either install action downloads again when it finds the download gone. */
   downloaded?: { version: string; url: string };
   /** The app version already staged with `installOnQuit`, so later checks
    * don't re-notify for the same update. */
@@ -111,7 +120,7 @@ function stateOf(updater: Updater): State {
 
 /**
  * Checks for a newer build of the app's TSX (downloaded, it runs from the
- * next start; on the desktops the user can restart into it now), and when
+ * next start unless the user chooses to restart into it now), and when
  * there is none, for a newer app. An app this run can install is
  * downloaded first, as a package is, and offered once it is ready: Restart
  * installs and relaunches now, while On quit stages it quietly to swap
@@ -121,17 +130,21 @@ function stateOf(updater: Updater): State {
  * Resolves when done; never rejects. In development runs and on the web
  * it finds nothing.
  */
-export function checkForUpdates(opts: UpdateOptions, updater: Updater = nshUpdater): Promise<void> {
+export function checkForUpdates(
+  opts: UpdateOptions,
+  updater: Updater = nshUpdater,
+  android: AndroidInstaller | undefined = platform.os === "android" ? androidInstaller : undefined,
+): Promise<void> {
   const state = stateOf(updater);
   if (state.checking || state.installing) return Promise.resolve();
-  const check = runCheck(state, opts, updater).finally(() => {
+  const check = runCheck(state, opts, updater, android).finally(() => {
     state.checking = undefined;
   });
   state.checking = check;
   return check;
 }
 
-async function runCheck(state: State, opts: UpdateOptions, updater: Updater): Promise<void> {
+async function runCheck(state: State, opts: UpdateOptions, updater: Updater, android?: AndroidInstaller): Promise<void> {
   try {
     const pkg = await updater.checkForPackage();
     if (pkg) {
@@ -139,12 +152,12 @@ async function runCheck(state: State, opts: UpdateOptions, updater: Updater): Pr
       // The package replaces what an earlier check offered: it runs from
       // the next start.
       const offer = ++state.offered;
-      if (canRestart) {
-        opts.notify(`nsh-music ${pkg.version} is ready.`, {
-          label: "Restart",
-          run: () => void runAction(state, offer, () => restartToPackage(updater)),
-        });
-      }
+      // NSH also restarts signed packages in place on iOS and Android.
+      // Only the user's action may interrupt the current session.
+      opts.notify(`nsh-music ${pkg.version} is ready.`, {
+        label: "Restart",
+        run: () => void runAction(state, offer, () => restartToPackage(updater)),
+      });
       return;
     }
     const app = await updater.checkForUpdate();
@@ -158,8 +171,8 @@ async function runCheck(state: State, opts: UpdateOptions, updater: Updater): Pr
       return;
     }
     if (state.staged === app.version) return;
-    if (platform.os === "android") {
-      offerAndroidUpdate(state, offer, app, opts);
+    if (android) {
+      offerAndroidUpdate(state, offer, app, opts, updater, android);
       return;
     }
     if (app.canInstall) {
@@ -201,22 +214,65 @@ async function runCheck(state: State, opts: UpdateOptions, updater: Updater): Pr
 function offerAndroidUpdate(
   state: State,
   offer: number,
-  app: Pick<nshUpdater.AppUpdate, "version" | "url">,
+  app: nshUpdater.AppUpdate,
   opts: UpdateOptions,
+  updater: Updater,
+  android: AndroidInstaller,
 ) {
+  const { version, url } = app;
+  const release = /^[a-zA-Z0-9.+-]+$/.test(version)
+    && url === `https://github.com/Duskriver/nsh-music/releases/download/v${version}/nsh-music-android.apk`;
+  const available = t("settings.updates.androidAvailable", { version });
+  const label = t("settings.updates.androidDownload");
+  if (!release) {
+    if (!app.canInstall && url.startsWith("https://play.google.com/store/apps/details?")) {
+      opts.notify(available, {
+        label,
+        run: () => void runAction(state, offer, async () => {
+          const result = await android.openStore(url).catch(() => null);
+          if (!result?.opened) opts.notify(t("settings.updates.androidFailed"));
+        }),
+      });
+    } else {
+      opts.notify(t("settings.updates.androidFailed"));
+    }
+    return;
+  }
+
+  // A new check can change the digest without changing the URL or version.
+  // Reuse a verified download only for retries within the same offer.
+  let ready = false;
   const start = () => void runAction(state, offer, async () => {
-    androidDownload.set(true);
-    opts.notify(t("settings.updates.androidDownloading"));
     try {
-      if (!await AndroidUpdate.downloadAndInstall(app.version, app.url)) {
+      if (!ready) {
+        androidDownload.set(true);
+        opts.notify(t("settings.updates.androidDownloading"));
+        if (!app.canInstall || !android.supportsVerification()) {
+          // Link-only releases have their digest in sha256sums.
+          if (await android.legacy(version, url)) return;
+        } else {
+          await updater.downloadUpdate();
+          await android.verify(version);
+          ready = true;
+        }
+      }
+      androidDownload.set(false);
+      if (ready && android.active()) {
+        await updater.installAndRestart();
+      } else {
         opts.notify(t("settings.updates.androidReady"), {
           label: t("settings.updates.androidInstall"),
           run: start,
         });
       }
     } catch (error) {
-      console.warn("Android update failed:", error);
-      opts.notify(t("settings.updates.androidFailed"), {
+      const permission = error && typeof error === "object" && "code" in error
+        && error.code === "ERR_NSH_UPDATE_PERMISSION_REQUIRED";
+      if (!permission) {
+        ready = false;
+        console.warn("Android update failed:", error);
+      }
+      opts.notify(permission ? t("settings.updates.androidPermission") : t("settings.updates.androidFailed"), {
         label: t("settings.updates.androidRetry"),
         run: start,
       });
@@ -224,10 +280,7 @@ function offerAndroidUpdate(
       androidDownload.set(false);
     }
   });
-  opts.notify(t("settings.updates.androidAvailable", { version: app.version }), {
-    label: t("settings.updates.androidDownload"),
-    run: start,
-  });
+  opts.notify(available, { label, run: start });
 }
 
 /** Runs `go` for the action of `offer`, unless a later check offered
@@ -250,22 +303,27 @@ async function restartToPackage(updater: Updater): Promise<void> {
   await updater.restartToPackage().catch((e: unknown) => console.warn("update: restart failed:", e));
 }
 
+/** A check can invalidate the archive even when its URL and version stay
+ * the same. Only NSH knows whether the manifest checksum changed. */
+async function withArchive(updater: Updater, version: string, opts: UpdateOptions, install: () => Promise<void>) {
+  try {
+    await install();
+  } catch (error) {
+    if (!error || typeof error !== "object" || !("code" in error) || error.code !== "ERR_NSH_UPDATE_NOT_DOWNLOADED") {
+      throw error;
+    }
+    opts.notify(`Downloading nsh-music ${version}…`);
+    await updater.downloadUpdate();
+    await install();
+  }
+}
+
 async function installApp(state: State, version: string, opts: UpdateOptions, updater: Updater): Promise<void> {
   try {
-    // Unpacking and checking the new app takes a few seconds before it quits.
-    opts.notify(`Updating to nsh-music ${version}…`);
-    try {
-      await updater.installAndRestart(); // Settles only on failure.
-    } catch (error) {
-      // A later check of the same version found a different archive, and
-      // dropped this one: download that one now, then install it.
-      if (!String(error).includes("nothing is downloaded")) throw error;
-      state.downloaded = undefined;
-      opts.notify(`Downloading nsh-music ${version}…`);
-      await updater.downloadUpdate();
+    await withArchive(updater, version, opts, () => {
       opts.notify(`Updating to nsh-music ${version}…`);
-      await updater.installAndRestart();
-    }
+      return updater.installAndRestart();
+    });
   } catch (error) {
     console.warn("update: install failed:", error);
     // The next check downloads it again.
@@ -277,7 +335,7 @@ async function installApp(state: State, version: string, opts: UpdateOptions, up
 
 async function stageApp(state: State, version: string, opts: UpdateOptions, updater: Updater): Promise<void> {
   try {
-    await updater.installOnQuit();
+    await withArchive(updater, version, opts, () => updater.installOnQuit());
     state.staged = version;
     opts.notify(`nsh-music ${version} will install on quit.`);
   } catch (error) {

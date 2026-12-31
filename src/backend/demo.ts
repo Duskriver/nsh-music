@@ -183,11 +183,6 @@ export class DemoBackend implements Backend {
     return this.#cachedData("library", "", () => fixtures.library(), true, force);
   }
 
-  /** Fixtures have no images; the backdrops fall back to the theme. */
-  async coverColors(_imageUrl: string): Promise<string[]> {
-    return [];
-  }
-
   lyrics(trackUri: string, force = false): Promise<Lyrics> {
     return this.#cachedData("lyrics", trackUri, () => fixtures.lyrics(trackUri), false, force);
   }

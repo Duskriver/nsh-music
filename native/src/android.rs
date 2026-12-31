@@ -1,7 +1,7 @@
 //! JNI access to NSH's process-wide Android application context.
 
-use jni::{
-    JNIEnv, JavaVM,
+use nsh_android::jni::{
+    JNIEnv,
     errors::Result,
     objects::{GlobalRef, JClass, JObject, JValue},
 };
@@ -9,19 +9,11 @@ use jni::{
 pub(crate) fn with_context<T>(
     call: impl FnOnce(&mut JNIEnv<'_>, &JObject<'_>) -> Result<T>,
 ) -> Result<T> {
-    let android = ndk_context::android_context();
-    // NSH initializes ndk-context before app code and keeps both references alive
-    // for the life of the process.
-    let vm = unsafe { JavaVM::from_raw(android.vm().cast()) }?;
-    let mut env = vm.attach_current_thread()?;
-    env.with_local_frame(24, |env| {
+    nsh_android::with_env(|env| {
+        // Application context lives for the process and is available on the session thread.
+        let android = ndk_context::android_context();
         let context = unsafe { JObject::from_raw(android.context().cast()) };
-        let result = call(env, &context);
-        if let Err(jni::errors::Error::JavaException) = &result {
-            env.exception_describe()?;
-            env.exception_clear()?;
-        }
-        result
+        call(env, &context)
     })
 }
 

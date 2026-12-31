@@ -3,7 +3,7 @@
 // line plays from it. Lyrics with no times show as plain words, all alike.
 // With none, the cover can keep their place (`cover`).
 
-import { cleanup, computed, effect, lifecycle, List, type ListRef, reduceMotion, signal, Text, untracked, View } from "nsh";
+import { cleanup, computed, effect, lifecycle, linkedSignal, List, type ListRef, reduceMotion, signal, Text, untracked, View } from "nsh";
 import * as Native from "nsh-music/native";
 import { announce } from "../../state/feedback";
 import { lyricsShown, nowPlayingOpen } from "../../state/overlays";
@@ -132,39 +132,43 @@ function watchDisplay() {
 }
 
 export function lyricClock(read: () => Lyrics | undefined) {
-  const current = signal(-1);
-  const sung = signal(0);
   const timingKey = computed(() => {
     const p = player();
     return `${p.trackUri}|${p.positionMs}|${p.at}|${p.playing}|${Boolean(p.buffering)}|${p.durationMs}`;
   });
-  effect(() => {
+  // Reset on new lyrics or a seek. Between those changes, a timer advances
+  // the sample only at the next line or syllable, never on a display frame.
+  const sample = linkedSignal(() => {
+    timingKey();
+    read();
+    return Date.now();
+  });
+  const frame = computed(() => {
     const lyrics = read();
     timingKey();
     const p = untracked(player);
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const step = () => {
-      const at = positionAt(p, Date.now());
-      const index = lyrics ? lineAt(lyrics, at) : -1;
-      current.set(index);
-      const parts = lyrics?.lines[index]?.syllables;
-      let length = 0;
-      let next = lyrics?.lines[index + 1]?.startMs ?? Infinity;
-      for (const part of parts ?? []) {
-        if (part.startMs > at) {
-          next = Math.min(next, part.startMs);
-          break;
-        }
-        length += part.text.length;
+    const at = positionAt(p, sample());
+    const index = lyrics ? lineAt(lyrics, at) : -1;
+    let length = 0;
+    let next = lyrics?.lines[index + 1]?.startMs ?? Infinity;
+    for (const part of lyrics?.lines[index]?.syllables ?? []) {
+      if (part.startMs > at) {
+        next = Math.min(next, part.startMs);
+        break;
       }
-      sung.set(length);
-      if (!lyrics?.synced || !p.playing || p.buffering || !Number.isFinite(next) || (p.durationMs && next > p.durationMs)) return;
-      timer = setTimeout(step, Math.max(16, next - at + 5));
-    };
-    step();
-    cleanup(() => { if (timer !== undefined) clearTimeout(timer); });
+      length += part.text.length;
+    }
+    const running = lyrics?.synced && p.playing && !p.buffering && Number.isFinite(next)
+      && (!p.durationMs || next <= p.durationMs);
+    return { index, length, delay: running ? Math.max(16, next - at + 5) : null };
   });
-  return { current, sung };
+  effect(() => {
+    const { delay } = frame();
+    if (delay === null) return;
+    const timer = setTimeout(() => sample.set(Date.now()), delay);
+    cleanup(() => clearTimeout(timer));
+  });
+  return { current: computed(() => frame().index), sung: computed(() => frame().length) };
 }
 
 export function SungLine(props: { line: LyricLine; sung: number; class: string }) {

@@ -260,3 +260,8 @@ test("the phone player exposes sharing without desktop panels", async () => {
   expect(app.shows("role:menuitem[Create lyric poster]")).toBe(true);
   await app.back();
 });
+
+test("iOS system media session publishes a track, pauses and releases metadata", async () => {
+  const app = await open("./fixtures/ios-media.tsx", { platform: "ios" });
+  await app.waitFor("ios Song playing paused none null");
+});

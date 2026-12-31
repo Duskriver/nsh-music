@@ -118,7 +118,7 @@ jobs:
           out="$RUNNER_TEMP/out"
           mkdir -p release-assets
           args=(--build "$GITHUB_RUN_NUMBER")
-          # NSH 0.10 only creates the macOS updater archive for a signed app.
+          # NSH only creates the macOS updater archive for a signed app.
           if [ "$TARGET" = macos ]; then args+=(--sign -); fi
           nsh package --target "$TARGET" -o "$out" "${args[@]}"
           ls -l "$out"
@@ -320,6 +320,9 @@ jobs:
           manifest=$("$tools/aapt" dump xmltree "$apk" AndroidManifest.xml)
           grep -Fq 'io.github.duskriver.nshmusic.PlaybackService' <<< "$manifest"
           grep -Fq 'io.github.duskriver.nshmusic.PlaybackWidget' <<< "$manifest"
+          grep -Fq 'android.permission.REQUEST_INSTALL_PACKAGES' <<< "$manifest"
+          grep -Fq 'com.longbridge.nsh.UpdateApkProvider' <<< "$manifest"
+          unzip -p "$apk" assets/nsh/assets/nsh-updater.json | jq -e '.github == "Duskriver/nsh-music"' > /dev/null
           if [ -n "$RELEASE_TAG" ]; then
             grep -Fq "versionName='${RELEASE_TAG#v}'" <<< "$badging"
           fi
@@ -376,9 +379,18 @@ jobs:
             release-assets/nsh-music-tui-{macos-arm64,windows-x86_64}.tar.gz; do
             [ -s "$file" ] || { echo "::error::Missing or empty $file"; exit 1; }
           done
-          nsh update-manifest "${archives[@]}" --base-url "$base" --link "android=$base/$apk" --out release-assets
-          jq -e --arg version "$version" --arg url "$base/$apk" '
-            .version == $version and .platforms.android.url == $url and
+          # NSH derives the platform and digest from a versioned filename.
+          # Existing clients require the original URL and sha256sums.
+          versioned="$RUNNER_TEMP/nsh-music-$version-android.apk"
+          cp "release-assets/$apk" "$versioned"
+          nsh update-manifest "${archives[@]}" "$versioned" --base-url "$base" --out release-assets
+          jq --arg url "$base/$apk" '.platforms.android.url = $url' release-assets/latest.json > "$RUNNER_TEMP/latest.json"
+          mv "$RUNNER_TEMP/latest.json" release-assets/latest.json
+          jq -e --arg id "$(jq -er .id nsh.json)" --arg version "$version" --arg url "$base/$apk" \
+            --arg sha "$(sha256sum "release-assets/$apk" | cut -d ' ' -f1)" \
+            --argjson size "$(wc -c < "release-assets/$apk")" '
+            .id == $id and .version == $version and .platforms.android.url == $url and
+            .platforms.android.sha256 == $sha and .platforms.android.size == $size and
             (.platforms | keys == ["android","linux-x86_64","macos-aarch64","windows-x86_64"])
           ' release-assets/latest.json > /dev/null
       - name: Publish the release

@@ -7,7 +7,7 @@
 // heartbeat) don't wipe it, so nothing flickers back. A control that fails
 // drops its change, so nothing stays on screen that did not happen.
 
-import { Animated, cleanup, type CompositeAnimation, computed, createAnimatedValue, Easing, effect, signal, Storage, untracked } from "nsh";
+import { Animated, cleanup, type CompositeAnimation, computed, createAnimatedValue, Easing, effect, linkedSignal, signal, Storage, untracked } from "nsh";
 import { type AudioQuality, backendError, EMPTY_PLAYER, type Item, type PlayerState, type PlayMode, positionAt, type Track } from "../backend/types";
 import { t } from "../i18n";
 import { invalidateLikedSongs } from "../data/queries";
@@ -124,7 +124,11 @@ function named(state: PlayerState): PlayerState {
  * (tracked). */
 export const player = computed<PlayerState>(() => named({ ...EMPTY_PLAYER, ...backend.player(), ...optimistic() }));
 
-const now = signal(Date.now());
+// A new playback anchor immediately supersedes the last timer sample.
+const now = linkedSignal(() => {
+  player();
+  return Date.now();
+});
 
 // While playing (and not buffering), the clock ticks so the position moves on:
 // once a second, just as the shown second changes (the times show whole seconds;
@@ -132,19 +136,10 @@ const now = signal(Date.now());
 effect(() => {
   const p = player();
   if (!p.playing || p.buffering) return;
-  let timer: ReturnType<typeof setTimeout> | null = null;
-  const tick = () => {
-    const t = Date.now();
-    now.set(t);
-    const at = positionAt(p, t);
-    // At the end it stays there: nothing more to show.
-    if (p.durationMs > 0 && at >= p.durationMs) return;
-    timer = setTimeout(tick, 1000 - (at % 1000) + 4);
-  };
-  tick();
-  cleanup(() => {
-    if (timer !== null) clearTimeout(timer);
-  });
+  const at = positionAt(p, now());
+  if (p.durationMs > 0 && at >= p.durationMs) return;
+  const timer = setTimeout(() => now.set(Date.now()), 1000 - (at % 1000) + 4);
+  cleanup(() => clearTimeout(timer));
 });
 
 /** The position to show: the drag in progress, else the player's (tracked).
@@ -444,7 +439,11 @@ function restoreSetting<T extends string>(key: string, valid: readonly T[], curr
     const value = saved();
     if (!ready() || !value || applied) return;
     applied = true;
-    if (untracked(current) !== value) apply(value).catch(() => {});
+    // Restoring a setting reads and changes the backend synchronously in
+    // demo mode. Only readiness and the stored value trigger restoration.
+    untracked(() => {
+      if (current() !== value) apply(value).catch(() => {});
+    });
   });
 }
 

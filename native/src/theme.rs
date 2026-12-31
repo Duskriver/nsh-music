@@ -170,7 +170,7 @@ impl SystemTheme {
     }
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+#[cfg(target_os = "linux")]
 mod watch {
     use std::{
         path::Path,
@@ -230,7 +230,7 @@ mod watch {
 }
 
 /// Without a system theme to watch (no `notify` on this target).
-#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+#[cfg(not(target_os = "linux"))]
 mod watch {
     use std::path::Path;
 

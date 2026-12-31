@@ -8,7 +8,7 @@ use std::{
     },
 };
 
-use jni::{
+use nsh_android::jni::{
     JNIEnv, NativeMethod,
     errors::Result,
     objects::{GlobalRef, JClass, JValue},
